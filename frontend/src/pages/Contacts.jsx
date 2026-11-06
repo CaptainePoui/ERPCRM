@@ -4,6 +4,17 @@ import { useNavigate } from 'react-router-dom'
 import api from '../services/api'
 import { contrastText } from '../utils/color'
 import './Companies.css'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
+
+// TASK-057.1 : colonnes triables / filtrables
+const COLUMNS = {
+  name: { value: c => `${c.first_name} ${c.last_name}` },
+  email: { value: c => c.email },
+  phone: { value: c => c.phone || c.mobile },
+  companies: { value: c => c.companies.map(co => co.company_name).join(' ') },
+  pastilles: { value: c => c.statuses.map(s => s.name).join(' ') },
+}
 
 export default function Contacts() {
   const [contacts, setContacts] = useState([])
@@ -19,6 +30,7 @@ export default function Contacts() {
     const full = `${c.first_name} ${c.last_name}`.toLowerCase()
     return full.includes(search.toLowerCase()) || (c.primary_email || '').includes(search.toLowerCase())
   })
+  const table = useTableSort(filtered, COLUMNS, 'contacts')
 
   return (
     <div className="page">
@@ -39,17 +51,17 @@ export default function Contacts() {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Nom</th>
-                <th>Courriel</th>
-                <th>Téléphone</th>
-                <th>Compagnies</th>
-                <th>Pastilles</th>
+                <SortTh t={table} k="name">Nom</SortTh>
+                <SortTh t={table} k="email">Courriel</SortTh>
+                <SortTh t={table} k="phone">Téléphone</SortTh>
+                <SortTh t={table} k="companies">Compagnies</SortTh>
+                <SortTh t={table} k="pastilles">Pastilles</SortTh>
               </tr>
             </thead>
             <tbody>
-              {filtered.length === 0 ? (
+              {table.rows.length === 0 ? (
                 <tr><td colSpan={5} className="empty-row">Aucun contact trouvé</td></tr>
-              ) : filtered.map(c => (
+              ) : table.rows.map(c => (
                 <tr key={c.id} className="clickable-row" onClick={() => navigate(`/contacts/${c.id}`)}>
                   <td><span className="company-name">{c.first_name} {c.last_name}</span></td>
                   <td>{c.email || '—'}</td>

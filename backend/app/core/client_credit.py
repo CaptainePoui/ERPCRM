@@ -45,13 +45,39 @@ async def pay_invoice(db, inv) -> Decimal:
         if owed <= 0:
             break
         take = min(left, owed)
-        db.add(PaymentAllocation(payment_id=cp.id, invoice_id=inv.id, amount_allocated=take))
+        db.add(PaymentAllocation(payment_id=cp.id, invoice_id=inv.id, amount_allocated=take, from_credit=True))
         owed -= take
         used += take
     if used:
         await db.flush()
         await _recalculate_invoice_status(inv.id, db)
     return used
+
+
+async def credit_parts(db, invoice_ids: list) -> dict:
+    """Part de chaque facture payee par le credit du client (TASK-042.17)."""
+    from app.models.client_payment import PaymentAllocation
+    if not invoice_ids:
+        return {}
+    return {iid: Decimal(s) for iid, s in (await db.execute(
+        select(PaymentAllocation.invoice_id, func.sum(PaymentAllocation.amount_allocated))
+        .where(PaymentAllocation.invoice_id.in_(invoice_ids), PaymentAllocation.from_credit.is_(True))
+        .group_by(PaymentAllocation.invoice_id))).all()}
+
+
+async def release(db, invoice_id) -> Decimal:
+    """Le vrai depot du client arrive pour une facture payee par son credit (TASK-042.17, Philippe 2026-11-05) : la part
+    du credit est retiree de la facture et redevient disponible sur le MEME encaissement (meme date, aucun nouveau
+    paiement). Retourne le montant rendu. Ne fait pas le commit."""
+    from app.models.client_payment import PaymentAllocation
+    rows = (await db.execute(select(PaymentAllocation).where(
+        PaymentAllocation.invoice_id == invoice_id, PaymentAllocation.from_credit.is_(True)))).scalars().all()
+    freed = sum((Decimal(a.amount_allocated) for a in rows), Decimal("0"))
+    for a in rows:
+        await db.delete(a)
+    if rows:
+        await db.flush()
+    return freed
 
 
 async def on_issued(db, inv) -> None:

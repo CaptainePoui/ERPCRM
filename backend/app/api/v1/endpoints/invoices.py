@@ -281,6 +281,7 @@ async def list_invoices(
     company_id: uuid.UUID | None = Query(default=None),
     status: str | None = Query(default=None),
     credits_only: bool = False,             # Ventes -> Avoirs : seulement les avoirs (avant : toutes les factures)
+    invoices_only: bool = False,            # Ventes -> Factures : sans les avoirs (Philippe 2026-11-05 : ils ont leur onglet)
     limit: int | None = None, offset: int | None = None,     # TASK-057 : 40 lignes, puis le reste
     db: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
@@ -289,6 +290,8 @@ async def list_invoices(
     q = select(Invoice).options(selectinload(Invoice.company)).order_by(Invoice.created_at.desc(), Invoice.id.desc())
     if credits_only:
         q = q.where(Invoice.credit_of_id.is_not(None))
+    elif invoices_only:
+        q = q.where(Invoice.credit_of_id.is_(None))
     if company_id:
         q = q.where(Invoice.company_id == company_id)
     if status:

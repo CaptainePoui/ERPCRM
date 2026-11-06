@@ -17,6 +17,18 @@ import {
   CategorySelect, TaxTotals, Filters, TAX_CODES, TAX_MODES, FREQS, freqLabel, computeTaxes, useRefs, errText,
 } from './common'
 import { askConfirm, showAlert } from '../../components/Dialog'
+import useTableSort from '../../hooks/useTableSort'
+import { SortTh } from '../../components/SortableTable'
+
+// TASK-057.1 : colonnes triables / filtrables
+const EXPENSE_COLUMNS = {
+  date: { value: e => e.expense_date, type: 'date' },
+  category: { value: e => e.category_name },
+  vendor: { value: e => e.vendor_name },
+  description: { value: e => e.description },
+  paid: { value: e => e.paid_through },
+  amount: { value: e => e.total, type: 'number' },
+}
 
 const PAID_THROUGH = ["Compte de l'entreprise", 'Carte de crédit', "Remboursement d'employé", 'Petite caisse']
 
@@ -99,7 +111,8 @@ export function PurchaseExpenses() {
     setEdit(null); load()
   }
 
-  const revealed = useReveal(shown, 100, shown.length)   // affichees au defilement, par 100
+  const table = useTableSort(shown, EXPENSE_COLUMNS, 'expenses')
+  const revealed = useReveal(table.rows, 100, `${shown.length}|${table.resetKey}`)   // affichees au defilement, par 100
   return (
     <div className="page">
       <div className="page-header">
@@ -122,8 +135,8 @@ export function PurchaseExpenses() {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 860, borderCollapse: 'collapse', fontSize: 13 }}>
             <thead><tr style={headRow}>
-              <th style={th}>Date</th><th style={th}>Compte de dépense</th><th style={th}>Fournisseur</th><th style={th}>Description</th>
-              <th style={th}>Payé par</th><th style={thR}>Montant</th>
+              <SortTh t={table} k="date" style={th}>Date</SortTh><SortTh t={table} k="category" style={th}>Compte de dépense</SortTh><SortTh t={table} k="vendor" style={th}>Fournisseur</SortTh><SortTh t={table} k="description" style={th}>Description</SortTh>
+              <SortTh t={table} k="paid" style={th}>Payé par</SortTh><SortTh t={table} k="amount" style={thR}>Montant</SortTh>
             </tr></thead>
             <tbody>
               {rows === null && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: C.muted }}>Chargement...</td></tr>}
@@ -137,7 +150,7 @@ export function PurchaseExpenses() {
                   <td style={{ ...tdR, fontWeight: 600 }}>{fmtMoney(e.total)}</td>
                 </tr>
               ))}
-              {rows && !shown.length && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucune dépense.</td></tr>}
+              {rows && !table.rows.length && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucune dépense.</td></tr>}
             </tbody>
           </table>
           {revealed.more && <div ref={revealed.sentinelRef} style={{ fontSize: 12, color: C.muted, padding: 8, textAlign: 'center' }}>…</div>}

@@ -32,6 +32,8 @@ Ne pas l'utiliser pour "que fait le code aujourd'hui" (reponse : lire le code / 
 
 ## Quand alimenter Graphiti (le graphe doit suivre l'evolution du projet)
 
+**Mise a jour de Graphiti : seulement avec le GO de Philippe (2026-11-05 : « change les regles pour attendre mon go pour mettre a jour les trucs »)** -- a la fin d'un sujet, proposer en une phrase les faits a ecrire (concepts touches), puis attendre son GO ; jamais d'ecriture Graphiti sans GO. Raison : chaque mise a jour coute des jetons (relecture des noeuds, ecriture, verification). La consultation de Graphiti (lecture) reste inchangee.
+
 **Apres toute tache non-triviale qui change ce que Graphiti affirme** :
 - Nouveau module/concept cree -- ajouter le noeud ET son rattachement au systeme parent (`ERPCRM CONTAINS X` / `SIPV CONTAINS X`) dans la MEME serie d'appels, jamais laisse flottant.
 - Nouvelle dependance decouverte ou construite entre deux concepts existants -- ajouter la relation (le "pourquoi", pas juste le nom des deux bouts).

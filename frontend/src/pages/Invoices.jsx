@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react'
 import EntityLink from '../components/EntityLink'
 import useRowSelection from '../hooks/useRowSelection'
 import useProgressiveList, { useReveal } from '../hooks/useProgressiveList'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
 import BulkInvoiceBar from '../components/BulkInvoiceBar'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../services/api'
@@ -18,7 +20,8 @@ const STATUS_LABELS = {
 }
 
 // TASK-005.32 (Philippe 2026-11-05) : « Émise » = finie et créée, pas encore envoyée (tag « Non transmise ») ;
-// « Envoyée » = partie par courriel (le tag s'en va) ; envoyée par Zoho : tag « Par Zoho » pendant la transition.
+// « Envoyée » = partie par courriel (le tag s'en va) ; envoyée par Zoho : tag « Facture envoyée par Zoho » pendant la transition
+// (« Par Zoho » se lisait « payée par Zoho » à côté de « Payée », Philippe 2026-11-05).
 const SENT = { label: 'Envoyée', color: 'var(--brand)' }
 const isSent = inv => !inv.credit_of_id && inv.status === 'envoyee' && ['courriel', 'zoho', 'autre_crm'].includes(inv.transmission_status)
 // Philippe 2026-11-05 : facture payée réglée par un avoir -> « Créditée » (tout par avoir) ou « Payée/Créditée » (paiement + avoir)
@@ -32,6 +35,17 @@ const CREDIT_STATUS_LABELS = {
   ...STATUS_LABELS,
   envoyee: { label: 'Ouvert', color: 'var(--brand)' },
   payee:   { label: 'Crédité', color: '#059669' },   // Philippe 2026-11-05 : « Crédité », pas « Fermé »
+}
+const statusOf = inv => inv.offered_at ? { label: 'Offerte', color: '#8B5CF6' } : isSent(inv) ? SENT : creditedLabel(inv) || ((inv.credit_of_id ? CREDIT_STATUS_LABELS : STATUS_LABELS)[inv.status] || STATUS_LABELS.brouillon)
+// TASK-057.1 : colonnes triables / filtrables
+const COLUMNS = {
+  date: { value: i => i.issue_date, type: 'date' },
+  number: { value: i => i.number },
+  company: { value: i => i.company_name },
+  status: { value: i => statusOf(i).label },
+  due: { value: i => i.due_date, type: 'date' },
+  total: { value: i => i.total, type: 'number' },
+  seen: { value: i => i.last_opened_at, type: 'date' },
 }
 const CREDIT_FILTERS = [['', 'Tous'], ['brouillon', 'Brouillon'], ['envoyee', 'Ouvert'], ['payee', 'Crédité']]
 
@@ -57,7 +71,7 @@ export default function Invoices({ creditsOnly = false }) {
 
   // TASK-057 : 40 lignes avec la page, le reste en arriere-plan ; Ventes > Avoirs ne demande que les avoirs
   // « Non transmises » : emises mais pas encore envoyees au client (ex. creees par la facturation periodique automatique)
-  const list = useProgressiveList('/v1/invoices', { ...(filter && filter !== 'non_transmise' ? { status: filter } : {}), ...(creditsOnly ? { credits_only: true } : {}) })
+  const list = useProgressiveList('/v1/invoices', { ...(filter && filter !== 'non_transmise' ? { status: filter } : {}), ...(creditsOnly ? { credits_only: true } : { invoices_only: true }) })
   const { loading, complete, reload: load } = list
   const invoices = filter === 'non_transmise'
     ? list.rows.filter(i => i.transmission_status === 'non_transmise' && !['brouillon', 'annulee'].includes(i.status))
@@ -75,9 +89,10 @@ export default function Invoices({ creditsOnly = false }) {
     i.company_name.toLowerCase().includes(search.toLowerCase()) ||
     i.number.toLowerCase().includes(search.toLowerCase())
   )
+  const table = useTableSort(filtered, COLUMNS, creditsOnly ? 'credits' : 'invoices')
   // Selection multiple (TASK-046) : case, Ctrl+clic, Maj+clic -> barre d'actions en bas
-  const sel = useRowSelection(filtered)
-  const { shown, more, sentinelRef } = useReveal(filtered, 100, `${filter}|${search}`)
+  const sel = useRowSelection(table.rows)
+  const { shown, more, sentinelRef } = useReveal(table.rows, 100, `${filter}|${search}|${table.resetKey}`)
   const picked = sel.visible.map(i => ({ ...i, paid: i.paid || 0, is_credit: !!i.credit_of_id, late_fee: !!i.late_fee_for_id,
     remaining: i.credit_of_id || ['brouillon', 'annulee'].includes(i.status) ? 0 : Math.max(0, Math.round((i.total - (i.paid || 0)) * 100) / 100) }))
 
@@ -123,25 +138,25 @@ export default function Invoices({ creditsOnly = false }) {
             <thead>
               <tr>
                 <th style={{ width: 28 }}><input type="checkbox" checked={sel.allChecked} onChange={sel.toggleAll} title="Tout sélectionner" /></th>
-                <th>Date</th>
-                <th>Numéro</th>
-                <th>Compagnie</th>
-                <th>Statut</th>
-                <th>Échéance</th>
-                <th style={{ textAlign: 'right' }}>Total</th>
-                <th>Vu</th>
+                <SortTh t={table} k="date">Date</SortTh>
+                <SortTh t={table} k="number">Numéro</SortTh>
+                <SortTh t={table} k="company">Compagnie</SortTh>
+                <SortTh t={table} k="status">Statut</SortTh>
+                <SortTh t={table} k="due">Échéance</SortTh>
+                <SortTh t={table} k="total" style={{ textAlign: 'right' }}>Total</SortTh>
+                <SortTh t={table} k="seen">Vu</SortTh>
                 <th></th>
               </tr>
             </thead>
             <tbody>
               {shown.map(inv => {
-                const s = inv.offered_at ? { label: 'Offerte', color: '#8B5CF6' } : isSent(inv) ? SENT : creditedLabel(inv) || ((inv.credit_of_id ? CREDIT_STATUS_LABELS : STATUS_LABELS)[inv.status] || STATUS_LABELS.brouillon)
+                const s = statusOf(inv)
                 return (
                   <tr key={inv.id} className="inv-row" onClick={e => sel.rowClick(e, inv.id, () => navigate(`/invoices/${inv.id}`))}
                     onMouseDown={sel.noTextSelect} style={sel.selected.has(inv.id) ? { background: 'var(--c-tint-blue)' } : undefined}>
                     <td onClick={e => e.stopPropagation()}><input type="checkbox" checked={sel.selected.has(inv.id)} onChange={e => sel.toggle(inv.id, e.nativeEvent)} /></td>
                     <td style={{ whiteSpace: 'nowrap' }}>{fmtDate(inv.issue_date)}</td>
-                    <td className="inv-number" style={{ whiteSpace: 'nowrap' }}>{inv.credit_of_id ? '[Avoir] ' : ''}{inv.number}{inv.is_recurring ? ' ↺' : ''}</td>
+                    <td className="inv-number" style={{ whiteSpace: 'nowrap' }}>{inv.number}{inv.is_recurring ? ' ↺' : ''}</td>
                     <td><EntityLink kind="company" id={inv.company_id}>{inv.company_name}</EntityLink>
                       {inv.credits?.map(c => <span key={c.id} style={{ marginLeft: 10, fontSize: 13, color: 'var(--c-muted)', whiteSpace: 'nowrap' }}>[Avoir] <EntityLink kind="credit" id={c.id}>{c.number}</EntityLink></span>)}
                       {inv.site_label_snapshot && <div style={{ fontSize: 11, color: 'var(--c-faint)' }}>{inv.site_label_snapshot}</div>}</td>
@@ -151,7 +166,7 @@ export default function Invoices({ creditsOnly = false }) {
                         <span title="Le PDF n'a pas été transmis au client" style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, color: 'var(--c-on-amber)', border: '1px solid #FCD34D', background: 'var(--c-tint-amber)', borderRadius: 10, padding: '1px 7px' }}>Non transmise</span>
                       )}
                       {inv.transmission_status === 'zoho' && (
-                        <span title="Envoyée au client par Zoho (copie du courriel reçue)" style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, color: 'var(--c-muted)', border: '1px solid var(--c-border)', borderRadius: 10, padding: '1px 7px' }}>Par Zoho</span>
+                        <span title="Envoyée au client par Zoho (copie du courriel reçue)" style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, color: 'var(--c-muted)', border: '1px solid var(--c-border)', borderRadius: 10, padding: '1px 7px' }}>{inv.credit_of_id ? 'Avoir envoyé par Zoho' : 'Facture envoyée par Zoho'}</span>
                       )}
                       {inv.transmission_status === 'donnee' && (
                         <span title="Avoir d'une facture donnée : pas envoyé au client (il reçoit la facture étampée PAYÉ)" style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, color: 'var(--c-muted)', border: '1px solid var(--c-border)', borderRadius: 10, padding: '1px 7px' }}>Facture donnée</span>
@@ -169,7 +184,7 @@ export default function Invoices({ creditsOnly = false }) {
                   </tr>
                 )
               })}
-              {filtered.length === 0 && (
+              {table.rows.length === 0 && (
                 <tr><td colSpan={9} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: '24px' }}>Aucune facture</td></tr>
               )}
             </tbody>

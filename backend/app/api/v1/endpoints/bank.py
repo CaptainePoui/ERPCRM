@@ -6,7 +6,7 @@ from datetime import datetime, date, timezone
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, delete
+from sqlalchemy import select, func, delete, or_
 from pydantic import BaseModel, field_validator
 from app.core import clock
 from app.core.database import get_db
@@ -419,6 +419,18 @@ async def _auto_associate(db: AsyncSession, tx_ids: list) -> int:
         if not tx or tx.status != "unclassified":
             continue
         if tx.amount < 0:
+            gov = await bm.best_government(db, tx)        # versement TPS/TVQ a Revenu Quebec (2026-11-05)
+            if gov:
+                try:
+                    await _create_government_payment(db, tx, GovernmentMatchIn(**gov), None)
+                except HTTPException:
+                    await db.rollback()
+                    continue
+                tx = await db.get(BankTransaction, tid)
+                tx.auto_matched = True
+                await db.commit()
+                n += 1
+                continue
             sug = await bm.best_exact_withdrawal(db, tx)
             body = _withdrawal_body(sug) if sug else None
             if not body:
@@ -558,6 +570,10 @@ async def _tx_out_bulk(txs: list[BankTransaction], db: AsyncSession) -> list[Tra
     exp_ids, tax_ids, vp_ids = ids("expense_id"), ids("tax_payment_id"), ids("vendor_payment_id")
     expenses = {e.id: e for e in (await db.execute(select(Expense).where(Expense.id.in_(exp_ids)))).scalars().all()} if exp_ids else {}
     taxes = {x.id: x for x in (await db.execute(select(TaxPayment).where(TaxPayment.id.in_(tax_ids)))).scalars().all()} if tax_ids else {}
+    tax_lines: dict = {}                    # TASK-043.7 : toutes les periodes d'un retrait reparti
+    if tax_ids:
+        for x in (await db.execute(select(TaxPayment).where(TaxPayment.bank_transaction_id.in_([t.id for t in txs if t.tax_payment_id])))).scalars().all():
+            tax_lines.setdefault(x.bank_transaction_id, []).append(x)
     vpays = {x.id: x for x in (await db.execute(select(VendorPayment).where(VendorPayment.id.in_(vp_ids)))).scalars().all()} if vp_ids else {}
 
     out = []
@@ -584,8 +600,7 @@ async def _tx_out_bulk(txs: list[BankTransaction], db: AsyncSession) -> list[Tra
         elif t.tax_payment_id:
             tp = taxes.get(t.tax_payment_id)
             if tp:
-                o.withdrawal_label = f"Versement — {KINDS.get(tp.kind, tp.kind)} ({tp.period_start} au {tp.period_end})" + (
-                    f" dont {tp.penalty_amount} $ de pénalités et intérêts" if tp.penalty_amount else "")
+                o.withdrawal_label = _gov_label(tax_lines.get(t.id) or [tp])
         elif t.vendor_payment_id:
             p = vpays.get(t.vendor_payment_id)
             if p:
@@ -649,8 +664,7 @@ async def _tx_out(t: BankTransaction, db: AsyncSession, with_suggestion: bool = 
         from app.core.government import KINDS
         tp = await db.get(TaxPayment, t.tax_payment_id)
         if tp:
-            out.withdrawal_label = f"Versement — {KINDS.get(tp.kind, tp.kind)} ({tp.period_start} au {tp.period_end})" + (
-                f" dont {tp.penalty_amount} $ de pénalités et intérêts" if tp.penalty_amount else "")
+            out.withdrawal_label = _gov_label(await _gov_lines(db, t, tp))
     elif t.vendor_payment_id:
         from app.models.purchases import VendorPayment
         p = (await db.execute(select(VendorPayment).where(VendorPayment.id == t.vendor_payment_id).execution_options(populate_existing=True))).scalar_one_or_none()
@@ -805,6 +819,10 @@ async def match_transaction(tx_id: uuid.UUID, payload: MatchIn, db: AsyncSession
         method = (await db.execute(select(PaymentMethod).where(PaymentMethod.code == code))).scalar_one_or_none()
         if not method:
             raise HTTPException(status_code=400, detail="Mode de paiement inconnu")
+        # TASK-042.17 (Philippe 2026-11-05) : le depot paie une facture que le credit du client avait payee -> la part du
+        # credit est retiree et redevient disponible (meme encaissement, aucun nouveau paiement)
+        from app.core import client_credit
+        released = [inv for inv in invs if await client_credit.release(db, inv.id) > 0]
         cp = ClientPayment(
             company_id=company_id, status="confirmed", source="bank_import",
             method_code=method.code, method_name=method.name, amount=Decimal(tx.amount),
@@ -818,6 +836,8 @@ async def match_transaction(tx_id: uuid.UUID, payload: MatchIn, db: AsyncSession
         await db.flush()
         for inv in invs:
             await _recalculate_invoice_status(inv.id, db)
+        for inv in released:                # ce que le depot ne couvre pas, le credit le reprend (filet)
+            await client_credit.pay_invoice(db, inv)
         tx.client_payment_id, tx.payment_created = cp.id, True
 
     tx.status, tx.matched_at = "matched", datetime.now(timezone.utc)
@@ -875,14 +895,16 @@ async def unmatch_transaction(tx_id: uuid.UUID, db: AsyncSession = Depends(get_d
     tx = await _get_tx(tx_id, db)
     if tx.status == "matched" and tx.tax_payment_id:
         from app.models.tax import TaxPayment
-        tp = await db.get(TaxPayment, tx.tax_payment_id)
+        # TASK-043.7 : un retrait reparti sur plusieurs periodes = plusieurs versements, tous defaits
+        tps = (await db.execute(select(TaxPayment).where(or_(TaxPayment.id == tx.tax_payment_id,
+                                                             TaxPayment.bank_transaction_id == tx.id)))).scalars().all()
         tx.tax_payment_id = None
-        if tp:
+        for tp in tps:
             await db.delete(tp)
         tx.status, tx.matched_at, tx.payment_created, tx.auto_matched = "unclassified", None, False, False
         await db.commit()
-        if tp:
-            from app.api.v1.endpoints.taxes import undeclare_from_payment
+        from app.api.v1.endpoints.taxes import undeclare_from_payment
+        for tp in sorted(tps, key=lambda x: x.period_end, reverse=True):
             await undeclare_from_payment(db, tp.id)
         return await _tx_out(tx, db)
     if tx.status == "matched" and (tx.expense_id or tx.vendor_payment_id):
@@ -1180,6 +1202,13 @@ async def transaction_detail(tx_id: uuid.UUID, db: AsyncSession = Depends(get_db
                              "period_start": tp.period_start, "period_end": tp.period_end, "date": tp.payment_date,
                              "amount": float(-tx.amount), "tps": float(tp.tps_amount), "tvq": float(tp.tvq_amount),
                              "applied": float(tp.tps_amount + tp.tvq_amount + tp.amount), "penalty": float(tp.penalty_amount), "notes": tp.notes}
+            rows = await _gov_lines(db, tx, tp)
+            if len(rows) > 1:                   # TASK-043.7 : retrait reparti sur plusieurs periodes
+                out["linked"].update(
+                    tps=float(sum(r.tps_amount for r in rows)), tvq=float(sum(r.tvq_amount for r in rows)),
+                    applied=float(sum(r.tps_amount + r.tvq_amount + r.amount for r in rows)), penalty=float(sum(r.penalty_amount for r in rows)),
+                    lines=[{"period_start": r.period_start, "period_end": r.period_end, "tps": float(r.tps_amount), "tvq": float(r.tvq_amount),
+                            "amount": float(r.amount), "penalty": float(r.penalty_amount)} for r in rows])
     elif tx.vendor_payment_id:
         p = (await db.execute(select(VendorPayment).where(VendorPayment.id == tx.vendor_payment_id).execution_options(populate_existing=True))).scalar_one_or_none()
         if p:
@@ -1207,10 +1236,43 @@ def _gov_sign_ok(tx: BankTransaction, kind: str) -> None:
         raise HTTPException(status_code=400, detail="Transaction de 0 $")
 
 
+async def _gov_lines(db: AsyncSession, tx: BankTransaction, tp) -> list:
+    """Versements d'un retrait (plusieurs si reparti sur plusieurs periodes, TASK-043.7), plus vieille periode d'abord."""
+    from app.models.tax import TaxPayment
+    rows = (await db.execute(select(TaxPayment).where(TaxPayment.bank_transaction_id == tx.id))).scalars().all()
+    return sorted(rows or [tp], key=lambda r: r.period_start)
+
+
+def _gov_label(rows: list) -> str:
+    from app.core.government import KINDS
+    rows = sorted(rows, key=lambda r: r.period_start)
+    tp, pen = rows[0], sum(r.penalty_amount for r in rows)
+    when = f"{tp.period_start} au {tp.period_end}" if len(rows) == 1 else f"{len(rows)} périodes, du {tp.period_start} au {rows[-1].period_end}"
+    return f"Versement — {KINDS.get(tp.kind, tp.kind)} ({when})" + (f" dont {pen} $ de pénalités et intérêts" if pen else "")
+
+
 class GovernmentMatchIn(BaseModel):
     kind: str
     period_start: date
     period_end: date
+    # TASK-043.7 : versement de TPS seule (dossier FP0001) ou de TVQ seule (TQ0001) -- sinon partage TPS/TVQ
+    part: str | None = None
+    # TASK-043.7 (Philippe 2026-11-06 : « comme pour les paiements de facture, je peux payer plusieurs taxes en un coup ») :
+    # un retrait reparti sur plusieurs periodes ; period_start/period_end ci-dessus ignores quand lines est donne
+    lines: list["GovLineIn"] | None = None
+    note: str | None = None     # ajoutee a la note du versement (ex. texte de l'ancienne depense Zoho remplacee)
+
+
+class GovLineIn(BaseModel):
+    period_start: date
+    period_end: date
+    tps: float = 0
+    tvq: float = 0
+    amount: float = 0           # impot, retenues, autre (pas TPS/TVQ)
+    penalty: float = 0          # penalites, interets et frais de cette periode
+
+
+GovernmentMatchIn.model_rebuild()
 
 
 async def _government_preview(db: AsyncSession, tx: BankTransaction, p: GovernmentMatchIn) -> dict:
@@ -1224,7 +1286,27 @@ async def _government_preview(db: AsyncSession, tx: BankTransaction, p: Governme
         sm = await _summary(db, p.period_start, p.period_end)
         if sm["tps_net"] + sm["tvq_net"] != 0:          # != : un remboursement (taxe nette negative) aussi
             ratio = Decimal(str(sm["tps_net"])) / Decimal(str(sm["tps_net"] + sm["tvq_net"]))
+    if p.kind == "tps_tvq" and p.part in ("tps", "tvq"):
+        return {**st, **await _split_one_tax(db, -Decimal(tx.amount), p), "kind_label": KINDS[p.kind]}
     return {**st, **split(-Decimal(tx.amount), st, p.kind, ratio), "kind_label": KINDS[p.kind]}
+
+
+async def _split_one_tax(db: AsyncSession, amount: Decimal, p: GovernmentMatchIn) -> dict:
+    """TASK-043.7 (Philippe 2026-11-05, « repartis toi-meme ») : un versement d'une seule taxe paie le reste du de cette
+    taxe pour la periode (montant declare moins ce qui en est deja paye) ; ce qui depasse = penalites et interets."""
+    from app.models.tax import TaxObligation, TaxPayment
+    ob = (await db.execute(select(TaxObligation).where(TaxObligation.kind == "tps_tvq", TaxObligation.period_start == p.period_start,
+                                                       TaxObligation.period_end == p.period_end))).scalar_one_or_none()
+    col = TaxPayment.tps_amount if p.part == "tps" else TaxPayment.tvq_amount
+    paid = Decimal((await db.execute(select(func.coalesce(func.sum(col), 0)).where(
+        TaxPayment.kind == "tps_tvq", TaxPayment.period_start == p.period_start, TaxPayment.period_end == p.period_end))).scalar())
+    if ob is None:
+        applied = amount
+    else:
+        due = ob.tps_due if p.part == "tps" else ob.tvq_due
+        applied = min(amount, max(Decimal("0"), Decimal(due) - paid))
+    return {"applied": float(applied), "penalty": float(amount - applied), "amount": 0.0,
+            "tps": float(applied) if p.part == "tps" else 0.0, "tvq": float(applied) if p.part == "tvq" else 0.0}
 
 
 @router.post("/transactions/{tx_id}/government-preview")
@@ -1238,25 +1320,88 @@ async def government_preview(tx_id: uuid.UUID, p: GovernmentMatchIn, db: AsyncSe
 async def match_government(tx_id: uuid.UUID, p: GovernmentMatchIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     """Rattache un retrait a une obligation : paiement de taxe/impot cree (TPS/TVQ : alimente la colonne
     « Payé » de la declaration), avec la part penalites et interets si le versement depasse le du."""
-    from app.models.tax import TaxPayment
     tx = await _get_tx(tx_id, db)
+    await _create_government_payment(db, tx, p, user.id)
+    return await _tx_out(tx, db, with_suggestion=False)
+
+
+async def _create_government_lines(db: AsyncSession, tx: BankTransaction, p: GovernmentMatchIn, user_id) -> None:
+    """TASK-043.7 : un retrait = un versement par periode (meme bank_transaction_id) ; la somme des lignes (taxe + penalites)
+    doit egaler le retrait au cent pres. tx.tax_payment_id pointe la premiere ligne."""
+    from app.core.government import KINDS
+    from app.models.tax import TaxPayment
+    if tx.amount >= 0:
+        raise HTTPException(status_code=400, detail="Plusieurs périodes : seulement pour un retrait")
+    if p.kind not in KINDS:
+        raise HTTPException(status_code=400, detail="Type de versement inconnu")
+    D = lambda v: Decimal(str(v)).quantize(Decimal("0.01"))
+    rows, total, seen = [], Decimal("0"), set()
+    for ln in sorted(p.lines, key=lambda l: l.period_start):
+        if ln.period_end < ln.period_start:
+            raise HTTPException(status_code=400, detail="Période invalide")
+        if (ln.period_start, ln.period_end) in seen:
+            raise HTTPException(status_code=400, detail=f"Période du {ln.period_start} en double")
+        seen.add((ln.period_start, ln.period_end))
+        tps, tvq, amt, pen = D(ln.tps), D(ln.tvq), D(ln.amount), D(ln.penalty)
+        if min(tps, tvq, amt, pen) < 0:
+            raise HTTPException(status_code=400, detail="Montants négatifs refusés")
+        if p.kind == "tps_tvq" and amt:
+            raise HTTPException(status_code=400, detail="TPS/TVQ : utilisez les colonnes TPS et TVQ")
+        if p.kind != "tps_tvq" and (tps or tvq):
+            raise HTTPException(status_code=400, detail="TPS et TVQ : seulement pour un versement de TPS/TVQ")
+        if not (tps + tvq + amt + pen):
+            continue
+        rows.append((ln, tps, tvq, amt, pen))
+        total += tps + tvq + amt + pen
+    if not rows:
+        raise HTTPException(status_code=400, detail="Aucun montant saisi")
+    if total != -Decimal(tx.amount):
+        raise HTTPException(status_code=400, detail=f"Les lignes font {total} $, le retrait {-Decimal(tx.amount)} $")
+    note = f"Retrait bancaire du {tx.posted_date} : {tx.description}" + (f" — {tx.payee}" if tx.payee else "") + (
+        f" (réparti sur {len(rows)} périodes)" if len(rows) > 1 else "") + (f" — {p.note}" if p.note else "")
+    tps_rows = []
+    for ln, tps, tvq, amt, pen in rows:
+        tp = TaxPayment(kind=p.kind, payment_date=tx.posted_date, period_start=ln.period_start, period_end=ln.period_end,
+                        tps_amount=tps, tvq_amount=tvq, amount=amt, penalty_amount=pen, method="Banque", reference=tx.reference,
+                        notes=note, bank_transaction_id=tx.id, created_by=user_id)
+        db.add(tp)
+        tps_rows.append(tp)
+    await db.flush()
+    tx.tax_payment_id, tx.status, tx.matched_at, tx.payment_created = tps_rows[0].id, "matched", datetime.now(timezone.utc), True
+    await db.commit()
+    from app.api.v1.endpoints.taxes import declare_from_payment
+    from app.api.v1.endpoints.settings import set_setting
+    before = (await get_setting(db, "tax_lock_date") or "").strip()
+    moved = False
+    for tp in tps_rows:                         # plus vieille periode d'abord : la date « declare jusqu'au » avance pas a pas
+        moved = bool(await declare_from_payment(db, tp)) or moved
+    if moved:                                   # annuler l'association remet la date d'avant le retrait, pas d'avant la derniere ligne
+        await set_setting(db, "tax_lock_auto", f"{tps_rows[-1].id}|{before}")
+        await db.commit()
+
+
+async def _create_government_payment(db: AsyncSession, tx: BankTransaction, p: GovernmentMatchIn, user_id) -> None:
+    """Versement cree depuis un retrait : a la main (match_government) ou automatiquement (_auto_associate, sans
+    utilisateur -- created_by vide)."""
+    from app.models.tax import TaxPayment
     if tx.status != "unclassified":
         raise HTTPException(status_code=400, detail="Seule une transaction non classée peut devenir un versement")
+    if p.lines:
+        return await _create_government_lines(db, tx, p, user_id)
     _gov_sign_ok(tx, p.kind)
     pv = await _government_preview(db, tx, p)
     tp = TaxPayment(kind=p.kind, payment_date=tx.posted_date, period_start=p.period_start, period_end=p.period_end,
                     tps_amount=Decimal(str(pv["tps"])), tvq_amount=Decimal(str(pv["tvq"])), amount=Decimal(str(pv["amount"])),
                     penalty_amount=Decimal(str(pv["penalty"])), method="Banque", reference=tx.reference,
                     notes=f"Retrait bancaire du {tx.posted_date} : {tx.description}" + (f" — {tx.payee}" if tx.payee else "")
-                    + ("" if pv["declared"] else " (montant déclaré non saisi)"),
-                    bank_transaction_id=tx.id, created_by=user.id)
+                    + ("" if pv["declared"] else " (montant déclaré non saisi)") + (f" — {p.note}" if p.note else ""),
+                    bank_transaction_id=tx.id, created_by=user_id)
     db.add(tp)
     await db.flush()
     tx.tax_payment_id, tx.status, tx.matched_at, tx.payment_created = tp.id, "matched", datetime.now(timezone.utc), True
     await db.commit()
     from app.api.v1.endpoints.taxes import declare_from_payment
     await declare_from_payment(db, tp)          # TASK-043.3 : le versement (ou le remboursement) marque la periode declaree
-    return await _tx_out(tx, db, with_suggestion=False)
 
 
 @router.get("/transactions/{tx_id}/withdrawal-suggestions")

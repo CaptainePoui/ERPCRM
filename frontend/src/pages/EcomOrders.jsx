@@ -3,6 +3,8 @@ import { useNavigate, useParams, Link } from 'react-router-dom'
 import api from '../services/api'
 import './EcomOrders.css'
 import { askConfirm } from '../components/Dialog'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
 
 const STATUS_STYLES = {
   nouveau:        { color: 'var(--brand)', bg: 'var(--brand-bg)', label: 'Nouveau' },
@@ -11,6 +13,16 @@ const STATUS_STYLES = {
   expedie:        { color: '#7C3AED', bg: '#F5F3FF', label: 'Expédié' },
   livre:          { color: 'var(--c-text-2)', bg: 'var(--c-surface-3)', label: 'Livré' },
   annule:         { color: '#DC2626', bg: 'var(--c-tint-red)', label: 'Annulé' },
+}
+
+// TASK-057.1 : colonnes triables / filtrables
+const ORDER_COLUMNS = {
+  number: { value: o => o.order_number },
+  customer: { value: o => o.customer_name },
+  email: { value: o => o.customer_email },
+  status: { value: o => (STATUS_STYLES[o.status] || STATUS_STYLES.nouveau).label },
+  total: { value: o => o.total, type: 'number' },
+  date: { value: o => o.created_at, type: 'date' },
 }
 
 const NEXT_STATUS = { nouveau: 'en_traitement', en_traitement: 'confirme', confirme: 'expedie', expedie: 'livre' }
@@ -26,6 +38,7 @@ export function EcomOrderList() {
   useEffect(() => {
     api.get('/v1/ecom/orders').then(r => setOrders(r.data)).finally(() => setLoading(false))
   }, [])
+  const table = useTableSort(orders, ORDER_COLUMNS, 'ecom-orders')
 
   return (
     <div className="ecom-page">
@@ -35,10 +48,10 @@ export function EcomOrderList() {
       {loading ? <div className="loading">Chargement...</div> : (
         <table className="ecom-table">
           <thead>
-            <tr>{['Numéro', 'Client', 'Courriel', 'Statut', 'Total', 'Date', ''].map(h => <th key={h}>{h}</th>)}</tr>
+            <tr><SortTh t={table} k="number">Numéro</SortTh><SortTh t={table} k="customer">Client</SortTh><SortTh t={table} k="email">Courriel</SortTh><SortTh t={table} k="status">Statut</SortTh><SortTh t={table} k="total">Total</SortTh><SortTh t={table} k="date">Date</SortTh><th></th></tr>
           </thead>
           <tbody>
-            {orders.map(o => {
+            {table.rows.map(o => {
               const st = STATUS_STYLES[o.status] || STATUS_STYLES.nouveau
               return (
                 <tr key={o.id} className="ecom-row" onClick={() => navigate(`/ecom-orders/${o.id}`)}>
@@ -52,7 +65,7 @@ export function EcomOrderList() {
                 </tr>
               )
             })}
-            {orders.length === 0 && <tr><td colSpan={7} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: '48px 0' }}>Aucune commande web.</td></tr>}
+            {table.rows.length === 0 && <tr><td colSpan={7} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: '48px 0' }}>Aucune commande web.</td></tr>}
           </tbody>
         </table>
       )}

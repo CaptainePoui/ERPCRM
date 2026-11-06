@@ -3,6 +3,8 @@ import EntityLink, { InvoiceLinks } from '../components/EntityLink'
 import { useNavigate } from 'react-router-dom'
 import useProgressiveList, { useReveal } from '../hooks/useProgressiveList'
 import api from '../services/api'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
 import { C, EMPTY, fmtMoney, fmtDate } from './Bank'
 
 // Menu Ventes (TASK-044, 2026-10-02) : pages ajoutees a cote de Devis / Factures / Recurrence
@@ -13,6 +15,16 @@ const thR = { ...th, textAlign: 'right' }
 const td = { padding: '10px 8px' }
 const SOURCE = { zoho_import: 'Paiement antérieur', portal: 'Déclaré au portail', manual: 'Encaissement manuel', bank_import: 'Banque', gateway: 'Paiement en ligne', interac_email: 'Courriel Interac' }
 const STATUS = { confirmed: ['Confirmé', '#059669'], pending: ['En attente', '#2563EB'], processing: ['En traitement', '#2563EB'], rejected: ['Rejeté', '#DC2626'], refunded: ['Remboursé', 'var(--c-muted)'], cancelled: ['Annulé', 'var(--c-muted)'] }
+// TASK-057.1 : colonnes triables / filtrables de Paiements recus
+const PAYMENT_COLUMNS = {
+  date: { value: p => p.received_at, type: 'date' },
+  company: { value: p => p.company_name },
+  invoices: { value: p => p.lost_invoice ? `facture perdue ${p.lost_invoice_number || ''}` : (p.invoice_numbers || []).join(' ') },
+  method: { value: p => `${p.method_name || ''} ${p.reference || ''}` },
+  source: { value: p => `${SOURCE[p.source] || p.source}${p.bank_matched ? ' vu en banque' : ''}` },
+  status: { value: p => (STATUS[p.status] || [p.status])[0] },
+  amount: { value: p => p.amount, type: 'number' },
+}
 
 // Page structure (module pas encore construit) : titre, colonnes de la future liste, explication
 export function ModulePlaceholder({ title, newLabel, columns, note }) {
@@ -50,7 +62,8 @@ export function SalesPayments() {
     .filter(p => !q || [p.company_name, p.reference, p.method_name, ...p.invoice_numbers, String(p.amount), p.lost_invoice ? `facture perdue ${p.lost_invoice_number || ''}` : ''].some(v => (v || '').toLowerCase().includes(q)))
   const total = shown.filter(p => p.status === 'confirmed').reduce((s, p) => s + p.amount, 0)
   const FILTERS = [['all', 'Tous'], ['confirmed', 'Confirmés'], ['pending', 'En attente'], ['unbanked', 'Pas encore vus en banque'], ['rejected', 'Rejetés']]
-  const revealed = useReveal(shown, 100, shown.length)   // affichees au defilement, par 100
+  const table = useTableSort(shown, PAYMENT_COLUMNS, 'sales-payments')
+  const revealed = useReveal(table.rows, 100, `${shown.length}|${table.resetKey}`)   // affichees au defilement, par 100
   return (
     <div className="page">
       <div className="page-header">
@@ -64,7 +77,7 @@ export function SalesPayments() {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 820, borderCollapse: 'collapse', fontSize: 13 }}>
             <thead><tr style={{ color: C.muted, fontSize: 11, textTransform: 'uppercase', letterSpacing: '.04em', borderBottom: `1px solid ${C.border}` }}>
-              <th style={th}>Date</th><th style={th}>Client</th><th style={th}>Factures</th><th style={th}>Mode</th><th style={th}>Origine</th><th style={th}>Statut</th><th style={thR}>Montant</th>
+              <SortTh t={table} k="date" style={th}>Date</SortTh><SortTh t={table} k="company" style={th}>Client</SortTh><SortTh t={table} k="invoices" style={th}>Factures</SortTh><SortTh t={table} k="method" style={th}>Mode</SortTh><SortTh t={table} k="source" style={th}>Origine</SortTh><SortTh t={table} k="status" style={th}>Statut</SortTh><SortTh t={table} k="amount" style={thR}>Montant</SortTh>
             </tr></thead>
             <tbody>
               {rows === null && <tr><td colSpan={7} style={{ ...td, textAlign: 'center', color: C.muted }}>Chargement...</td></tr>}
@@ -85,7 +98,7 @@ export function SalesPayments() {
                   </tr>
                 )
               })}
-              {rows && !shown.length && <tr><td colSpan={7} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucun paiement.</td></tr>}
+              {rows && !table.rows.length && <tr><td colSpan={7} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucun paiement.</td></tr>}
             </tbody>
           </table>
           {revealed.more && <div ref={revealed.sentinelRef} style={{ fontSize: 12, color: C.muted, padding: 8, textAlign: 'center' }}>…</div>}

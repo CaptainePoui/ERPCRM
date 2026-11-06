@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom'
 import api from '../services/api'
 import './PurchaseOrders.css'
 import { parseDay } from '../utils/date'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
 
 const STATUS_STYLES = {
   brouillon:           { color: 'var(--c-muted)', bg: 'var(--c-surface-3)', label: 'Brouillon' },
@@ -14,6 +16,16 @@ const STATUS_STYLES = {
 
 const fmt = n => `${parseFloat(n || 0).toFixed(2)} $`
 const fmtDate = s => s ? parseDay(s).toLocaleDateString('fr-CA') : '—'
+
+// TASK-057.1 : colonnes triables / filtrables
+const PO_COLUMNS = {
+  number: { value: po => po.po_number },
+  supplier: { value: po => po.supplier_name },
+  status: { value: po => (STATUS_STYLES[po.status] || STATUS_STYLES.brouillon).label },
+  lines: { value: po => po.line_count, type: 'number' },
+  total: { value: po => po.total, type: 'number' },
+  date: { value: po => po.created_at, type: 'date' },
+}
 
 export default function PurchaseOrders() {
   const [pos, setPos] = useState([])
@@ -30,6 +42,7 @@ export default function PurchaseOrders() {
     } finally { setLoading(false) }
   }
 
+  const table = useTableSort(pos, PO_COLUMNS, 'purchase-orders')
   return (
     <div className="po-page">
       <div className="po-header">
@@ -45,13 +58,12 @@ export default function PurchaseOrders() {
         <table className="po-table">
           <thead>
             <tr>
-              {['Numéro', 'Fournisseur', 'Statut', 'Lignes', 'Total', 'Date', ''].map(h => (
-                <th key={h}>{h}</th>
-              ))}
+              <SortTh t={table} k="number">Numéro</SortTh><SortTh t={table} k="supplier">Fournisseur</SortTh><SortTh t={table} k="status">Statut</SortTh>
+              <SortTh t={table} k="lines">Lignes</SortTh><SortTh t={table} k="total">Total</SortTh><SortTh t={table} k="date">Date</SortTh><th></th>
             </tr>
           </thead>
           <tbody>
-            {pos.map(po => {
+            {table.rows.map(po => {
               const st = STATUS_STYLES[po.status] || STATUS_STYLES.brouillon
               return (
                 <tr key={po.id} className="po-row" onClick={() => navigate(`/purchase-orders/${po.id}`)}>

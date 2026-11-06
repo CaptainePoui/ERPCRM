@@ -4,6 +4,8 @@ import { useNavigate } from 'react-router-dom'
 import api from '../services/api'
 import NewDevisModal from '../components/NewDevisModal'
 import './Invoices.css'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
 
 const STATUS_LABELS = {
   brouillon: { label: 'Brouillon', color: '#6B7280' },
@@ -11,6 +13,17 @@ const STATUS_LABELS = {
   accepte:   { label: 'Accepté',   color: '#059669' },
   refuse:    { label: 'Refusé',    color: '#DC2626' },
   expire:    { label: 'Expiré',    color: '#9CA3AF' },
+}
+
+// TASK-057.1 : colonnes triables / filtrables
+const COLUMNS = {
+  number: { value: d => d.number },
+  company: { value: d => d.company_name },
+  status: { value: d => (STATUS_LABELS[d.status] || STATUS_LABELS.brouillon).label },
+  date: { value: d => d.issue_date, type: 'date' },
+  valid: { value: d => d.valid_until, type: 'date' },
+  total: { value: d => d.total, type: 'number' },
+  seen: { value: d => d.last_opened_at, type: 'date' },
 }
 
 const FILTERS = [
@@ -59,6 +72,8 @@ export default function Devis() {
     return d.toLocaleDateString('fr-CA') + ' ' + d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   }
 
+  const table = useTableSort(filtered, COLUMNS, 'devis')
+
   return (
     <div className="page">
       <div className="page-header">
@@ -83,18 +98,18 @@ export default function Devis() {
           <table className="inv-table">
             <thead>
               <tr>
-                <th>Numéro</th>
-                <th>Compagnie</th>
-                <th>Statut</th>
-                <th>Date</th>
-                <th>Valide jusqu'au</th>
-                <th style={{ textAlign: 'right' }}>Total</th>
-                <th>Vu</th>
+                <SortTh t={table} k="number">Numéro</SortTh>
+                <SortTh t={table} k="company">Compagnie</SortTh>
+                <SortTh t={table} k="status">Statut</SortTh>
+                <SortTh t={table} k="date">Date</SortTh>
+                <SortTh t={table} k="valid">Valide jusqu'au</SortTh>
+                <SortTh t={table} k="total" style={{ textAlign: 'right' }}>Total</SortTh>
+                <SortTh t={table} k="seen">Vu</SortTh>
                 <th></th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map(d => {
+              {table.rows.map(d => {
                 const s = STATUS_LABELS[d.status] || STATUS_LABELS.brouillon
                 return (
                   <tr key={d.id} className="inv-row" onClick={() => navigate(`/devis/${d.id}`)}>
@@ -111,7 +126,7 @@ export default function Devis() {
                   </tr>
                 )
               })}
-              {filtered.length === 0 && (
+              {table.rows.length === 0 && (
                 <tr><td colSpan={8} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: '24px' }}>Aucun devis</td></tr>
               )}
             </tbody>

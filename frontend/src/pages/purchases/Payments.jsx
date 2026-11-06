@@ -7,6 +7,17 @@ import {
   AllocationTable, allocList, allocSum, useRefs, errText,
 } from './common'
 import { askConfirm } from '../../components/Dialog'
+import useTableSort from '../../hooks/useTableSort'
+import { SortTh } from '../../components/SortableTable'
+
+// TASK-057.1 : colonnes triables / filtrables
+const VPAY_COLUMNS = {
+  date: { value: p => p.payment_date, type: 'date' },
+  payee: { value: p => p.payee },
+  method: { value: p => `${p.method || ''} ${p.reference || ''}` },
+  bills: { value: p => p.allocations.map(a => `${a.vendor_name || ''} ${a.bill_number || ''}`).join(' ') },
+  amount: { value: p => p.amount, type: 'number' },
+}
 
 const METHODS = ['Virement', 'Prélèvement automatique', 'Carte de crédit', 'Chèque', 'Interac', 'Comptant']
 
@@ -138,7 +149,8 @@ export function PurchasePayments() {
     .some(x => (x || '').toLowerCase().includes(q)))
   const total = shown.reduce((s, p) => s + p.amount, 0)
 
-  const revealed = useReveal(shown, 100, shown.length)   // affichees au defilement, par 100
+  const table = useTableSort(shown, VPAY_COLUMNS, 'vendor-payments')
+  const revealed = useReveal(table.rows, 100, `${shown.length}|${table.resetKey}`)   // affichees au defilement, par 100
   return (
     <div className="page">
       <div className="page-header">
@@ -152,7 +164,7 @@ export function PurchasePayments() {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 820, borderCollapse: 'collapse', fontSize: 13 }}>
             <thead><tr style={headRow}>
-              <th style={th}>Date</th><th style={th}>Payé à</th><th style={th}>Mode</th><th style={th}>Factures réglées</th><th style={thR}>Montant</th>
+              <SortTh t={table} k="date" style={th}>Date</SortTh><SortTh t={table} k="payee" style={th}>Payé à</SortTh><SortTh t={table} k="method" style={th}>Mode</SortTh><SortTh t={table} k="bills" style={th}>Factures réglées</SortTh><SortTh t={table} k="amount" style={thR}>Montant</SortTh>
             </tr></thead>
             <tbody>
               {rows === null && <tr><td colSpan={5} style={{ ...td, textAlign: 'center', color: C.muted }}>Chargement...</td></tr>}
@@ -173,7 +185,7 @@ export function PurchasePayments() {
                   <td style={{ ...tdR, fontWeight: 600 }}>{fmtMoney(p.amount)}</td>
                 </tr>
               ))}
-              {rows && !shown.length && <tr><td colSpan={5} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucun paiement.</td></tr>}
+              {rows && !table.rows.length && <tr><td colSpan={5} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucun paiement.</td></tr>}
             </tbody>
           </table>
           {revealed.more && <div ref={revealed.sentinelRef} style={{ fontSize: 12, color: C.muted, padding: 8, textAlign: 'center' }}>…</div>}

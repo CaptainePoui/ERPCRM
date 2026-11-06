@@ -455,6 +455,7 @@ function GovernmentForm({ tx, onDone }) {
   const [pv, setPv] = useState(null)
   const [error, setError] = useState(null)
   const [saving, setSaving] = useState(false)
+  const [multi, setMulti] = useState(false)        // TASK-043.7 : un retrait reparti sur plusieurs periodes
   const loadPeriods = async (keep) => {
     const r = await api.get('/v1/taxes/government/periods', { params: { kind } })
     setPeriods(r.data)
@@ -482,11 +483,28 @@ function GovernmentForm({ tx, onDone }) {
     try { await api.post(`/v1/bank/transactions/${tx.id}/match-government`, { kind, period_start: period.start, period_end: period.end }); await onDone() }
     catch (e) { setError(errText(e)); setSaving(false) }
   }
+  const kindSelect = (
+    <div className="form-group"><label>Type de versement</label>
+      <select value={kind} disabled={refund} onChange={e => setKind(e.target.value)}>{GOV_KINDS.filter(([v]) => !refund || v === 'tps_tvq').map(([v, l]) => <option key={v} value={v}>{refund ? 'Remboursement de TPS/TVQ (trimestre)' : l}</option>)}</select></div>
+  )
+  const modeTabs = !refund && (
+    <div className="filter-tabs">
+      <button className={`filter-tab${!multi ? ' active' : ''}`} onClick={() => setMulti(false)}>Une période</button>
+      <button className={`filter-tab${multi ? ' active' : ''}`} onClick={() => setMulti(true)}>Plusieurs périodes</button>
+    </div>
+  )
+  if (multi) return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {modeTabs}
+      <div className="form-grid">{kindSelect}</div>
+      <GovernmentLines tx={tx} kind={kind} periods={periods} onDone={onDone} />
+    </div>
+  )
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {modeTabs}
       <div className="form-grid">
-        <div className="form-group"><label>Type de versement</label>
-          <select value={kind} disabled={refund} onChange={e => setKind(e.target.value)}>{GOV_KINDS.filter(([v]) => !refund || v === 'tps_tvq').map(([v, l]) => <option key={v} value={v}>{refund ? 'Remboursement de TPS/TVQ (trimestre)' : l}</option>)}</select></div>
+        {kindSelect}
         <div className="form-group"><label>Période</label>
           <select value={sel} onChange={e => setSel(e.target.value)}>
             {periods.map(p => <option key={p.start} value={p.start}>{fmtD(p.start)} au {fmtD(p.end)}{p.declared ? ` — déclaré ${fmtMoney(p.due)}, reste ${fmtMoney(p.remaining)}` : p.paid ? ` — déjà payé ${fmtMoney(p.paid)}` : ''}</option>)}
@@ -515,6 +533,84 @@ function GovernmentForm({ tx, onDone }) {
       {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
       {kind === 'tps_tvq' && period && <div style={{ fontSize: 12, color: C.muted }}>Si la période est terminée et pas encore déclarée, elle se marque déclarée (Impôts et formulaires).</div>}
       <div style={{ textAlign: 'right' }}><button className="btn-primary" disabled={!period || saving} onClick={link}>{refund ? 'Rattacher le remboursement' : 'Rattacher le versement'}</button></div>
+    </div>
+  )
+}
+
+// TASK-043.7 (Philippe 2026-11-06 : « comme pour les paiements de facture, je peux payer plusieurs taxes en un coup ») :
+// un retrait reparti sur plusieurs periodes ; chaque ligne = la taxe payee pour la periode + ses penalites et interets.
+// « Remplir du plus vieux » : le reste du, de la plus vieille periode terminee avant le retrait (jamais paye d'avance).
+const r2 = v => Math.round((parseFloat(v) || 0) * 100) / 100
+function GovernmentLines({ tx, kind, periods, onDone }) {
+  const tpsTvq = kind === 'tps_tvq'
+  const amount = r2(-tx.amount)
+  const rows = periods.filter(p => p.end < tx.posted_date).slice().sort((a, b) => a.start < b.start ? -1 : 1)
+  const [vals, setVals] = useState({})              // { start: { tps, tvq, amount, penalty } }
+  const [part, setPart] = useState('both')
+  const [error, setError] = useState(null)
+  const [saving, setSaving] = useState(false)
+  useEffect(() => { setVals({}); setError(null) }, [kind])
+  const rest = (p, col) => {
+    if (!p.declared) return null
+    if (col === 'tps') return r2(p.tps_due - p.tps_paid)
+    if (col === 'tvq') return r2(p.tvq_due - p.tvq_paid)
+    return r2(p.remaining)
+  }
+  const cols = tpsTvq ? (part === 'tps' ? ['tps'] : part === 'tvq' ? ['tvq'] : ['tps', 'tvq']) : ['amount']
+  const total = r2(Object.values(vals).reduce((s, v) => s + r2(v.tps) + r2(v.tvq) + r2(v.amount) + r2(v.penalty), 0))
+  const gap = r2(amount - total)
+  function fillOldest() {
+    let left = amount
+    const out = {}
+    let last = null
+    for (const p of rows) {
+      for (const c of cols) {
+        const r = rest(p, c)
+        if (!r || r <= 0 || left <= 0) continue
+        const take = r2(Math.min(r, left))
+        out[p.start] = { ...(out[p.start] || {}), [c]: take }
+        left = r2(left - take); last = p.start
+      }
+    }
+    if (left > 0 && last) out[last] = { ...out[last], penalty: left }   // le surplus = penalites et interets
+    setVals(out)
+  }
+  const set = (start, c, v) => setVals({ ...vals, [start]: { ...(vals[start] || {}), [c]: v } })
+  async function link() {
+    setSaving(true); setError(null)
+    const lines = rows.filter(p => vals[p.start]).map(p => ({ period_start: p.start, period_end: p.end,
+      tps: r2(vals[p.start].tps), tvq: r2(vals[p.start].tvq), amount: r2(vals[p.start].amount), penalty: r2(vals[p.start].penalty) }))
+    try { await api.post(`/v1/bank/transactions/${tx.id}/match-government`, { kind, period_start: lines[0]?.period_start, period_end: lines[0]?.period_end, lines }); await onDone() }
+    catch (e) { setError(errText(e)); setSaving(false) }
+  }
+  const label = { tps: 'TPS', tvq: 'TVQ', amount: 'Montant' }
+  const inp = (p, c) => <input type="number" step="0.01" min="0" value={vals[p.start]?.[c] ?? ''} style={{ width: 90 }} onChange={e => set(p.start, c, e.target.value)} />
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
+        {tpsTvq && <select value={part} onChange={e => setPart(e.target.value)}>
+          <option value="both">TPS et TVQ</option><option value="tps">TPS seulement</option><option value="tvq">TVQ seulement</option>
+        </select>}
+        <button className="btn-secondary" style={{ fontSize: 12 }} onClick={fillOldest}>Remplir du plus vieux</button>
+        <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => setVals({})}>Vider</button>
+      </div>
+      <div style={{ maxHeight: 340, overflowY: 'auto', border: '1px solid var(--c-border)', borderRadius: 8 }}>
+        <table className="data-table" style={{ fontSize: 13, width: 'auto' }}>
+          <thead><tr><th>Période</th>{cols.map(c => <th key={c}>{label[c]} qui reste</th>)}{cols.map(c => <th key={c + 'p'}>{label[c]} payée ici</th>)}<th>Pénalités et intérêts</th></tr></thead>
+          <tbody>{rows.map(p => (
+            <tr key={p.start} style={vals[p.start] ? { background: 'var(--c-surface-2)' } : undefined}>
+              <td style={{ whiteSpace: 'nowrap' }}>{fmtD(p.start)} au {fmtD(p.end)}</td>
+              {cols.map(c => { const r = rest(p, c); return <td key={c} style={{ color: r ? undefined : C.muted }}>{r == null ? 'non déclaré' : fmtMoney(r)}</td> })}
+              {cols.map(c => <td key={c + 'p'}>{inp(p, c)}</td>)}
+              <td>{inp(p, 'penalty')}</td>
+            </tr>))}</tbody>
+        </table>
+      </div>
+      <div style={{ fontSize: 13 }}>Retrait <strong>{fmtMoney(amount)}</strong> · lignes {fmtMoney(total)} · {gap === 0
+        ? <strong style={{ color: C.green }}>tout est réparti</strong>
+        : <strong style={{ color: C.red }}>{gap > 0 ? `reste ${fmtMoney(gap)} à répartir` : `${fmtMoney(-gap)} de trop`}</strong>}</div>
+      {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
+      <div style={{ textAlign: 'right' }}><button className="btn-primary" disabled={gap !== 0 || total === 0 || saving} onClick={link}>Rattacher le versement</button></div>
     </div>
   )
 }
@@ -752,7 +848,8 @@ function TransactionModal({ txId, onClose, onChanged }) {
                 <button className="btn-secondary" style={{ fontSize: 12, padding: '2px 10px', marginLeft: 8 }} onClick={() => setPay(d.linked.payment_id)}>Paiement et chèques</button></>}
               {d.linked.kind === 'expense' && <>Dépense du {fmtD(d.linked.date)} · {d.linked.category || 'sans compte'}{d.linked.vendor ? ` · ${d.linked.vendor}` : ''} · {fmtMoney(d.linked.amount)} (TPS {fmtMoney(d.linked.tps)}, TVQ {fmtMoney(d.linked.tvq)}){d.linked.created_by_link ? ' — créée par l\'association' : ''}</>}
               {d.linked.kind === 'vendor_payment' && <>Paiement fournisseur du {fmtD(d.linked.date)} · {d.linked.payee} · {fmtMoney(d.linked.amount)}</>}
-              {d.linked.kind === 'government' && <>{deposit ? 'Remboursement' : 'Versement'} — {d.linked.type}, période du {fmtD(d.linked.period_start)} au {fmtD(d.linked.period_end)} · {deposit ? 'montant' : 'paie le dû'} {fmtMoney(deposit ? -d.linked.applied : d.linked.applied)}{d.linked.tps || d.linked.tvq ? ` (TPS ${fmtMoney(d.linked.tps)}, TVQ ${fmtMoney(d.linked.tvq)})` : ''}{d.linked.penalty > 0 && <strong style={{ color: C.red }}> · pénalités et intérêts {fmtMoney(d.linked.penalty)}</strong>}</>}
+              {d.linked.kind === 'government' && <>{deposit ? 'Remboursement' : 'Versement'} — {d.linked.type}, période du {fmtD(d.linked.period_start)} au {fmtD(d.linked.period_end)} · {deposit ? 'montant' : 'paie le dû'} {fmtMoney(deposit ? -d.linked.applied : d.linked.applied)}{d.linked.tps || d.linked.tvq ? ` (TPS ${fmtMoney(d.linked.tps)}, TVQ ${fmtMoney(d.linked.tvq)})` : ''}{d.linked.penalty > 0 && <strong style={{ color: C.red }}> · pénalités et intérêts {fmtMoney(d.linked.penalty)}</strong>}
+                {(d.linked.lines || []).map(l => <div key={l.period_start} style={{ color: C.muted }}>• {fmtD(l.period_start)} au {fmtD(l.period_end)} : {l.tps ? `TPS ${fmtMoney(l.tps)} ` : ''}{l.tvq ? `TVQ ${fmtMoney(l.tvq)} ` : ''}{l.amount ? `${fmtMoney(l.amount)} ` : ''}{l.penalty ? `· pénalités et intérêts ${fmtMoney(l.penalty)}` : ''}</div>)}</>}
               {(d.linked.items || []).map(i => <div key={i.id} style={{ color: C.muted }}>• {i.number || 'facture'} du {fmtD(i.date)}{i.vendor ? ` · ${i.vendor}` : ''} : {fmtMoney(i.amount)}{i.total != null && Math.abs(i.total - i.amount) > 0.004 ? ` payés ici, sur une facture de ${fmtMoney(i.total)}` : ''}</div>)}
             </div>
           </div>

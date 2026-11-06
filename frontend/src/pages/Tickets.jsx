@@ -4,6 +4,8 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../services/api'
 import NewTicketModal from '../components/NewTicketModal'
 import './Tickets.css'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
 
 const PRIORITY_LABELS = {
   faible:   { label: 'Faible',    color: '#6B7280' },
@@ -18,6 +20,19 @@ const STATUS_LABELS = {
   en_attente_client:   { label: "En attente d'une réponse",  color: '#7C3AED' },
   facture:             { label: 'Facturé',                  color: '#0891B2' },
   ferme:               { label: 'Fermé',                    color: '#6B7280' },
+}
+
+// TASK-057.1 : colonnes triables / filtrables (priorite triee par importance)
+const PRIORITY_RANK = { faible: 0, normal: 1, urgent: 2, critique: 3 }
+const COLUMNS = {
+  priority: { value: t => (PRIORITY_LABELS[t.priority] || PRIORITY_LABELS.normal).label, sort: t => PRIORITY_RANK[t.priority] ?? 1 },
+  title: { value: t => t.title },
+  company: { value: t => t.company_name },
+  contact: { value: t => t.contact_name },
+  assigned: { value: t => t.assigned_name },
+  status: { value: t => (STATUS_LABELS[t.status] || STATUS_LABELS.ouvert).label },
+  time: { value: t => t.total_minutes, type: 'number' },
+  seen: { value: t => t.last_opened_at, type: 'date' },
 }
 
 // Chaque puce est un interrupteur (clic = ajoute/retire du groupe) -- plusieurs
@@ -92,6 +107,7 @@ export default function Tickets() {
      t.company_name.toLowerCase().includes(search.toLowerCase()) ||
      (t.contact_name || '').toLowerCase().includes(search.toLowerCase()))
   )
+  const table = useTableSort(filtered, COLUMNS, 'tickets')
 
   return (
     <div className="page">
@@ -130,19 +146,19 @@ export default function Tickets() {
           <table className="tkt-table">
             <thead>
               <tr>
-                <th>Priorité</th>
-                <th>Titre</th>
-                <th>Compagnie</th>
-                <th>Contact</th>
-                <th>Assigné</th>
-                <th>Statut</th>
-                <th style={{ textAlign: 'right' }}>Temps</th>
-                <th>Vu</th>
+                <SortTh t={table} k="priority">Priorité</SortTh>
+                <SortTh t={table} k="title">Titre</SortTh>
+                <SortTh t={table} k="company">Compagnie</SortTh>
+                <SortTh t={table} k="contact">Contact</SortTh>
+                <SortTh t={table} k="assigned">Assigné</SortTh>
+                <SortTh t={table} k="status">Statut</SortTh>
+                <SortTh t={table} k="time" style={{ textAlign: 'right' }}>Temps</SortTh>
+                <SortTh t={table} k="seen">Vu</SortTh>
                 <th></th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map(t => {
+              {table.rows.map(t => {
                 const p = PRIORITY_LABELS[t.priority] || PRIORITY_LABELS.normal
                 const s = STATUS_LABELS[t.status] || STATUS_LABELS.ouvert
                 return (
@@ -161,7 +177,7 @@ export default function Tickets() {
                   </tr>
                 )
               })}
-              {filtered.length === 0 && (
+              {table.rows.length === 0 && (
                 <tr><td colSpan={9} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: '24px' }}>Aucun ticket</td></tr>
               )}
             </tbody>

@@ -3,6 +3,18 @@ import { useNavigate } from 'react-router-dom'
 import api from '../../services/api'
 import Autocomplete from '../../components/Autocomplete'
 import { C, EMPTY, fmtMoney, th, thR, td, tdR, headRow, rowStyle, Card, Modal, Field, CategorySelect, Filters, useRefs, errText } from './common'
+import useTableSort from '../../hooks/useTableSort'
+import { SortTh } from '../../components/SortableTable'
+
+// TASK-057.1 : colonnes triables / filtrables
+const VENDOR_COLUMNS = {
+  name: { value: v => v.name },
+  account: { value: v => v.account_number },
+  email: { value: v => v.email },
+  phone: { value: v => v.phone },
+  bills: { value: v => v.bill_count || 0, type: 'number' },
+  due: { value: v => v.balance_due, type: 'number' },
+}
 
 const EMPTY_FORM = { name: '', email: '', phone: '', address: '', notes: '', company_id: null, default_category_id: null, is_active: true }
 // TASK-044.6 : un fournisseur = une compagnie avec la pastille « fournisseur » ; cette page n'en est que le filtre
@@ -38,6 +50,7 @@ export default function Vendors() {
     } catch (e) { setError(errText(e)) }
   }
 
+  const table = useTableSort(shown, VENDOR_COLUMNS, 'vendors')
   return (
     <div className="page">
       <div className="page-header">
@@ -52,11 +65,11 @@ export default function Vendors() {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 720, borderCollapse: 'collapse', fontSize: 13 }}>
             <thead><tr style={headRow}>
-              <th style={th}>Nom</th><th style={th}>Fiche compagnie</th><th style={th}>Courriel</th><th style={th}>Téléphone</th>
-              <th style={thR}>Factures</th><th style={thR}>À payer</th>
+              <SortTh t={table} k="name" style={th}>Nom</SortTh><SortTh t={table} k="account" style={th}>Fiche compagnie</SortTh><SortTh t={table} k="email" style={th}>Courriel</SortTh><SortTh t={table} k="phone" style={th}>Téléphone</SortTh>
+              <SortTh t={table} k="bills" style={thR}>Factures</SortTh><SortTh t={table} k="due" style={thR}>À payer</SortTh>
             </tr></thead>
             <tbody>
-              {shown.map(v => (
+              {table.rows.map(v => (
                 <tr key={v.id} style={rowStyle} onClick={() => { setError(''); setEdit({ ...EMPTY_FORM, ...v }) }}>
                   <td style={{ ...td, fontWeight: 600, color: v.is_active && v.fournisseur ? undefined : C.faint }}>{v.name}{!v.is_active ? ' (inactif)' : !v.fournisseur ? ' (pastille retirée)' : ''}</td>
                   <td style={td}>{v.company_id ? <span style={{ color: C.link }} onClick={e => { e.stopPropagation(); navigate(`/companies/${v.company_id}`) }}>{v.account_number || 'Ouvrir'}</span> : <span style={{ color: C.faint }}>pas encore reliée</span>}</td>
@@ -66,7 +79,7 @@ export default function Vendors() {
                   <td style={{ ...tdR, fontWeight: 600, color: v.balance_due > 0 ? 'var(--c-text)' : C.faint }}>{fmtMoney(v.balance_due)}</td>
                 </tr>
               ))}
-              {!shown.length && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucun fournisseur.</td></tr>}
+              {!table.rows.length && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucun fournisseur.</td></tr>}
             </tbody>
           </table>
         </div>

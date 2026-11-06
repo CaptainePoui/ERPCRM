@@ -9,8 +9,21 @@ import UnsavedChangesPrompt from '../components/UnsavedChangesPrompt'
 import useUnsavedChangesGuard from '../hooks/useUnsavedChangesGuard'
 import { parseDay } from '../utils/date'
 import { askConfirm, askChoice } from '../components/Dialog'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
 
 const PRIORITY_LABELS = { basse: 'Basse', normale: 'Normale', haute: 'Haute', urgente: 'Urgente' }
+// TASK-057.1 : colonnes triables / filtrables de la liste des taches (priorite triee par importance)
+const PRIORITY_RANK = { basse: 0, normale: 1, haute: 2, urgente: 3 }
+const TH_STYLE = { padding: '10px 8px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: 'var(--c-muted)' }
+const TASK_COLUMNS = {
+  title: { value: t => t.title },
+  company: { value: t => t.company_name },
+  assigned: { value: t => t.assigned_name },
+  priority: { value: t => PRIORITY_LABELS[t.priority] || t.priority, sort: t => PRIORITY_RANK[t.priority] ?? 1 },
+  status: { value: t => STATUS_LABELS[t.status] || t.status },
+  due: { value: t => t.due_date ? `${t.due_date}${t.due_time ? ' ' + t.due_time : ''}` : null, type: 'date' },
+}
 const PRIORITY_COLORS = { basse: 'var(--c-muted)', normale: 'var(--brand)', haute: '#D97706', urgente: '#DC2626' }
 const STATUS_LABELS = {
   en_cours: 'En cours',
@@ -1249,6 +1262,7 @@ export default function Tasks({ defaultView = 'list' }) {
     if (filterPriority && t.priority !== filterPriority) return false
     return true
   })
+  const table = useTableSort(filtered, TASK_COLUMNS, 'tasks')
 
   const MONTH_NAMES = ['Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin', 'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre']
 
@@ -1340,19 +1354,19 @@ export default function Tasks({ defaultView = 'list' }) {
                 <thead>
                   <tr style={{ background: 'var(--c-surface-2)', borderBottom: '1px solid var(--c-border)' }}>
                     <th style={{ width: 36 }} />
-                    <th style={{ padding: '10px 8px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: 'var(--c-muted)' }}>Titre</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: 'var(--c-muted)' }}>Compagnie</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: 'var(--c-muted)' }}>Assigné</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: 'var(--c-muted)' }}>Priorité</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: 'var(--c-muted)' }}>Statut</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'left', fontSize: 12, fontWeight: 600, color: 'var(--c-muted)' }}>Date prévue</th>
+                    <SortTh t={table} k="title" style={TH_STYLE}>Titre</SortTh>
+                    <SortTh t={table} k="company" style={TH_STYLE}>Compagnie</SortTh>
+                    <SortTh t={table} k="assigned" style={TH_STYLE}>Assigné</SortTh>
+                    <SortTh t={table} k="priority" style={TH_STYLE}>Priorité</SortTh>
+                    <SortTh t={table} k="status" style={TH_STYLE}>Statut</SortTh>
+                    <SortTh t={table} k="due" style={TH_STYLE}>Date prévue</SortTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {filtered.map(t => (
+                  {table.rows.map(t => (
                     <TaskRow key={t.id} task={t} onToggle={handleToggle} onSelect={setSelectedTask} />
                   ))}
-                  {filtered.length === 0 && (
+                  {table.rows.length === 0 && (
                     <tr><td colSpan={7} style={{ textAlign: 'center', padding: '32px 0', color: 'var(--c-faint)', fontSize: 14 }}>Aucune tâche</td></tr>
                   )}
                 </tbody>

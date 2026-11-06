@@ -61,6 +61,8 @@ class PaymentAllocation(Base):
     payment_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("client_payments.id", ondelete="CASCADE"), nullable=False)
     invoice_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id", ondelete="RESTRICT"), nullable=False)
     amount_allocated: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    # TASK-042.17 : faite par le credit du client (client_credit.pay_invoice) -- le vrai depot la retire a son arrivee
+    from_credit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     payment: Mapped["ClientPayment"] = relationship("ClientPayment", back_populates="allocations")

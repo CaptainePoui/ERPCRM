@@ -25,6 +25,8 @@ Une fausse piste mineure n'a pas besoin d'une entree complete -- utiliser le jug
 
 ## Alimenter Graphiti
 
+**Mise a jour de Graphiti : seulement avec le GO de Philippe (2026-11-05 : « change les regles pour attendre mon go pour mettre a jour les trucs »)** -- a la fin d'un sujet, proposer en une phrase les faits a ecrire (concepts touches), puis attendre son GO ; jamais d'ecriture Graphiti sans GO. Raison : chaque mise a jour coute des jetons (relecture des noeuds, ecriture, verification). La consultation de Graphiti (lecture) reste inchangee.
+
 Chacune des trois mises a jour ci-dessus (PLATFORM_TASKS/BUILD_HISTORY, ERRORS_LESSONS, ARCHITECTURE_PLATFORM) doit aussi se refleter dans Graphiti -- la synchronisation documentaire n'est pas terminee tant que cette etape n'est pas faite. **Ne jamais utiliser `add_memory`** pour ca (extraction LLM generique, lente ~20-25 min et de mauvaise qualite sur ce materiel -- voir TASK-040.5) : le graphe ERPCRM/SIPV est deja construit concept par concept avec de vrais noms (Compagnies, Facturation, Ticket... jamais un numero TASK-XXX comme nom de noeud).
 
 Procedure (rapide, quelques secondes, pas de raison de sauter cette etape par souci de temps) :

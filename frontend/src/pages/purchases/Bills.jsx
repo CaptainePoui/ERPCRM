@@ -12,6 +12,19 @@ import { recurringState } from './Expenses'
 import { PaymentModal } from './Payments'
 import HistoryButton from '../../components/HistoryButton'
 import { askConfirm, showAlert } from '../../components/Dialog'
+import useTableSort from '../../hooks/useTableSort'
+import { SortTh } from '../../components/SortableTable'
+
+// TASK-057.1 : colonnes triables / filtrables
+const BILL_COLUMNS = {
+  date: { value: b => b.bill_date, type: 'date' },
+  number: { value: b => b.bill_number },
+  vendor: { value: b => b.vendor_name },
+  status: { value: b => (BILL_STATUS[b.status] || [b.status])[0] },
+  due: { value: b => b.due_date, type: 'date' },
+  total: { value: b => b.total, type: 'number' },
+  balance: { value: b => b.balance, type: 'number' },
+}
 
 const toNum = v => parseFloat(v) || 0
 const lineAmount = l => Math.round(toNum(l.qty) * toNum(l.rate) * 100) / 100
@@ -68,7 +81,8 @@ export function PurchaseBills() {
   const due = shown.reduce((s, b) => s + b.balance, 0)
   const vendorName = vendors.find(v => v.id === vendorId)?.name
 
-  const revealed = useReveal(shown, 100, shown.length)   // affichees au defilement, par 100
+  const table = useTableSort(shown, BILL_COLUMNS, 'bills')
+  const revealed = useReveal(table.rows, 100, `${shown.length}|${table.resetKey}`)   // affichees au defilement, par 100
   return (
     <div className="page">
       <div className="page-header">
@@ -87,8 +101,8 @@ export function PurchaseBills() {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 820, borderCollapse: 'collapse', fontSize: 13 }}>
             <thead><tr style={headRow}>
-              <th style={th}>Date</th><th style={th}>N°</th><th style={th}>Fournisseur</th><th style={th}>Statut</th>
-              <th style={th}>Échéance</th><th style={thR}>Montant</th><th style={thR}>Solde dû</th>
+              <SortTh t={table} k="date" style={th}>Date</SortTh><SortTh t={table} k="number" style={th}>N°</SortTh><SortTh t={table} k="vendor" style={th}>Fournisseur</SortTh><SortTh t={table} k="status" style={th}>Statut</SortTh>
+              <SortTh t={table} k="due" style={th}>Échéance</SortTh><SortTh t={table} k="total" style={thR}>Montant</SortTh><SortTh t={table} k="balance" style={thR}>Solde dû</SortTh>
             </tr></thead>
             <tbody>
               {rows === null && <tr><td colSpan={7} style={{ ...td, textAlign: 'center', color: C.muted }}>Chargement...</td></tr>}
@@ -106,7 +120,7 @@ export function PurchaseBills() {
                   </tr>
                 )
               })}
-              {rows && !shown.length && <tr><td colSpan={7} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucune facture.</td></tr>}
+              {rows && !table.rows.length && <tr><td colSpan={7} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucune facture.</td></tr>}
             </tbody>
           </table>
           {revealed.more && <div ref={revealed.sentinelRef} style={{ fontSize: 12, color: C.muted, padding: 8, textAlign: 'center' }}>…</div>}

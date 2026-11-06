@@ -6,6 +6,18 @@ import {
   CategorySelect, TaxTotals, TAX_CODES, TAX_MODES, AllocationTable, allocList, allocSum, computeTaxes, useRefs, errText,
 } from './common'
 import { askConfirm } from '../../components/Dialog'
+import useTableSort from '../../hooks/useTableSort'
+import { SortTh } from '../../components/SortableTable'
+
+// TASK-057.1 : colonnes triables / filtrables
+const VCREDIT_COLUMNS = {
+  date: { value: c => c.credit_date, type: 'date' },
+  number: { value: c => c.credit_number },
+  vendor: { value: c => c.vendor_name },
+  status: { value: c => c.remaining > 0.005 ? 'Ouvert' : 'Appliqué' },
+  total: { value: c => c.total, type: 'number' },
+  remaining: { value: c => c.remaining, type: 'number' },
+}
 
 // Avoir fournisseur (remboursement, retour) : reduit les factures du meme fournisseur ; ses taxes
 // diminuent les CTI/RTI de la periode.
@@ -86,6 +98,7 @@ export function PurchaseCredits() {
     if (x) { setEdit(x); setParams({}, { replace: true }) }
   }, [rows])
   const open = (rows || []).reduce((s, c) => s + c.remaining, 0)
+  const table = useTableSort(rows || [], VCREDIT_COLUMNS, 'vendor-credits')
 
   return (
     <div className="page">
@@ -97,11 +110,11 @@ export function PurchaseCredits() {
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 720, borderCollapse: 'collapse', fontSize: 13 }}>
             <thead><tr style={headRow}>
-              <th style={th}>Date</th><th style={th}>N°</th><th style={th}>Fournisseur</th><th style={th}>Statut</th><th style={thR}>Montant</th><th style={thR}>Reste</th>
+              <SortTh t={table} k="date" style={th}>Date</SortTh><SortTh t={table} k="number" style={th}>N°</SortTh><SortTh t={table} k="vendor" style={th}>Fournisseur</SortTh><SortTh t={table} k="status" style={th}>Statut</SortTh><SortTh t={table} k="total" style={thR}>Montant</SortTh><SortTh t={table} k="remaining" style={thR}>Reste</SortTh>
             </tr></thead>
             <tbody>
               {rows === null && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: C.muted }}>Chargement...</td></tr>}
-              {(rows || []).map(c => (
+              {table.rows.map(c => (
                 <tr key={c.id} style={rowStyle} onClick={() => setEdit(c)}>
                   <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtD(c.credit_date)}</td>
                   <td style={td}>{c.credit_number || EMPTY}</td>

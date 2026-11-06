@@ -62,6 +62,20 @@ async def invoice_balances(db: AsyncSession, invoice_ids: list) -> dict:
     return await settled_amounts(db, invoice_ids)
 
 
+async def deposit_balances(db: AsyncSession, invoice_ids: list) -> dict:
+    """Comme invoice_balances, sans la part payee par le credit du client : pour un depot, une facture payee par son
+    credit reste a payer -- le depot la paie et le credit redevient disponible (TASK-042.17, Philippe 2026-11-05)."""
+    from app.core.client_credit import credit_parts
+    paid, cred = await invoice_balances(db, invoice_ids), await credit_parts(db, invoice_ids)
+    return {iid: (paid.get(iid) or Decimal("0")) - (cred.get(iid) or Decimal("0")) for iid in set(paid) | set(cred)}
+
+
+def _open_for_deposit():
+    """Facture ouverte, ou payee (en tout ou en partie) par le credit du client (TASK-042.17)."""
+    credited = select(PaymentAllocation.invoice_id).where(PaymentAllocation.from_credit.is_(True))
+    return Invoice.status.in_(OPEN_STATUSES) | ((Invoice.status == "payee") & Invoice.id.in_(credited))
+
+
 def invoice_dict(inv: Invoice, paid: Decimal, company_name: str) -> dict:
     return {
         "id": str(inv.id), "number": inv.number, "company_id": str(inv.company_id), "company_name": company_name,
@@ -141,12 +155,12 @@ async def suggestions(db: AsyncSession, tx: BankTransaction, limit: int = 8) -> 
     # Factures ouvertes
     invs = (await db.execute(
         select(Invoice).where(
-            Invoice.status.in_(OPEN_STATUSES),
+            _open_for_deposit(),
             Invoice.issue_date <= tx.posted_date + timedelta(days=10),
             Invoice.issue_date >= tx.posted_date - timedelta(days=400),
         )
     )).scalars().all()
-    paid = await invoice_balances(db, [i.id for i in invs])
+    paid = await deposit_balances(db, [i.id for i in invs])
     cands = []
     for inv in invs:
         bal = inv.total - (paid.get(inv.id) or Decimal("0"))
@@ -206,9 +220,9 @@ async def exact_options(db: AsyncSession, fam_ids, amount: Decimal, day: date) -
     la famille du client (j plus vieilles qui n'ont rien recu + k plus vieux restes, ou le reste d'une seule facture).
     Sert aux depots (best_exact) et aux recus de carte sans n° de facture (card_receipts, TASK-042.14)."""
     open_invs = (await db.execute(select(Invoice).where(
-        Invoice.company_id.in_(fam_ids), Invoice.status.in_(OPEN_STATUSES), Invoice.credit_of_id.is_(None),
+        Invoice.company_id.in_(fam_ids), _open_for_deposit(), Invoice.credit_of_id.is_(None),
         Invoice.issue_date <= day + timedelta(days=10)).order_by(Invoice.issue_date, Invoice.number))).scalars().all()
-    paid = await invoice_balances(db, [i.id for i in open_invs])
+    paid = await deposit_balances(db, [i.id for i in open_invs])
     fresh, rests = [], []
     for inv in open_invs:
         already = paid.get(inv.id) or Decimal("0")
@@ -462,6 +476,33 @@ async def _bills_by_amount(db: AsyncSession, tx: BankTransaction) -> dict | None
             "vendor_id": str(vid), "vendor_name": vendor.name if vendor else None,
             "bill_numbers": [b.bill_number or "" for b, _ in picked],
             "allocations": [{"bill_id": str(b.id), "amount": float(bal)} for b, bal in picked]}
+
+
+_REVENU_QUEBEC = re.compile(r"REVENU\s*QU[EÉ]BEC", re.I)
+
+
+async def best_government(db: AsyncSession, tx: BankTransaction) -> dict | None:
+    """Versement de TPS/TVQ (Philippe 2026-11-05 : « mon paiement de taxes doit etre vu et associe… je le veux
+    automatique ») : retrait a Revenu Quebec dont le montant egale exactement le reste a payer d'UNE seule periode
+    declaree terminee avant le retrait (montant declare s'il est saisi, sinon le solde calcule par ERPCRM).
+    Deux periodes possibles ou aucune -> None (a rattacher a la main dans Banque)."""
+    if tx.amount >= 0 or not _REVENU_QUEBEC.search(f"{tx.payee or ''} {tx.description or ''}"):
+        return None
+    from app.core import clock
+    from app.core.government import obligation_status
+    from app.api.v1.endpoints.taxes import _context, _periods, _state, _summary
+    freq, lock, fiscal = await _context(db, None)
+    today, amount, found = clock.today(), -Decimal(tx.amount), []
+    for start, end in _periods(today, freq, fiscal, 16):
+        if _state(start, end, lock, today) != "declaree" or end >= tx.posted_date:
+            continue
+        st = await obligation_status(db, "tps_tvq", start, end)
+        rest = st["remaining"] if st["declared"] else (await _summary(db, start, end))["balance"]
+        if Decimal(str(rest)) == amount:
+            found.append((start, end))
+    if len(found) != 1:
+        return None
+    return {"kind": "tps_tvq", "period_start": found[0][0], "period_end": found[0][1]}
 
 
 async def best_exact_withdrawal(db: AsyncSession, tx: BankTransaction) -> dict | None:

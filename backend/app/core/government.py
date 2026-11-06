@@ -28,11 +28,17 @@ async def obligation_status(db: AsyncSession, kind: str, start: date, end: date,
     if exclude_payment_id:
         q = q.where(TaxPayment.id != exclude_payment_id)
     paid = Decimal((await db.execute(q)).scalar())
+    # TASK-043.7 : paye par taxe, pour remplir un versement reparti sur plusieurs trimestres (TPS seule, TVQ seule)
+    tps_paid, tvq_paid = (Decimal(x) for x in (await db.execute(select(
+        func.coalesce(func.sum(TaxPayment.tps_amount), 0), func.coalesce(func.sum(TaxPayment.tvq_amount), 0)).where(
+        TaxPayment.kind == kind, TaxPayment.period_start == start, TaxPayment.period_end == end))).one())
     if ob is None:
-        return {"declared": False, "due": None, "tps_due": None, "tvq_due": None, "paid": float(paid), "remaining": None}
+        return {"declared": False, "due": None, "tps_due": None, "tvq_due": None, "paid": float(paid), "remaining": None,
+                "tps_paid": float(tps_paid), "tvq_paid": float(tvq_paid)}
     due = (ob.tps_due + ob.tvq_due) if kind == "tps_tvq" else ob.amount_due
     return {"declared": True, "due": float(due), "tps_due": float(ob.tps_due), "tvq_due": float(ob.tvq_due),
-            "paid": float(paid), "remaining": float(max(ZERO, due - paid)), "notes": ob.notes}
+            "paid": float(paid), "remaining": float(max(ZERO, due - paid)), "notes": ob.notes,
+            "tps_paid": float(tps_paid), "tvq_paid": float(tvq_paid)}
 
 
 def split(amount: Decimal, status: dict, kind: str, fallback_ratio: Decimal | None = None) -> dict:
@@ -63,17 +69,17 @@ def period_options(kind: str, fiscal_start_month: int, today: date | None = None
         start = date(today.year if today.month >= fiscal_start_month else today.year - 1, fiscal_start_month, 1)
         while _add_months(start, 3) <= today:
             start = _add_months(start, 3)
-        for _ in range(16):
+        for _ in range(32):        # 8 ans : versements payes jusqu'a ~2 ans en retard (TASK-043.7)
             out.append({"start": start, "end": _add_months(start, 3) - timedelta(days=1)})
             start = _add_months(start, -3)
     elif kind == "impot_societe":
         y = today.year if today.month >= fiscal_start_month else today.year - 1
-        for k in range(6):
+        for k in range(8):
             s = date(y - k, fiscal_start_month, 1)
             out.append({"start": s, "end": _add_months(s, 12) - timedelta(days=1)})
     else:
         s = date(today.year, today.month, 1)
-        for _ in range(24):
+        for _ in range(84):
             out.append({"start": s, "end": _add_months(s, 1) - timedelta(days=1)})
             s = _add_months(s, -1)
     return out

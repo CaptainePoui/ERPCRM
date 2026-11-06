@@ -3,6 +3,17 @@ import { useNavigate } from 'react-router-dom'
 import api from '../services/api'
 import useProgressiveList, { useReveal } from '../hooks/useProgressiveList'
 import { contrastText } from '../utils/color'
+import useTableSort from '../hooks/useTableSort'
+import { SortTh } from '../components/SortableTable'
+
+// TASK-057.1 : colonnes triables / filtrables
+const COLUMNS = {
+  name: { value: c => c.name },
+  pastilles: { value: c => c.statuses.map(s => s.name).join(' ') },
+  city: { value: c => c.city },
+  manager: { value: c => c.internal_manager?.full_name },
+  account: { value: c => c.account_number },
+}
 import './Companies.css'
 
 export default function Companies() {
@@ -22,7 +33,8 @@ export default function Companies() {
     (c.city || '').toLowerCase().includes(search.toLowerCase())) &&
     (!pastille || c.statuses.some(s => s.id === pastille))
   )
-  const revealed = useReveal(filtered, 100, `${search}|${pastille}`)
+  const table = useTableSort(filtered, COLUMNS, 'companies')
+  const revealed = useReveal(table.rows, 100, `${search}|${pastille}|${table.resetKey}`)
 
   return (
     <div className="page">
@@ -57,15 +69,15 @@ export default function Companies() {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Compagnie</th>
-                <th>Pastilles</th>
-                <th>Ville</th>
-                <th>Gestionnaire</th>
-                <th>Compte</th>
+                <SortTh t={table} k="name">Compagnie</SortTh>
+                <SortTh t={table} k="pastilles">Pastilles</SortTh>
+                <SortTh t={table} k="city">Ville</SortTh>
+                <SortTh t={table} k="manager">Gestionnaire</SortTh>
+                <SortTh t={table} k="account">Compte</SortTh>
               </tr>
             </thead>
             <tbody>
-              {filtered.length === 0 ? (
+              {table.rows.length === 0 ? (
                 <tr><td colSpan={5} className="empty-row">Aucune compagnie trouvée</td></tr>
               ) : revealed.shown.map(c => (
                 <tr key={c.id} className="clickable-row" onClick={() => navigate(`/companies/${c.id}`)}>
