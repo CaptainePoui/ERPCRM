@@ -1207,7 +1207,7 @@ async def transaction_detail(tx_id: uuid.UUID, db: AsyncSession = Depends(get_db
                 out["linked"].update(
                     tps=float(sum(r.tps_amount for r in rows)), tvq=float(sum(r.tvq_amount for r in rows)),
                     applied=float(sum(r.tps_amount + r.tvq_amount + r.amount for r in rows)), penalty=float(sum(r.penalty_amount for r in rows)),
-                    lines=[{"period_start": r.period_start, "period_end": r.period_end, "tps": float(r.tps_amount), "tvq": float(r.tvq_amount),
+                    lines=[{"kind": KINDS.get(r.kind, r.kind), "period_start": r.period_start, "period_end": r.period_end, "tps": float(r.tps_amount), "tvq": float(r.tvq_amount),
                             "amount": float(r.amount), "penalty": float(r.penalty_amount)} for r in rows])
     elif tx.vendor_payment_id:
         p = (await db.execute(select(VendorPayment).where(VendorPayment.id == tx.vendor_payment_id).execution_options(populate_existing=True))).scalar_one_or_none()
@@ -1247,8 +1247,11 @@ def _gov_label(rows: list) -> str:
     from app.core.government import KINDS
     rows = sorted(rows, key=lambda r: r.period_start)
     tp, pen = rows[0], sum(r.penalty_amount for r in rows)
+    what = " + ".join(dict.fromkeys(KINDS.get(r.kind, r.kind) for r in rows))       # TASK-043.7 : plusieurs dossiers
     when = f"{tp.period_start} au {tp.period_end}" if len(rows) == 1 else f"{len(rows)} périodes, du {tp.period_start} au {rows[-1].period_end}"
-    return f"Versement — {KINDS.get(tp.kind, tp.kind)} ({when})" + (f" dont {pen} $ de pénalités et intérêts" if pen else "")
+    if sum(r.tps_amount + r.tvq_amount + r.amount + r.penalty_amount for r in rows) < 0:   # remboursement (depot)
+        return f"Remboursement — {what} ({when})" + (f" dont {-pen} $ d'intérêts" if pen else "")
+    return f"Versement — {what} ({when})" + (f" dont {pen} $ de pénalités et intérêts" if pen else "")
 
 
 class GovernmentMatchIn(BaseModel):
@@ -1264,6 +1267,7 @@ class GovernmentMatchIn(BaseModel):
 
 
 class GovLineIn(BaseModel):
+    kind: str | None = None     # TASK-043.7 : un meme retrait paie plusieurs dossiers (TPS/TVQ, impot, retenues, 911) ; vide = kind du versement
     period_start: date
     period_end: date
     tps: float = 0
@@ -1327,41 +1331,45 @@ async def match_government(tx_id: uuid.UUID, p: GovernmentMatchIn, db: AsyncSess
 
 async def _create_government_lines(db: AsyncSession, tx: BankTransaction, p: GovernmentMatchIn, user_id) -> None:
     """TASK-043.7 : un retrait = un versement par periode (meme bank_transaction_id) ; la somme des lignes (taxe + penalites)
-    doit egaler le retrait au cent pres. tx.tax_payment_id pointe la premiere ligne."""
+    doit egaler le retrait au cent pres. tx.tax_payment_id pointe la premiere ligne. Chaque ligne a son type (un meme retrait
+    paie TVQ + retenues + 911…). Un depot = remboursement (ou credit rendu) : lignes saisies en positif, gardees en negatif ;
+    ses « penalites » = interets verses par le gouvernement."""
     from app.core.government import KINDS
     from app.models.tax import TaxPayment
-    if tx.amount >= 0:
-        raise HTTPException(status_code=400, detail="Plusieurs périodes : seulement pour un retrait")
     if p.kind not in KINDS:
         raise HTTPException(status_code=400, detail="Type de versement inconnu")
     D = lambda v: Decimal(str(v)).quantize(Decimal("0.01"))
+    sign = Decimal("-1") if tx.amount > 0 else Decimal("1")
     rows, total, seen = [], Decimal("0"), set()
     for ln in sorted(p.lines, key=lambda l: l.period_start):
+        kind = ln.kind or p.kind
+        if kind not in KINDS:
+            raise HTTPException(status_code=400, detail="Type de versement inconnu")
         if ln.period_end < ln.period_start:
             raise HTTPException(status_code=400, detail="Période invalide")
-        if (ln.period_start, ln.period_end) in seen:
-            raise HTTPException(status_code=400, detail=f"Période du {ln.period_start} en double")
-        seen.add((ln.period_start, ln.period_end))
+        if (kind, ln.period_start, ln.period_end) in seen:
+            raise HTTPException(status_code=400, detail=f"{KINDS[kind]} : période du {ln.period_start} en double")
+        seen.add((kind, ln.period_start, ln.period_end))
         tps, tvq, amt, pen = D(ln.tps), D(ln.tvq), D(ln.amount), D(ln.penalty)
         if min(tps, tvq, amt, pen) < 0:
             raise HTTPException(status_code=400, detail="Montants négatifs refusés")
-        if p.kind == "tps_tvq" and amt:
+        if kind == "tps_tvq" and amt:
             raise HTTPException(status_code=400, detail="TPS/TVQ : utilisez les colonnes TPS et TVQ")
-        if p.kind != "tps_tvq" and (tps or tvq):
+        if kind != "tps_tvq" and (tps or tvq):
             raise HTTPException(status_code=400, detail="TPS et TVQ : seulement pour un versement de TPS/TVQ")
         if not (tps + tvq + amt + pen):
             continue
-        rows.append((ln, tps, tvq, amt, pen))
+        rows.append((ln, kind, tps * sign, tvq * sign, amt * sign, pen * sign))
         total += tps + tvq + amt + pen
     if not rows:
         raise HTTPException(status_code=400, detail="Aucun montant saisi")
-    if total != -Decimal(tx.amount):
-        raise HTTPException(status_code=400, detail=f"Les lignes font {total} $, le retrait {-Decimal(tx.amount)} $")
+    if total != abs(Decimal(tx.amount)):
+        raise HTTPException(status_code=400, detail=f"Les lignes font {total} $, la transaction {abs(Decimal(tx.amount))} $")
     note = f"Retrait bancaire du {tx.posted_date} : {tx.description}" + (f" — {tx.payee}" if tx.payee else "") + (
         f" (réparti sur {len(rows)} périodes)" if len(rows) > 1 else "") + (f" — {p.note}" if p.note else "")
     tps_rows = []
-    for ln, tps, tvq, amt, pen in rows:
-        tp = TaxPayment(kind=p.kind, payment_date=tx.posted_date, period_start=ln.period_start, period_end=ln.period_end,
+    for ln, kind, tps, tvq, amt, pen in rows:
+        tp = TaxPayment(kind=kind, payment_date=tx.posted_date, period_start=ln.period_start, period_end=ln.period_end,
                         tps_amount=tps, tvq_amount=tvq, amount=amt, penalty_amount=pen, method="Banque", reference=tx.reference,
                         notes=note, bank_transaction_id=tx.id, created_by=user_id)
         db.add(tp)

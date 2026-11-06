@@ -487,7 +487,7 @@ function GovernmentForm({ tx, onDone }) {
     <div className="form-group"><label>Type de versement</label>
       <select value={kind} disabled={refund} onChange={e => setKind(e.target.value)}>{GOV_KINDS.filter(([v]) => !refund || v === 'tps_tvq').map(([v, l]) => <option key={v} value={v}>{refund ? 'Remboursement de TPS/TVQ (trimestre)' : l}</option>)}</select></div>
   )
-  const modeTabs = !refund && (
+  const modeTabs = (
     <div className="filter-tabs">
       <button className={`filter-tab${!multi ? ' active' : ''}`} onClick={() => setMulti(false)}>Une période</button>
       <button className={`filter-tab${multi ? ' active' : ''}`} onClick={() => setMulti(true)}>Plusieurs périodes</button>
@@ -496,8 +496,7 @@ function GovernmentForm({ tx, onDone }) {
   if (multi) return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {modeTabs}
-      <div className="form-grid">{kindSelect}</div>
-      <GovernmentLines tx={tx} kind={kind} periods={periods} onDone={onDone} />
+      <GovernmentLines tx={tx} initialKind={kind} onDone={onDone} />
     </div>
   )
   return (
@@ -541,15 +540,26 @@ function GovernmentForm({ tx, onDone }) {
 // un retrait reparti sur plusieurs periodes ; chaque ligne = la taxe payee pour la periode + ses penalites et interets.
 // « Remplir du plus vieux » : le reste du, de la plus vieille periode terminee avant le retrait (jamais paye d'avance).
 const r2 = v => Math.round((parseFloat(v) || 0) * 100) / 100
-function GovernmentLines({ tx, kind, periods, onDone }) {
-  const tpsTvq = kind === 'tps_tvq'
-  const amount = r2(-tx.amount)
-  const rows = periods.filter(p => p.end < tx.posted_date).slice().sort((a, b) => a.start < b.start ? -1 : 1)
-  const [vals, setVals] = useState({})              // { start: { tps, tvq, amount, penalty } }
+// Un retrait peut payer plusieurs dossiers (TVQ + retenues + 911…) : chaque ligne a son type ; on choisit le type, on
+// remplit ses periodes, on passe au suivant -- le total compte toutes les lignes. Un depot = remboursement (ou credit
+// rendu) : memes lignes, « interets » = verses par le gouvernement.
+function GovernmentLines({ tx, initialKind, onDone }) {
+  const refund = tx.amount > 0
+  const amount = r2(Math.abs(tx.amount))
+  const [kind, setKind] = useState(initialKind)
+  const [periods, setPeriods] = useState({})        // { kind: [...] }
+  const [vals, setVals] = useState({})              // { 'kind|start': { kind, start, end, tps, tvq, amount, penalty } }
   const [part, setPart] = useState('both')
   const [error, setError] = useState(null)
   const [saving, setSaving] = useState(false)
-  useEffect(() => { setVals({}); setError(null) }, [kind])
+  useEffect(() => {
+    if (periods[kind]) return
+    api.get('/v1/taxes/government/periods', { params: { kind } }).then(r => setPeriods(ps => ({ ...ps, [kind]: r.data }))).catch(e => setError(errText(e)))
+  }, [kind])
+  const tpsTvq = kind === 'tps_tvq'
+  const rows = (periods[kind] || []).filter(p => p.end < tx.posted_date).slice()
+    .sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : 1)
+  const key = p => `${kind}|${p.start}|${p.end}`
   const rest = (p, col) => {
     if (!p.declared) return null
     if (col === 'tps') return r2(p.tps_due - p.tps_paid)
@@ -557,48 +567,55 @@ function GovernmentLines({ tx, kind, periods, onDone }) {
     return r2(p.remaining)
   }
   const cols = tpsTvq ? (part === 'tps' ? ['tps'] : part === 'tvq' ? ['tvq'] : ['tps', 'tvq']) : ['amount']
-  const total = r2(Object.values(vals).reduce((s, v) => s + r2(v.tps) + r2(v.tvq) + r2(v.amount) + r2(v.penalty), 0))
+  const lineSum = v => r2(v.tps) + r2(v.tvq) + r2(v.amount) + r2(v.penalty)
+  const total = r2(Object.values(vals).reduce((s, v) => s + lineSum(v), 0))
   const gap = r2(amount - total)
+  const kindLabel = k => (GOV_KINDS.find(([v]) => v === k) || [k, k])[1]
+  const others = Object.values(vals).filter(v => v.kind !== kind && lineSum(v))
   function fillOldest() {
-    let left = amount
-    const out = {}
+    let left = r2(gap + Object.entries(vals).filter(([k]) => k.startsWith(kind + '|')).reduce((s, [, v]) => s + lineSum(v), 0))
+    const out = Object.fromEntries(Object.entries(vals).filter(([k]) => !k.startsWith(kind + '|')))
     let last = null
     for (const p of rows) {
       for (const c of cols) {
         const r = rest(p, c)
         if (!r || r <= 0 || left <= 0) continue
         const take = r2(Math.min(r, left))
-        out[p.start] = { ...(out[p.start] || {}), [c]: take }
-        left = r2(left - take); last = p.start
+        out[key(p)] = { ...(out[key(p)] || { kind, start: p.start, end: p.end }), [c]: take }
+        left = r2(left - take); last = key(p)
       }
     }
     if (left > 0 && last) out[last] = { ...out[last], penalty: left }   // le surplus = penalites et interets
     setVals(out)
   }
-  const set = (start, c, v) => setVals({ ...vals, [start]: { ...(vals[start] || {}), [c]: v } })
+  const set = (p, c, v) => setVals({ ...vals, [key(p)]: { ...(vals[key(p)] || { kind, start: p.start, end: p.end }), [c]: v } })
   async function link() {
     setSaving(true); setError(null)
-    const lines = rows.filter(p => vals[p.start]).map(p => ({ period_start: p.start, period_end: p.end,
-      tps: r2(vals[p.start].tps), tvq: r2(vals[p.start].tvq), amount: r2(vals[p.start].amount), penalty: r2(vals[p.start].penalty) }))
-    try { await api.post(`/v1/bank/transactions/${tx.id}/match-government`, { kind, period_start: lines[0]?.period_start, period_end: lines[0]?.period_end, lines }); await onDone() }
+    const lines = Object.values(vals).filter(v => lineSum(v)).map(v => ({ kind: v.kind, period_start: v.start, period_end: v.end,
+      tps: r2(v.tps), tvq: r2(v.tvq), amount: r2(v.amount), penalty: r2(v.penalty) }))
+    try { await api.post(`/v1/bank/transactions/${tx.id}/match-government`, { kind: lines[0]?.kind || kind, period_start: lines[0]?.period_start, period_end: lines[0]?.period_end, lines }); await onDone() }
     catch (e) { setError(errText(e)); setSaving(false) }
   }
   const label = { tps: 'TPS', tvq: 'TVQ', amount: 'Montant' }
-  const inp = (p, c) => <input type="number" step="0.01" min="0" value={vals[p.start]?.[c] ?? ''} style={{ width: 90 }} onChange={e => set(p.start, c, e.target.value)} />
+  const inp = (p, c) => <input type="number" step="0.01" min="0" value={vals[key(p)]?.[c] ?? ''} style={{ width: 90 }} onChange={e => set(p, c, e.target.value)} />
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap', fontSize: 13 }}>
+        <div className="form-group" style={{ marginBottom: 0 }}><label>Type</label>
+          <select value={kind} onChange={e => setKind(e.target.value)}>{GOV_KINDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
         {tpsTvq && <select value={part} onChange={e => setPart(e.target.value)}>
           <option value="both">TPS et TVQ</option><option value="tps">TPS seulement</option><option value="tvq">TVQ seulement</option>
         </select>}
         <button className="btn-secondary" style={{ fontSize: 12 }} onClick={fillOldest}>Remplir du plus vieux</button>
         <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => setVals({})}>Vider</button>
       </div>
+      {others.length > 0 && <div style={{ fontSize: 12, color: C.muted }}>Déjà saisi dans les autres types : {others.map(v =>
+        `${kindLabel(v.kind)} ${fmtD(v.start)} au ${fmtD(v.end)} ${fmtMoney(lineSum(v))}`).join(' · ')}</div>}
       <div style={{ maxHeight: 340, overflowY: 'auto', border: '1px solid var(--c-border)', borderRadius: 8 }}>
         <table className="data-table" style={{ fontSize: 13, width: 'auto' }}>
-          <thead><tr><th>Période</th>{cols.map(c => <th key={c}>{label[c]} qui reste</th>)}{cols.map(c => <th key={c + 'p'}>{label[c]} payée ici</th>)}<th>Pénalités et intérêts</th></tr></thead>
+          <thead><tr><th>Période</th>{cols.map(c => <th key={c}>{label[c]} qui reste</th>)}{cols.map(c => <th key={c + 'p'}>{label[c]} {refund ? 'remboursée' : 'payée'} ici</th>)}<th>{refund ? 'Intérêts versés' : 'Pénalités et intérêts'}</th></tr></thead>
           <tbody>{rows.map(p => (
-            <tr key={p.start} style={vals[p.start] ? { background: 'var(--c-surface-2)' } : undefined}>
+            <tr key={key(p)} style={vals[key(p)] ? { background: 'var(--c-surface-2)' } : undefined}>
               <td style={{ whiteSpace: 'nowrap' }}>{fmtD(p.start)} au {fmtD(p.end)}</td>
               {cols.map(c => { const r = rest(p, c); return <td key={c} style={{ color: r ? undefined : C.muted }}>{r == null ? 'non déclaré' : fmtMoney(r)}</td> })}
               {cols.map(c => <td key={c + 'p'}>{inp(p, c)}</td>)}
@@ -606,11 +623,11 @@ function GovernmentLines({ tx, kind, periods, onDone }) {
             </tr>))}</tbody>
         </table>
       </div>
-      <div style={{ fontSize: 13 }}>Retrait <strong>{fmtMoney(amount)}</strong> · lignes {fmtMoney(total)} · {gap === 0
+      <div style={{ fontSize: 13 }}>{refund ? 'Dépôt' : 'Retrait'} <strong>{fmtMoney(amount)}</strong> · lignes {fmtMoney(total)} · {gap === 0
         ? <strong style={{ color: C.green }}>tout est réparti</strong>
         : <strong style={{ color: C.red }}>{gap > 0 ? `reste ${fmtMoney(gap)} à répartir` : `${fmtMoney(-gap)} de trop`}</strong>}</div>
       {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
-      <div style={{ textAlign: 'right' }}><button className="btn-primary" disabled={gap !== 0 || total === 0 || saving} onClick={link}>Rattacher le versement</button></div>
+      <div style={{ textAlign: 'right' }}><button className="btn-primary" disabled={gap !== 0 || total === 0 || saving} onClick={link}>{refund ? 'Rattacher le remboursement' : 'Rattacher le versement'}</button></div>
     </div>
   )
 }
@@ -849,7 +866,7 @@ function TransactionModal({ txId, onClose, onChanged }) {
               {d.linked.kind === 'expense' && <>Dépense du {fmtD(d.linked.date)} · {d.linked.category || 'sans compte'}{d.linked.vendor ? ` · ${d.linked.vendor}` : ''} · {fmtMoney(d.linked.amount)} (TPS {fmtMoney(d.linked.tps)}, TVQ {fmtMoney(d.linked.tvq)}){d.linked.created_by_link ? ' — créée par l\'association' : ''}</>}
               {d.linked.kind === 'vendor_payment' && <>Paiement fournisseur du {fmtD(d.linked.date)} · {d.linked.payee} · {fmtMoney(d.linked.amount)}</>}
               {d.linked.kind === 'government' && <>{deposit ? 'Remboursement' : 'Versement'} — {d.linked.type}, période du {fmtD(d.linked.period_start)} au {fmtD(d.linked.period_end)} · {deposit ? 'montant' : 'paie le dû'} {fmtMoney(deposit ? -d.linked.applied : d.linked.applied)}{d.linked.tps || d.linked.tvq ? ` (TPS ${fmtMoney(d.linked.tps)}, TVQ ${fmtMoney(d.linked.tvq)})` : ''}{d.linked.penalty > 0 && <strong style={{ color: C.red }}> · pénalités et intérêts {fmtMoney(d.linked.penalty)}</strong>}
-                {(d.linked.lines || []).map(l => <div key={l.period_start} style={{ color: C.muted }}>• {fmtD(l.period_start)} au {fmtD(l.period_end)} : {l.tps ? `TPS ${fmtMoney(l.tps)} ` : ''}{l.tvq ? `TVQ ${fmtMoney(l.tvq)} ` : ''}{l.amount ? `${fmtMoney(l.amount)} ` : ''}{l.penalty ? `· pénalités et intérêts ${fmtMoney(l.penalty)}` : ''}</div>)}</>}
+                {(d.linked.lines || []).map(l => <div key={`${l.kind}${l.period_start}${l.period_end}`} style={{ color: C.muted }}>• {l.kind} — {fmtD(l.period_start)} au {fmtD(l.period_end)} : {l.tps ? `TPS ${fmtMoney(l.tps)} ` : ''}{l.tvq ? `TVQ ${fmtMoney(l.tvq)} ` : ''}{l.amount ? `${fmtMoney(l.amount)} ` : ''}{l.penalty ? `· pénalités et intérêts ${fmtMoney(l.penalty)}` : ''}</div>)}</>}
               {(d.linked.items || []).map(i => <div key={i.id} style={{ color: C.muted }}>• {i.number || 'facture'} du {fmtD(i.date)}{i.vendor ? ` · ${i.vendor}` : ''} : {fmtMoney(i.amount)}{i.total != null && Math.abs(i.total - i.amount) > 0.004 ? ` payés ici, sur une facture de ${fmtMoney(i.total)}` : ''}</div>)}
             </div>
           </div>

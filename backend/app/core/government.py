@@ -78,6 +78,14 @@ def period_options(kind: str, fiscal_start_month: int, today: date | None = None
             s = date(y - k, fiscal_start_month, 1)
             out.append({"start": s, "end": _add_months(s, 12) - timedelta(days=1)})
     else:
+        if kind == "autre":                     # taxe 911 : trimestres (TASK-043.7), puis les mois
+            q = date(today.year, ((today.month - 1) // 3) * 3 + 1, 1)
+            for _ in range(32):
+                out.append({"start": q, "end": _add_months(q, 3) - timedelta(days=1)})
+                q = _add_months(q, -3)
+        if kind == "das":                       # sommaire annuel des retenues (RS0001), janvier-decembre (TASK-043.7)
+            for k in range(8):
+                out.append({"start": date(today.year - k, 1, 1), "end": date(today.year - k, 12, 31)})
         s = date(today.year, today.month, 1)
         for _ in range(84):
             out.append({"start": s, "end": _add_months(s, 1) - timedelta(days=1)})
