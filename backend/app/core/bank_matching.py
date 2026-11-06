@@ -322,8 +322,10 @@ async def best_exact(db: AsyncSession, tx: BankTransaction) -> dict | None:
     # paiement date a plus de 10 jours) -- jamais de credit automatique dans ce cas : a Philippe de relier.
     # Ni pour un depot de la periode de l'historique importe : les dates des « Paiement anterieur » ne suivent pas
     # les depots (LS : depot du 2026-03-04, paiement importe date du 2026-07-06), le depot se relie, il ne cree rien.
-    if left > 0 and (await _unlinked_payment_near(db, fam_ids, tx.posted_date)
-                     or tx.posted_date <= await _last_imported_payment(db)):
+    # 2026-11-06 (Philippe : « une fois qu'on a des clients bien identifiés c'est tout de suite classé… même sans facture
+    # c'est du 100 %, hop on met le surplus en crédit ») : la garde « dépôt daté avant le dernier Paiement antérieur
+    # importé » est retirée -- les « Paiements antérieurs » Zoho sans dépôt (sa raison d'être) ont été retirés le même jour.
+    if left > 0 and await _unlinked_payment_near(db, fam_ids, tx.posted_date):
         return None
     return _invoice_plan(tx, amount, combo, left)
 

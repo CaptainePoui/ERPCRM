@@ -22,7 +22,7 @@ from app.models.payment import PaymentMethod
 from app.core import bank_matching as bm
 from app.api.v1.endpoints.payments import _recalculate_invoice_status
 from app.models.user import User
-from app.models.purchases import Vendor
+from app.models.purchases import Vendor, VendorCredit
 
 router = APIRouter()
 
@@ -100,6 +100,7 @@ class TransactionOut(BaseModel):
     vendor_source: str | None = None        # manual | rule | name (name = proposition a accepter)
     expense_id: uuid.UUID | None = None
     vendor_payment_id: uuid.UUID | None = None
+    vendor_credit_id: uuid.UUID | None = None   # TASK-042.16 : depot venant d'un fournisseur (avoir rembourse)
     withdrawal_label: str | None = None     # ce qui explique le retrait associe
     ai_queue_position: int | None = None    # place dans la file de l'IA (1 = la prochaine)
     ai_eta_seconds: int | None = None       # attente estimee
@@ -575,6 +576,8 @@ async def _tx_out_bulk(txs: list[BankTransaction], db: AsyncSession) -> list[Tra
         for x in (await db.execute(select(TaxPayment).where(TaxPayment.bank_transaction_id.in_([t.id for t in txs if t.tax_payment_id])))).scalars().all():
             tax_lines.setdefault(x.bank_transaction_id, []).append(x)
     vpays = {x.id: x for x in (await db.execute(select(VendorPayment).where(VendorPayment.id.in_(vp_ids)))).scalars().all()} if vp_ids else {}
+    vc_ids = ids("vendor_credit_id")
+    vcreds = {x.id: x for x in (await db.execute(select(VendorCredit).where(VendorCredit.id.in_(vc_ids)))).scalars().all()} if vc_ids else {}
 
     out = []
     for t in txs:
@@ -605,6 +608,10 @@ async def _tx_out_bulk(txs: list[BankTransaction], db: AsyncSession) -> list[Tra
             p = vpays.get(t.vendor_payment_id)
             if p:
                 o.withdrawal_label = "Paiement fournisseur — " + (p.vendor.name if p.vendor else (p.payee_label or ""))
+        elif t.vendor_credit_id:
+            c = vcreds.get(t.vendor_credit_id)
+            if c:
+                o.withdrawal_label = _refund_label(c)
         out.append(o)
     return out
 
@@ -670,6 +677,11 @@ async def _tx_out(t: BankTransaction, db: AsyncSession, with_suggestion: bool = 
         p = (await db.execute(select(VendorPayment).where(VendorPayment.id == t.vendor_payment_id).execution_options(populate_existing=True))).scalar_one_or_none()
         if p:
             out.withdrawal_label = "Paiement fournisseur — " + (p.vendor.name if p.vendor else (p.payee_label or ""))
+    elif t.vendor_credit_id:
+        from app.models.purchases import VendorCredit
+        c = (await db.execute(select(VendorCredit).where(VendorCredit.id == t.vendor_credit_id).execution_options(populate_existing=True))).scalar_one_or_none()
+        if c:
+            out.withdrawal_label = _refund_label(c)
     if with_suggestion and t.status == "unclassified" and t.amount < 0:
         out.suggestion = await bm.best_exact_withdrawal(db, t)
     return out
@@ -907,7 +919,7 @@ async def unmatch_transaction(tx_id: uuid.UUID, db: AsyncSession = Depends(get_d
         for tp in sorted(tps, key=lambda x: x.period_end, reverse=True):
             await undeclare_from_payment(db, tp.id)
         return await _tx_out(tx, db)
-    if tx.status == "matched" and (tx.expense_id or tx.vendor_payment_id):
+    if tx.status == "matched" and (tx.expense_id or tx.vendor_payment_id or tx.vendor_credit_id):
         return await _unmatch_withdrawal(tx, db)
     if tx.status != "matched" or not tx.client_payment_id:
         raise HTTPException(status_code=400, detail="Transaction non associée")
@@ -1140,6 +1152,61 @@ async def match_withdrawal(tx_id: uuid.UUID, payload: WithdrawalMatchIn, db: Asy
     return await _tx_out(tx, db, with_suggestion=False)
 
 
+def _refund_label(c) -> str:
+    return "Remboursement fournisseur — " + (c.vendor.name if c.vendor else "") + (f" (avoir {c.credit_number})" if c.credit_number else "")
+
+
+class VendorRefundIn(BaseModel):
+    """TASK-042.16 (GO de Philippe 2026-11-06) : depot venant d'un fournisseur (essai PayPal, remboursement). Soit il
+    rembourse un avoir deja saisi (credit_id), soit un avoir est cree, rembourse en entier par ce depot."""
+    vendor_id: uuid.UUID | None = None
+    credit_id: uuid.UUID | None = None
+    category_id: uuid.UUID | None = None
+    tax_code: str = "aucune"            # le depot contient deja les taxes rendues (tax_mode inclusive)
+    description: str | None = None
+
+
+@router.post("/transactions/{tx_id}/vendor-refund", response_model=TransactionOut)
+async def match_vendor_refund(tx_id: uuid.UUID, p: VendorRefundIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.models.purchases import VendorCredit
+    from app.api.v1.endpoints.purchases import _check_tax
+    from app.api.v1.endpoints.purchases import compute_taxes
+    tx = await _get_tx(tx_id, db)
+    if tx.status != "unclassified":
+        raise HTTPException(status_code=400, detail="Transaction déjà traitée")
+    if tx.amount <= 0:
+        raise HTTPException(status_code=400, detail="Seul un dépôt peut venir d'un fournisseur")
+    amount = Decimal(tx.amount)
+    if p.credit_id:
+        c = await db.get(VendorCredit, p.credit_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Avoir introuvable")
+        left = c.total - sum((a.amount for a in c.allocations), Decimal("0")) - Decimal(c.refunded or 0)
+        if amount > left:
+            raise HTTPException(status_code=400, detail=f"Il ne reste que {left} $ à rembourser sur cet avoir")
+        c.refunded = Decimal(c.refunded or 0) + amount
+        created = False
+    else:
+        if not p.vendor_id or not await db.get(Vendor, p.vendor_id):
+            raise HTTPException(status_code=400, detail="Choisis le fournisseur")
+        _check_tax("inclusive", p.tax_code)
+        t = compute_taxes([(amount, p.tax_code)], "inclusive")
+        c = VendorCredit(vendor_id=p.vendor_id, credit_number=None, credit_date=tx.posted_date, tax_mode="inclusive",
+                         tax_code=p.tax_code, amount=amount, subtotal=t["subtotal"], tps_amount=t["tps_amount"],
+                         tvq_amount=t["tvq_amount"], total=t["total"], category_id=p.category_id, refunded=t["total"], allocations=[],
+                         description=(p.description or "").strip() or f"Remboursé par le dépôt du {tx.posted_date} : {tx.description}"
+                                     + (f" — {tx.payee}" if tx.payee else ""))
+        db.add(c)
+        created = True
+    await db.flush()
+    tx.vendor_credit_id, tx.payment_created = c.id, created
+    tx.status, tx.matched_at = "matched", datetime.now(timezone.utc)
+    if not tx.vendor_id:
+        tx.vendor_id, tx.vendor_source = c.vendor_id, "match"
+    await db.commit()
+    return await _tx_out(tx, db, with_suggestion=False)
+
+
 async def _unmatch_withdrawal(tx: BankTransaction, db: AsyncSession) -> TransactionOut:
     """Supprime la depense / le paiement cree par l'association, sinon le delie seulement."""
     from app.models.purchases import Expense, VendorPayment
@@ -1149,6 +1216,14 @@ async def _unmatch_withdrawal(tx: BankTransaction, db: AsyncSession) -> Transact
         tx.expense_id = None
         if e and tx.payment_created:
             await db.delete(e)
+    if tx.vendor_credit_id:                     # TASK-042.16 : depot venant d'un fournisseur
+        from app.models.purchases import VendorCredit
+        c = await db.get(VendorCredit, tx.vendor_credit_id)
+        tx.vendor_credit_id = None
+        if c and tx.payment_created:
+            await db.delete(c)
+        elif c:
+            c.refunded = max(Decimal("0"), Decimal(c.refunded) - Decimal(tx.amount))
     if tx.vendor_payment_id:
         p = await db.get(VendorPayment, tx.vendor_payment_id)
         tx.vendor_payment_id = None
@@ -1218,6 +1293,14 @@ async def transaction_detail(tx_id: uuid.UUID, db: AsyncSession = Depends(get_db
                              "items": [{"id": str(a.bill_id), "number": bills[a.bill_id].bill_number, "date": bills[a.bill_id].bill_date,
                                         "vendor": bills[a.bill_id].vendor.name, "total": float(bills[a.bill_id].total),
                                         "amount": float(a.amount)} for a in p.allocations if a.bill_id in bills]}
+    elif tx.vendor_credit_id:
+        from app.models.purchases import VendorCredit
+        c = (await db.execute(select(VendorCredit).where(VendorCredit.id == tx.vendor_credit_id).execution_options(populate_existing=True))).scalar_one_or_none()
+        if c:
+            out["linked"] = {"kind": "vendor_credit", "created_by_link": tx.payment_created, "date": c.credit_date, "amount": float(tx.amount),
+                             "vendor": c.vendor.name if c.vendor else None, "number": c.credit_number, "total": float(c.total),
+                             "tps": float(c.tps_amount), "tvq": float(c.tvq_amount), "category": c.category.name if getattr(c, "category", None) else None,
+                             "description": c.description, "id": str(c.id)}
     if tx.status == "unclassified":
         if tx.amount > 0:
             sg = await bm.suggestions(db, tx)

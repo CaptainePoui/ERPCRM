@@ -861,7 +861,8 @@ def _credit_out(c: VendorCredit) -> dict:
     return {"id": str(c.id), "vendor_id": str(c.vendor_id), "vendor_name": c.vendor.name, "credit_number": c.credit_number,
             "credit_date": c.credit_date, "tax_mode": c.tax_mode, "tax_code": c.tax_code, "amount": float(c.amount),
             "subtotal": float(c.subtotal), "tps_amount": float(c.tps_amount), "tvq_amount": float(c.tvq_amount),
-            "total": float(c.total), "applied": float(applied), "remaining": float(c.total - applied),
+            "total": float(c.total), "applied": float(applied), "refunded": float(c.refunded or 0),
+            "remaining": float(c.total - applied - (c.refunded or ZERO)),     # TASK-042.16 : rembourse par un depot
             "category_id": str(c.category_id) if c.category_id else None, "description": c.description,
             "allocations": [{"bill_id": str(a.bill_id), "amount": float(a.amount)} for a in c.allocations]}
 
@@ -878,7 +879,10 @@ async def _save_credit(db: AsyncSession, p: VendorCreditIn, c: VendorCredit | No
         raise HTTPException(status_code=400, detail="Montant requis")
     await _get(db, Vendor, p.vendor_id, "Fournisseur")
     t = compute_taxes([(Decimal(str(p.amount)), p.tax_code)], p.tax_mode)
-    await _apply_allocations(db, p.allocations, t["total"], VendorCreditAllocation, c.id if c else None, same_vendor=p.vendor_id)
+    refunded = (c.refunded or ZERO) if c else ZERO      # TASK-042.16 : la part remboursee par un depot ne s'applique plus
+    if t["total"] < refunded:
+        raise HTTPException(status_code=400, detail=f"{refunded} $ de cet avoir ont déjà été remboursés par un dépôt")
+    await _apply_allocations(db, p.allocations, t["total"] - refunded, VendorCreditAllocation, c.id if c else None, same_vendor=p.vendor_id)
     before = [a.bill_id for a in c.allocations] if c else []
     if c is None:
         c = VendorCredit(allocations=[])
@@ -912,6 +916,9 @@ async def update_vendor_credit(cid: uuid.UUID, p: VendorCreditIn, db: AsyncSessi
 @router.delete("/credits/{cid}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_vendor_credit(cid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     c = await _get(db, VendorCredit, cid, "Avoir")
+    from app.models.bank_account import BankTransaction
+    if (await db.execute(select(func.count()).select_from(BankTransaction).where(BankTransaction.vendor_credit_id == cid))).scalar_one():
+        raise HTTPException(status_code=400, detail="Cet avoir est remboursé par un dépôt : annulez d'abord l'association dans Banque")
     bills = [a.bill_id for a in c.allocations]
     await db.delete(c)
     await db.flush()

@@ -267,6 +267,8 @@ class VendorCredit(Base):
     total: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=Decimal("0"))
     category_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("expense_categories.id", ondelete="SET NULL"))
     description: Mapped[str | None] = mapped_column(Text)
+    # TASK-042.16 : part remboursee par des depots du fournisseur (bank_transactions.vendor_credit_id)
+    refunded: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=Decimal("0"), server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     vendor: Mapped["Vendor"] = relationship("Vendor", lazy="selectin")
     allocations: Mapped[list["VendorCreditAllocation"]] = relationship("VendorCreditAllocation", cascade="all, delete-orphan", lazy="selectin")
