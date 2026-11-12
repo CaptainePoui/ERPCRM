@@ -14,7 +14,7 @@ const Clip = () => (
 )
 import {
   C, EMPTY, fmtMoney, fmtD, today, th, thR, td, tdR, headRow, rowStyle, Card, Modal, Field, Select, VendorPicker,
-  CategorySelect, TaxTotals, Filters, TAX_CODES, TAX_MODES, FREQS, freqLabel, computeTaxes, useRefs, errText,
+  CategorySelect, TaxTotals, Filters, TAX_CODES, TAX_MODES, FREQS, freqLabel, computeTaxes, useRefs, errText, DocumentsBox,
 } from './common'
 import { askConfirm, showAlert } from '../../components/Dialog'
 import useTableSort from '../../hooks/useTableSort'
@@ -33,7 +33,7 @@ const EXPENSE_COLUMNS = {
 const PAID_THROUGH = ["Compte de l'entreprise", 'Carte de crédit', "Remboursement d'employé", 'Petite caisse']
 
 // Champs communs a une depense et a une depense periodique
-function ExpenseFields({ f, set, refs }) {
+function ExpenseFields({ f, set, refs, hidePaidBy }) {
   const t = computeTaxes([[parseFloat(f.amount) || 0, f.tax_code]], f.tax_mode)
   return (
     <>
@@ -50,10 +50,10 @@ function ExpenseFields({ f, set, refs }) {
         <Field label="Montant *"><input type="number" step="0.01" value={f.amount} onChange={e => set({ ...f, amount: e.target.value })} /></Field>
         <Field label="Le montant est"><Select value={f.tax_mode} onChange={v => set({ ...f, tax_mode: v })} options={TAX_MODES} /></Field>
         <Field label="Taxes"><Select value={f.tax_code} onChange={v => set({ ...f, tax_code: v })} options={TAX_CODES} /></Field>
-        <Field label="Payé par">
+        {!hidePaidBy && <Field label="Payé par">
           <input list="paid-through" value={f.paid_through || ''} onChange={e => set({ ...f, paid_through: e.target.value })} />
           <datalist id="paid-through">{PAID_THROUGH.map(p => <option key={p} value={p} />)}</datalist>
-        </Field>
+        </Field>}
       </div>
       <TaxTotals t={t} />
     </>
@@ -72,7 +72,13 @@ export function PurchaseExpenses() {
   const [year, setYear] = useState('')
   const [edit, setEdit] = useState(null)
   const [error, setError] = useState('')
+  const [docs, setDocs] = useState([])          // TASK-044.8 : documents de la depense ouverte
+  const [pending, setPending] = useState([])    // fichiers glisses dans une nouvelle depense, ajoutes a l'enregistrement
   const load = list.reload
+  const loadDocs = id => api.get(`/v1/purchases/expenses/${id}/documents`).then(r => setDocs(r.data))
+  const [accounts, setAccounts] = useState([])   // TASK-044.10 : comptes (banque, carte) pour « Payé par »
+  useEffect(() => { api.get('/v1/bank/accounts').then(r => setAccounts(r.data.filter(a => a.account_type !== 'petty_cash'))) }, [])
+  const defaultCard = accounts.filter(a => a.account_type === 'credit_card').length === 1 ? accounts.find(a => a.account_type === 'credit_card') : null
 
   const years = [...new Set((rows || []).map(e => e.expense_date.slice(0, 4)))].sort().reverse()
   const q = search.trim().toLowerCase()
@@ -83,8 +89,11 @@ export function PurchaseExpenses() {
   const total = shown.reduce((s, e) => s + e.total, 0)
 
   function open(e) {
-    setError('')
-    setEdit(e ? { ...e } : { expense_date: today(), vendor_id: null, category_id: null, description: '', tax_mode: 'exclusive', tax_code: 'tps_tvq', amount: '', paid_through: "Compte de l'entreprise", reference: '', notes: '' })
+    setError(''); setPending([]); setDocs([])
+    if (e?.id) loadDocs(e.id)
+    setEdit(e ? { ...e } : { expense_date: today(), vendor_id: null, category_id: null, description: '', tax_mode: 'exclusive', tax_code: 'tps_tvq', amount: '',
+      // TASK-044.10 : tout est paye par la carte, sauf exceptions (Philippe 2026-11-11)
+      paid_through: defaultCard ? defaultCard.name : "Compte de l'entreprise", bank_account_id: defaultCard ? defaultCard.id : null, reference: '', notes: '' })
   }
   // ?open=<id> : ouvert depuis la fiche de la compagnie, onglet Transactions -> Comptes à payer (TASK-002.13)
   const [params, setParams] = useSearchParams()
@@ -101,7 +110,14 @@ export function PurchaseExpenses() {
     if (!body.amount && !body.lines) { setError('Montant requis'); return }
     try {
       if (edit.id) await api.put(`/v1/purchases/expenses/${edit.id}`, body)
-      else await api.post('/v1/purchases/expenses', body)
+      else {
+        const r = await api.post('/v1/purchases/expenses', body)
+        if (pending.length) {
+          const fd = new FormData()
+          pending.forEach(f => fd.append('files', f))
+          await api.post(`/v1/purchases/expenses/${r.data.id}/documents`, fd)
+        }
+      }
       setEdit(null); load()
     } catch (e) { setError(errText(e)) }
   }
@@ -145,8 +161,8 @@ export function PurchaseExpenses() {
                   <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtD(e.expense_date)}</td>
                   <td style={td}>{e.category_name || EMPTY}</td>
                   <td style={td}>{e.vendor_name || EMPTY}</td>
-                  <td style={{ ...td, color: C.muted, maxWidth: 280 }}>{e.receipt_id ? <Clip /> : null}{e.description || EMPTY}{e.recurring_id ? ' ↺' : ''}{e.lines?.length > 1 ? ` (${e.lines.length} lignes)` : ''}</td>
-                  <td style={{ ...td, fontSize: 12, color: C.muted }}>{e.paid_through || EMPTY}</td>
+                  <td style={{ ...td, color: C.muted, maxWidth: 280 }}>{e.document_count ? <span title={`${e.document_count} document${e.document_count > 1 ? 's' : ''} attaché${e.document_count > 1 ? 's' : ''}`} style={{ whiteSpace: 'nowrap', marginRight: 6 }}><Clip /><sup style={{ fontWeight: 700, fontSize: 10, marginLeft: -3 }}>{e.document_count}</sup></span> : null}{e.description || EMPTY}{e.recurring_id ? ' ↺' : ''}{e.lines?.length > 1 ? ` (${e.lines.length} lignes)` : ''}</td>
+                  <td style={{ ...td, fontSize: 12, color: C.muted }}>{e.paid_through || EMPTY}{e.card_to_repay > 0 ? <div style={{ color: C.red }}>à rembourser</div> : null}</td>
                   <td style={{ ...tdR, fontWeight: 600 }}>{fmtMoney(e.total)}</td>
                 </tr>
               ))}
@@ -168,13 +184,57 @@ export function PurchaseExpenses() {
             <Field label="Date *"><input type="date" value={edit.expense_date} onChange={e => setEdit({ ...edit, expense_date: e.target.value })} /></Field>
             <Field label="Référence"><input value={edit.reference || ''} onChange={e => setEdit({ ...edit, reference: e.target.value })} /></Field>
           </div>
-          {edit.lines?.length ? <ExpenseLinesFields f={edit} set={setEdit} refs={refs} /> : <ExpenseFields f={edit} set={setEdit} refs={refs} />}
-          {edit.receipt_id && <button type="button" className="btn-secondary" style={{ alignSelf: 'flex-start', fontSize: 12 }} onClick={() => openReceipt(edit.receipt_id)}><Clip />Voir le reçu</button>}
+          {edit.lines?.length ? <ExpenseLinesFields f={edit} set={setEdit} refs={refs} /> : <ExpenseFields f={edit} set={setEdit} refs={refs} hidePaidBy />}
+          <PaidBy f={edit} set={setEdit} accounts={accounts} />
+          <DocumentsBox
+            documents={edit.id ? docs : pending.map(f => ({ filename: f.name, size: f.size, source: 'pending' }))}
+            onAdd={async files => {
+              if (!edit.id) { setPending(p => [...p, ...files]); return }
+              const fd = new FormData()
+              files.forEach(f => fd.append('files', f))
+              const r = await api.post(`/v1/purchases/expenses/${edit.id}/documents`, fd)
+              setDocs(r.data); load()
+            }}
+            onOpen={d => openReceipt(d.id)}
+            onRemove={async d => {
+              if (!edit.id) { setPending(p => p.filter(f => f.name !== d.filename)); return }
+              if (!await askConfirm(`Retirer le document « ${d.filename} » de cette dépense ?`)) return
+              try { await api.delete(`/v1/purchases/expenses/${edit.id}/documents/${d.id}`); loadDocs(edit.id); load() } catch (e) { showAlert(errText(e)) }
+            }}
+            pendingNote={!edit.id && pending.length ? 'Ces documents seront ajoutés quand tu enregistreras la dépense.' : null} />
           <Field label="Notes"><textarea rows={2} value={edit.notes || ''} onChange={e => setEdit({ ...edit, notes: e.target.value })} /></Field>
           {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
         </Modal>
       )}
     </div>
+  )
+}
+
+// TASK-044.10 : « Payé par » = un compte (la carte de crédit, le compte de banque) ou un remboursement d'employé.
+// Payée par la carte = à te rembourser tant qu'un remboursement de la carte ne la couvre pas.
+function PaidBy({ f, set, accounts }) {
+  const EMP = "Remboursement d'employé"
+  const known = accounts.some(a => a.id === f.bank_account_id)
+  const value = known ? `acc:${f.bank_account_id}` : f.paid_through === EMP ? 'emp' : f.paid_through ? 'other' : ''
+  function change(v) {
+    if (v.startsWith('acc:')) { const a = accounts.find(x => x.id === v.slice(4)); set({ ...f, bank_account_id: a.id, paid_through: a.name }) }
+    else if (v === 'emp') set({ ...f, bank_account_id: null, paid_through: EMP })
+  }
+  const isCard = known && accounts.find(a => a.id === f.bank_account_id)?.account_type === 'credit_card'
+  return (
+    <Field label="Payé par">
+      <select value={value} onChange={e => change(e.target.value)}>
+        {!value && <option value="">—</option>}
+        {accounts.map(a => <option key={a.id} value={`acc:${a.id}`}>{a.name}{a.account_type === 'credit_card' ? ' (carte de crédit)' : ''}</option>)}
+        <option value="emp">{EMP}</option>
+        {value === 'other' && <option value="other">{f.paid_through}</option>}
+      </select>
+      {isCard && f.id && f.card_to_repay != null && (
+        <div style={{ fontSize: 12, marginTop: 4, color: f.card_to_repay > 0 ? C.red : C.green }}>
+          {f.card_to_repay > 0 ? `À te rembourser : ${fmtMoney(f.card_to_repay)}` : 'Remboursée (remboursement de la carte)'}
+        </div>
+      )}
+    </Field>
   )
 }
 

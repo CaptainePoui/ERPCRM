@@ -268,7 +268,7 @@ async def _target(db, d: ZekoDrop, company_name, person, owner=False) -> dict:
     if owner:
         comp = (await db.execute(select(Company).where(Company.is_owner.is_(True)))).scalars().first()
     comp = comp or await _company(db, company_name)
-    if not comp and not company_name and d.page_company_id:
+    if not comp and d.page_company_id:      # TASK-006.26 : nom lu introuvable, mais depose depuis la fiche ou le ticket du client
         comp = await db.get(Company, d.page_company_id)
     contact = None
     if person:
@@ -278,8 +278,32 @@ async def _target(db, d: ZekoDrop, company_name, person, owner=False) -> dict:
             contact = await db.get(Contact, uuid.UUID(found[0]["id"]))
     if not comp and not contact and d.page_contact_id:
         contact = await db.get(Contact, d.page_contact_id)
+    if not comp and not contact:          # TASK-006.26 : un courriel connu dans le document ou son courriel -> ce contact
+        contact, comp = await _by_email(db, f"{d.context or ''}\n{d.text or ''}")
     return {"compagnie_id": str(comp.id) if comp else None, "compagnie": comp.name if comp else None, "compagnie_lue": company_name,
             "contact_id": str(contact.id) if contact else None, "contact": f"{contact.first_name} {contact.last_name}".strip() if contact else None}
+
+
+async def _by_email(db, text: str):
+    """(contact, compagnie) si les adresses courriel du texte (hors nos domaines) designent UN seul contact connu."""
+    from sqlalchemy import func, or_
+    from app.models.company import Company
+    from app.models.contact import Contact
+    from app.models.contact_company import ContactCompany
+    from app.core.zeko_mail import _own_domains
+    own = await _own_domains(db)
+    addrs = {a.lower() for a in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", text or "")}
+    addrs = {a for a in addrs if a.rsplit("@", 1)[1] not in own}
+    if not addrs:
+        return None, None
+    ids = set((await db.execute(select(Contact.id).where(or_(func.lower(Contact.email).in_(addrs), func.lower(Contact.email_other).in_(addrs))))).scalars().all())
+    ids |= set((await db.execute(select(ContactCompany.contact_id).where(func.lower(ContactCompany.email).in_(addrs)))).scalars().all())
+    if len(ids) != 1:
+        return None, None
+    ct = await db.get(Contact, next(iter(ids)))
+    links = (await db.execute(select(ContactCompany).where(ContactCompany.contact_id == ct.id))).scalars().all()
+    main = next((l for l in links if l.is_primary), links[0] if len(links) == 1 else None)
+    return ct, (await db.get(Company, main.company_id) if main else None)
 
 
 async def _card(db, c: dict) -> dict:
@@ -365,6 +389,7 @@ async def process_one() -> bool:
             d.status, d.error = "ready", None
             await db.commit()
             await _auto_statement(db, d)
+            await _auto_place(db, d)
         except Exception as e:      # noqa: BLE001 -- un document en echec ne bloque jamais la file
             await db.rollback()
             d = await db.get(ZekoDrop, d.id)
@@ -402,8 +427,44 @@ async def _auto_statement(db, d: ZekoDrop) -> None:
     await db.commit()
 
 
+async def _auto_place(db, d: ZekoDrop) -> None:
+    """TASK-006.26 (Philippe 2026-11-12 : « une carte d'affaires il y a un nom, une adresse courriel -> contact ; une photo ou un
+    document juste rentré dans Zéko comme ça, oui il me demande, mais si je suis dans un ticket pour un client non… dès qu'il a
+    l'information entreprise ou client/contact, ou un courriel qui peut l'associer avec quelqu'un, il le fait !! ») :
+    facture -> file des recus (qui verifie tout au cent et met le doute « À vérifier ») ; carte d'affaires avec un nom ->
+    contact cree ou complete ; photo/document dont le client est connu -> classe. Sans client, ou apres un « Autre » de la
+    personne : la question reste. Reglage : Administration -> Zeko -> Reglages."""
+    from app.api.v1.endpoints.settings import get_setting
+    from app.models.user import User
+    d = await db.get(ZekoDrop, d.id)
+    a = d.analysis or {}
+    if d.status != "ready" or a.get("type") not in ("depense", "carte", "photo", "document") or a.get("releve_pdf") \
+            or d.rejected or not can_accept(d):
+        return
+    if (await get_setting(db, "zeko_auto_drops")) == "false":
+        return
+    user, name = await db.get(User, d.user_id), d.filename
+    try:
+        res = await accept(db, d, user)
+    except Exception as e:                     # noqa: BLE001 -- privilege manquant, deja dans les recus… : la question reste
+        await db.rollback()
+        log.info("Depot %s : pas place tout seul (%s), la question reste", name, e)
+        return
+    d = await db.get(ZekoDrop, d.id)
+    d.result = {**res, "auto": True}
+    await db.commit()
+
+
 async def run_drop_poller():
     await asyncio.sleep(20)
+    # Document coupe en pleine lecture par un redemarrage : remis en file (sinon il restait « en analyse » pour toujours)
+    try:
+        from sqlalchemy import update
+        async with AsyncSessionLocal() as db:
+            await db.execute(update(ZekoDrop).where(ZekoDrop.status.in_(("reading", "analyzing"))).values(status="pending"))
+            await db.commit()
+    except Exception:
+        log.exception("Remise en file des depots interrompus")
     while True:
         try:
             if await zeko.enabled():

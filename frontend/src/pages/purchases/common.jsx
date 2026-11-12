@@ -165,3 +165,53 @@ export function AllocationTable({ bills, alloc, setAlloc, showVendor = true }) {
 
 export const allocList = alloc => Object.entries(alloc).filter(([, v]) => parseFloat(v) > 0).map(([bill_id, v]) => ({ bill_id, amount: parseFloat(v) }))
 export const allocSum = alloc => r2(Object.values(alloc).reduce((s, v) => s + (parseFloat(v) || 0), 0))
+
+// TASK-044.7 / 044.8 : documents d'une facture fournisseur ou d'une depense. On glisse un ou plusieurs fichiers
+// (PDF, photo) dans la boite, ou on clique pour en choisir un (sur telephone : prendre une photo). Clic sur un nom = ouvrir.
+export function DocumentsBox({ documents, onAdd, onOpen, onRemove, pendingNote }) {
+  const [over, setOver] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  // un fichier lache a cote de la boite ne doit pas ouvrir le fichier a la place de la page (saisie perdue)
+  useEffect(() => {
+    const stop = e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault() }
+    window.addEventListener('dragover', stop); window.addEventListener('drop', stop)
+    return () => { window.removeEventListener('dragover', stop); window.removeEventListener('drop', stop) }
+  }, [])
+  async function add(files) {
+    if (!files?.length) return
+    setBusy(true); setError('')
+    try { await onAdd([...files]) } catch (e) { setError(e?.response?.data?.detail || 'Ajout impossible') }
+    setBusy(false)
+  }
+  const srcLabel = s => s === 'zoho' ? 'Repris de Zoho' : s === 'ia' ? 'Lu par Zéko' : s === 'pending' ? 'Ajouté à l\'enregistrement' : 'Ajouté'
+  return (
+    <div onDragOver={e => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
+      onDrop={e => { e.preventDefault(); setOver(false); add(e.dataTransfer.files) }}>
+      <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.6px', color: C.faint, marginBottom: 8 }}>Documents</div>
+      {documents.length > 0 && (
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, marginBottom: 8 }}><tbody>
+          {documents.map((d, i) => (
+            <tr key={d.id || i} style={{ borderBottom: `1px solid ${C.border}` }}>
+              <td style={{ padding: '6px 4px' }}>
+                {d.id ? <button type="button" style={{ background: 'none', border: 'none', padding: 0, color: C.link, cursor: 'pointer', textDecoration: 'underline', textAlign: 'left' }}
+                  onClick={() => onOpen(d)}>{d.filename}</button> : d.filename}
+              </td>
+              <td style={{ padding: '6px 4px', color: C.muted, whiteSpace: 'nowrap' }}>{srcLabel(d.source)}</td>
+              <td style={{ padding: '6px 4px', color: C.muted, textAlign: 'right', whiteSpace: 'nowrap' }}>{Math.max(1, Math.round((d.size || 0) / 1024))} Ko</td>
+              <td style={{ padding: '6px 4px', width: 30 }}><button type="button" className="inv-del-btn" title="Retirer le document" onClick={() => onRemove(d)}>✕</button></td>
+            </tr>
+          ))}
+        </tbody></table>
+      )}
+      <label style={{ display: 'block', border: `2px dashed ${over ? C.link : C.border}`, borderRadius: 10, padding: '14px 12px', textAlign: 'center',
+        fontSize: 13, color: over ? C.link : C.muted, cursor: busy ? 'wait' : 'pointer', background: over ? 'rgba(59,130,246,.08)' : 'transparent' }}>
+        {busy ? 'Ajout en cours…' : 'Glisse ici la facture ou le reçu (PDF, photo) — ou clique pour choisir un fichier ou prendre une photo'}
+        <input type="file" multiple accept=".pdf,image/*" style={{ display: 'none' }} disabled={busy}
+          onChange={e => { add(e.target.files); e.target.value = '' }} />
+      </label>
+      {pendingNote && <div style={{ fontSize: 12, color: C.muted, marginTop: 6 }}>{pendingNote}</div>}
+      {error && <div style={{ color: C.red, fontSize: 13, marginTop: 6 }}>{error}</div>}
+    </div>
+  )
+}

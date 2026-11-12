@@ -98,6 +98,29 @@ async def process_one() -> bool:
                     hv = await db.get(Vendor, hint_vendor_id)
                     r["fournisseur"], vendor_id = hv.name, hv.id
             checks = check(r)
+            # TASK-044.12 : photo ou PDF image (lu par OCR) dont les montants ne balancent pas -> le modele des images
+            # regarde la facture elle-meme ; sa lecture est gardee si elle passe mieux les verifications du programme
+            if method == "ocr" and not all(c["ok"] for c in checks) and (await zeko.config())["model_vision"]:
+                from app.core.receipt_reader import page_images
+                try:
+                    imgs = await asyncio.to_thread(page_images, Path(d.stored_path))
+                    # une page a la fois (memoire du modele) : la 1re, puis la derniere si les totaux n'y sont pas
+                    r2 = settle(normalize(await ai_extract(text, categories, vendors, d.filename, examples, images=imgs[:1])))
+                    if len(imgs) > 1 and not all(c["ok"] for c in check(r2)):
+                        r3 = settle(normalize(await ai_extract(text, categories, vendors, d.filename, examples, images=imgs[-1:])))
+                        # garde (essai FXLange 2026-11-12) : la derniere page peut n'etre que le recu de la carte (« 45,99 $ », sans
+                        # taxes) et passer pour « tout vert » -- refusee si une lecture a vu des taxes et pas elle
+                        saw_tax = any((x["tps"] or 0) or (x["tvq"] or 0) for x in (r, r2))
+                        if not (saw_tax and not ((r3["tps"] or 0) or (r3["tvq"] or 0))) \
+                                and sum(not c["ok"] for c in check(r3)) < sum(not c["ok"] for c in check(r2)):
+                            r2 = r3
+                    if vendor_id:                    # fournisseur reconnu par le nom du fichier ou le texte : il reste
+                        r2["fournisseur"] = r["fournisseur"]
+                    c2 = check(r2)
+                    if sum(not c["ok"] for c in c2) < sum(not c["ok"] for c in checks):
+                        r, checks = r2, c2 + [{"ok": True, "label": "Lu sur l'image par le modèle des images (le texte OCR ne suffisait pas)"}]
+                except Exception as ex:      # noqa: BLE001 -- la lecture par le texte reste
+                    log.warning("Recu %s : lecture par l'image impossible (%s)", d.filename, ex)
             # Meme depense deja enregistree (meme date, meme total) : jamais en double
             if r["date"] and r["total"]:
                 same = (await db.execute(select(Expense.id).where(Expense.expense_date == r["date"], Expense.total == r["total"]))).first()
@@ -112,6 +135,9 @@ async def process_one() -> bool:
                     checks.append({"ok": False, "label": f"Fournisseur « {r['fournisseur']} » nouveau, ressemble à : {', '.join(alike[:3])} — à confirmer"})
             d.extracted, d.checks = to_json(r), json.dumps(checks, ensure_ascii=False)
             d.processed_at = datetime.now(timezone.utc)
+            if d.mail_message_id:          # TASK-044.9 : facture trouvee dans un courriel par Zeko
+                await _from_mail(db, d, r, vendor_id, checks)
+                return True
             if all(c["ok"] for c in checks):
                 e = await create_expense_from_receipt(db, d, r, vendor_id)
                 await db.commit()
@@ -128,6 +154,58 @@ async def process_one() -> bool:
             await db.commit()
             log.warning("Recu %s : echec (%s)", d.filename, ex)
         return True
+
+
+async def _from_mail(db, d, r: dict, vendor_id, checks: list) -> None:
+    """Facture lue dans un courriel : deja dans ERPCRM -> document joint, rien de cree ; sinon facture fournisseur (fournisseur
+    entre en factures) ou depense, payee par la carte -- seulement si tout est vert ET le fournisseur est deja connu."""
+    from app.api.v1.endpoints.purchases import (find_existing, attach_to_existing, vendor_uses_bills, create_bill_from_receipt,
+                                                create_expense_from_receipt, link_expense_to_bank)
+    from app.core.bank_matching import name_similarity
+    from app.models.purchases import Bill
+    if not vendor_id and r["fournisseur"]:
+        scored = sorted((((name_similarity(r["fournisseur"], n) + name_similarity(n, r["fournisseur"])) / 2, vid)
+                         for vid, n in (await db.execute(select(Vendor.id, Vendor.name).where(Vendor.is_active.is_(True)))).all()),
+                        key=lambda x: x[0], reverse=True)
+        if scored and scored[0][0] >= 0.6 and (len(scored) == 1 or scored[1][0] < scored[0][0]):
+            vendor_id = scored[0][1]
+    kind, oid, txt = await find_existing(db, r, vendor_id)
+    if kind:
+        await attach_to_existing(db, d, kind, oid)
+        d.checks = json.dumps(checks + [{"ok": True, "label": f"Déjà dans ERPCRM : {txt} — document joint, rien de créé"}], ensure_ascii=False)
+        await db.commit()
+        log.info("Courriel %s : deja dans ERPCRM (%s)", d.filename, txt)
+        return
+    if not vendor_id:
+        checks.append({"ok": False, "label": f"Fournisseur « {r['fournisseur'] or '?'} » pas encore dans ERPCRM : à confirmer"})
+    # Texte du courriel sans PDF : jamais cree tout seul (avis Bell « votre facture est prete » = montant DU, pas la facture)
+    if d.filename.lower().endswith(".html"):
+        checks.append({"ok": False, "label": "Lu dans le texte du courriel, sans la facture en PDF (ex. « montant dû » d'un avis) : à confirmer"})
+    if r["date"] and r["total"]:
+        same = (await db.execute(select(Bill).where(Bill.bill_date == r["date"], Bill.total == r["total"]))).scalars().first()
+        if same:
+            checks.append({"ok": False, "label": f"Une facture fournisseur du même total à la même date existe déjà ({same.bill_number or 'sans numéro'}) : doublon ?"})
+    if all(c["ok"] for c in checks):
+        if await vendor_uses_bills(db, vendor_id):
+            try:
+                b = await create_bill_from_receipt(db, d, r, vendor_id)
+                d.checks = json.dumps(checks, ensure_ascii=False)
+                await db.commit()
+                log.info("Courriel %s : facture fournisseur creee (%s $)", d.filename, r["total"])
+                return
+            except ValueError as ex:
+                await db.rollback()
+                d = await db.get(type(d), d.id)
+                d.extracted, d.processed_at = to_json(r), datetime.now(timezone.utc)
+                checks.append({"ok": False, "label": str(ex)})
+        else:
+            e = await create_expense_from_receipt(db, d, r, vendor_id)
+            await db.commit()
+            await link_expense_to_bank(db, e)
+            log.info("Courriel %s : depense creee (%s $)", d.filename, r["total"])
+            return
+    d.checks, d.status = json.dumps(checks, ensure_ascii=False), "review"
+    await db.commit()
 
 
 async def run_receipt_poller():

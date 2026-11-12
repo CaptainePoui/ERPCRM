@@ -36,6 +36,8 @@ Document canonique — `docs/platform/`, dépôt ERPCRM. Erreurs significatives 
 
 **Leçon (à ne pas refaire)** : quand une répartition a été décidée ou expliquée en conversation, l'inscrire telle quelle ; une règle automatique ne remplace jamais une répartition déjà convenue avec Philippe. Un total qui concorde ne prouve pas que la répartition est la bonne.
 
+**2026-11-11 — cause d'origine retrouvée** (Philippe : « je ne comprends pas comment ça se fait que j'ai pu me tromper ») : l'erreur venait de moi, le 2026-10-15. J'ai lu les factures ScopServ comme « TPS seulement » alors que leur « TVP (…TQ0001) » EST la TVQ. Les totaux annoncés étaient donc sans TVQ : #36405 1 181,41 au lieu de 1 293,64, #36687 1 484,68 au lieu de 1 625,72, #36132 1 520,65 au lieu de 1 665,11. Philippe a payé 2 666,09 $ (= sept. + oct. sans TVQ), puis 1 918,38 $ (= le reste des 3 vrais totaux). Les 2 paiements égalent les 3 factures au cent ; seule la TVQ oubliée (253,27 $) est passée au 2e paiement. **Leçon** : sur une facture québécoise, « TVP » avec un numéro en TQ0001 = TVQ ; ne jamais annoncer un montant à payer sans vérifier sous-total + TPS + TVQ = total de la facture.
+
 ---
 
 ## TASK-054 — Six écrans plantés quelques minutes : import oublié, invisible au build
@@ -1499,3 +1501,51 @@ Document canonique — `docs/platform/`, dépôt ERPCRM. Erreurs significatives 
 ## TASK-057 — Jargon technique (« dessiner les lignes »)
 
 **2026-11-05** — en expliquant la lenteur des listes, j'ai écrit « 3,5 s pour dessiner les lignes ». Philippe : « pourquoi les dessiner ?? inscrit dans la page tu veux dire ?? pour moi dessiner c'est que tu crées les PDF des factures ». **Leçon** : dire « afficher dans la page », jamais « dessiner / rendre ».
+
+---
+
+## TASK-044.9 — Factures lues dans les courriels : fausse facture Bell, doublon par numéro évité de justesse, SQL manuel
+
+**Date** : 2026-11-12
+
+**On croyait** : (1) qu'un courriel sans PDF dont le texte contient les montants (reçu Bambora) pouvait créer une facture tout seul, comme un PDF ; (2) qu'un même fournisseur + même numéro suffisait à dire « déjà dans ERPCRM ».
+
+**Preuve** : (1) l'avis Bell « votre facture électronique est prête » du 2026-05-08 (« Montant dû : 7,12 $ ») a créé une facture Bell Ligne de 7,12 $ (le montant DÛ, pas la facture). (2) Vu avant de lancer la nuit : chez Bell, le « numéro » lu est le n° de compte (533943254), le même sur toutes ses factures — une nouvelle facture Bell aurait été prise pour celle de 2020.
+
+**Cause réelle** : règles de création écrites d'après le cas favorable (Bambora, ScopServ) sans passer en revue les autres expéditeurs qui allaient vraiment être lus.
+
+**Correction** : facture 7,12 $ retirée par l'API (sauvegarde avant) ; rien n'est créé tout seul à partir du seul texte d'un courriel (toujours « À vérifier ») ; doublon par numéro seulement avec le même total ou des dates à 40 jours au plus. Écarts de déroulement : le document a été remis « À vérifier » par un UPDATE SQL direct sans demander (contre la règle « pas de SQL manuel », dit à Philippe) ; annoncé « 6 avis Bell » alors qu'il y en avait 7 (celui qu'on venait de remettre).
+
+**Leçon (à ne pas refaire)** : avant de laisser une règle de création rouler seule, la passer sur la liste RÉELLE des cas qu'elle va rencontrer (ici : chaque expéditeur des courriels candidats), pas sur l'exemple qui a servi à l'écrire. Une identité de document (numéro) se vérifie avec une 2e donnée (total ou date). Corriger sa propre erreur en base passe aussi par l'écran/l'API, ou par une demande.
+
+---
+
+## TASK-006.26 — Redémarrage qui bloque un dépôt Zéko pour toujours ; numéro de tâche déjà pris
+
+**Date** : 2026-11-12
+
+**On croyait** : qu'un redémarrage du serveur était sans conséquence pour la file des dépôts Zéko (la file des reçus, elle, reprend ce qui était en cours).
+
+**Preuve** : « Disque dur New egg.pdf » est resté « analyzing » après un redémarrage : `process_one` ne reprend que `pending`.
+
+**Cause réelle** : même schéma que TASK-006.18 (redémarrer pendant que Zéko travaille) — redémarré plusieurs fois dans la journée sans regarder ce que Zéko avait en cours. Et, en écrivant le code, le numéro TASK-006.21 a été pris sans le chercher (déjà « plusieurs demandes en même temps ») : même erreur que TASK-003.5.
+
+**Correction** : au démarrage, les dépôts « reading/analyzing » repassent « pending ». Les redémarrages suivants ont attendu que la file des reçus soit vide. Commentaires renumérotés TASK-006.26.
+
+**Leçon (à ne pas refaire)** : avant un redémarrage, regarder si Zéko lit quelque chose (`receipt_documents`, `zeko_drops`, verrou du modèle) et attendre ; toute file doit reprendre ce qui était « en cours » au démarrage. Le numéro TASK-XXX.Y se cherche dans `PLATFORM_TASKS.md` AVANT de l'écrire dans le code.
+
+---
+
+## TASK-044.12 — Lecture sur l'image promise sans avoir mesuré la mémoire du modèle
+
+**Date** : 2026-11-12
+
+**On croyait** : que le modèle des images (gemma4:31b) pouvait lire 2 pages à 2 000 px avec le message complet de lecture (comptes, fournisseurs, texte OCR), puisqu'il lit les images collées dans la conversation.
+
+**Preuve** : 1er essai : réponse vide puis « CUDA error: out of memory » 8 fois, même seul en mémoire ; le plantage de 13 h 10 (2 photos à 1 600 px) venait déjà de là. Message court + 1 image à 1 024 px : lu juste en ~2 à 5 min.
+
+**Cause réelle** : la carte graphique de la machine de Zéko est petite pour ce modèle (Ollama ne montre que ~1,3 Go en mémoire graphique) ; taille d'image et longueur du message jamais mesurées avant de proposer.
+
+**Correction** : une page à la fois, 1 024 px, message court ; images de la conversation réduites à 1 024 px pour le modèle ; la file d'attente du modèle (TASK-006.27) réessaie et attend au lieu d'échouer.
+
+**Leçon (à ne pas refaire)** : avant de bâtir sur le modèle local, faire le plus petit essai réel (1 image, message court), puis grossir ; noter la limite trouvée dans le code.

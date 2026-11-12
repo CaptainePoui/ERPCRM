@@ -13,6 +13,7 @@ import {
   Dropdown, MenuItem, Indicator, BankChart, AccountModal, StatementsModal,
 } from './Bank'
 import { askConfirm, askChoice } from '../components/Dialog'
+import CardAccount from './CardAccount'
 
 // Fiche d'un compte de l'onglet Banque (TASK-042) -- interface et options.
 // Aucune source de transactions n'est branchee : tableaux et montants vides.
@@ -650,6 +651,8 @@ function WithdrawalModal({ tx, onClose, onDone, embedded }) {
   const [remember, setRemember] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState(null)
+  const [cards, setCards] = useState([])        // TASK-044.10 : ce retrait peut rembourser une carte de credit
+  useEffect(() => { api.get('/v1/bank/cards').then(r => setCards(r.data)) }, [])
 
   useEffect(() => { api.get(`/v1/bank/transactions/${tx.id}/withdrawal-suggestions`).then(r => setSugg(r.data)) }, [tx.id])
   useEffect(() => {
@@ -706,7 +709,24 @@ function WithdrawalModal({ tx, onClose, onDone, embedded }) {
           <button className={`filter-tab${mode === 'bills' ? ' active' : ''}`} onClick={() => setMode('bills')}>Payer des factures fournisseurs</button>
           <button className={`filter-tab${mode === 'expense' ? ' active' : ''}`} onClick={() => setMode('expense')}>Enregistrer une dépense</button>
           <button className={`filter-tab${mode === 'gov' ? ' active' : ''}`} onClick={() => setMode('gov')}>Versement au gouvernement</button>
+          {cards.length > 0 && <button className={`filter-tab${mode === 'card' ? ' active' : ''}`} onClick={() => setMode('card')}>Remboursement de carte de crédit</button>}
         </div>
+
+        {mode === 'card' && (
+          <div style={box}>
+            <div style={{ fontSize: 13, color: C.muted, marginBottom: 8 }}>Le retrait rembourse les achats payés par la carte, du plus vieux au plus récent (jamais un achat daté après le retrait).</div>
+            {cards.map(c => (
+              <div key={c.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 6 }}>
+                <div style={{ fontSize: 13 }}><strong>{c.name}</strong> · à rembourser aujourd'hui : {fmtMoney(c.to_repay)}</div>
+                <button className="btn-primary" disabled={saving} onClick={async () => {
+                  setSaving(true); setError(null)
+                  try { await api.post(`/v1/bank/transactions/${tx.id}/card-repayment`, { card_account_id: c.id }); await onDone() }
+                  catch (e) { setError(errText(e)) } finally { setSaving(false) }
+                }}>C'est un remboursement de cette carte</button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {mode === 'bills' && (
           <div style={box}>
@@ -1207,6 +1227,10 @@ export default function BankAccountDetail() {
   if (loading) return <div className="page"><div className="loading">Chargement...</div></div>
   const account = accounts.find(a => a.id === id)
   if (!account) return <div className="page"><div className="loading">Compte introuvable.</div></div>
+  if (account.account_type === 'credit_card') return <>      {/* TASK-044.10 : compte de la carte de credit */}
+    <CardAccount account={account} accounts={accounts.filter(a => a.is_active || a.id === id)} onEdit={() => setEditing(true)} />
+    {editing && <AccountModal initial={account} isNew={false} onClose={() => setEditing(false)} onSaved={async () => { setEditing(false); await load() }} />}
+  </>
 
   const internal = account.account_type === 'petty_cash'
   const T = ACCOUNT_TYPES[account.account_type] || ACCOUNT_TYPES.bank

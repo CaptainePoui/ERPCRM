@@ -18,6 +18,8 @@ class BankAccount(Base):
     institution: Mapped[str | None] = mapped_column(String(100))
     # 4 derniers chiffres seulement -- affiche xxxx1234
     account_last4: Mapped[str | None] = mapped_column(String(4))
+    # TASK-044.10 : carte de credit -- nom du beneficiaire des retraits qui la remboursent (ex. « MASTERCARD WORLD ELI »)
+    repayment_payee: Mapped[str | None] = mapped_column(String(100))
     notes: Mapped[str | None] = mapped_column(Text)
 
     # Connexion bancaire (flux) -- aucune source branchee pour l'instant
@@ -96,6 +98,7 @@ class BankTransaction(Base):
     vendor_payment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("vendor_payments.id", ondelete="SET NULL"))
     # TASK-042.16 : depot venant d'un fournisseur = avoir fournisseur rembourse par ce depot
     vendor_credit_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("vendor_credits.id", ondelete="SET NULL"))
+    card_account_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_accounts.id", ondelete="SET NULL"))   # TASK-044.10 : rembourse cette carte
     # Versement au gouvernement (TASK-043.1) -- TPS/TVQ, impot, retenues
     tax_payment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tax_payments.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -159,4 +162,17 @@ class CardReceipt(Base):
     note: Mapped[str | None] = mapped_column(Text)
     bank_transaction_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_transactions.id", ondelete="SET NULL"))
     invoice_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class CardRepaymentAllocation(Base):
+    """TASK-044.10 : part d'un remboursement de carte (retrait BNC) attribuee a un achat paye par la carte
+    (paiement fournisseur OU depense). Achat - somme des parts = encore a rembourser."""
+    __tablename__ = "card_repayment_allocations"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    bank_transaction_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_transactions.id", ondelete="CASCADE"), nullable=False, index=True)
+    card_account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_accounts.id", ondelete="CASCADE"), nullable=False)
+    vendor_payment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("vendor_payments.id", ondelete="CASCADE"), index=True)
+    expense_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("expenses.id", ondelete="CASCADE"), index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

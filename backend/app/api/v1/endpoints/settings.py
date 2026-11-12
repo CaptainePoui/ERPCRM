@@ -66,6 +66,7 @@ DEFAULTS = {
     "zeko_model_chat": "",
     "zeko_model_vision": "",            # TASK-006.18 : modele qui lit les images collees dans Zeko
     "zeko_auto_statements": "true",     # TASK-006.20 : releve dont le compte est reconnu par son numero = importe sans question
+    "zeko_auto_drops": "true",          # TASK-006.26 : facture, carte d'affaires, photo/document d'un client connu = place sans question
     "zeko_url_backup": "",              # TASK-006.14 : serveur de secours si le principal ne repond pas
     "zeko_model_tasks_backup": "",
     "zeko_model_chat_backup": "",
@@ -145,6 +146,7 @@ class SettingsOut(BaseModel):
     zeko_model_chat: str = ""
     zeko_model_vision: str = ""
     zeko_auto_statements: bool = True
+    zeko_auto_drops: bool = True
     zeko_url_backup: str = ""
     zeko_model_tasks_backup: str = ""
     zeko_model_chat_backup: str = ""
@@ -187,6 +189,7 @@ class SettingsIn(BaseModel):
     zeko_model_chat: str | None = None
     zeko_model_vision: str | None = None
     zeko_auto_statements: bool | None = None
+    zeko_auto_drops: bool | None = None
     zeko_url_backup: str | None = None
     zeko_model_tasks_backup: str | None = None
     zeko_model_chat_backup: str | None = None
@@ -203,6 +206,7 @@ async def _zeko_out() -> dict:
     e = c["ext"]
     return {"zeko_enabled": c["enabled"], "zeko_url": c["url"], "zeko_model_tasks": c["model_tasks"], "zeko_model_chat": c["model_chat"],
             "zeko_model_vision": c["model_vision"], "zeko_auto_statements": (await get_setting_raw("zeko_auto_statements")) != "false",
+            "zeko_auto_drops": (await get_setting_raw("zeko_auto_drops")) != "false",
             "zeko_url_backup": c["backup"]["url"], "zeko_model_tasks_backup": c["backup"]["model_tasks"],
             "zeko_model_chat_backup": c["backup"]["model_chat"],
             "zeko_ext_enabled": e["enabled"] or (await get_setting_raw("zeko_ext_enabled")) == "true", "zeko_ext_provider": e["provider"],
@@ -280,6 +284,8 @@ async def update_settings(payload: SettingsIn, db: AsyncSession = Depends(get_db
             await set_setting(db, k, v.strip())
     if payload.zeko_auto_statements is not None:
         await set_setting(db, "zeko_auto_statements", "true" if payload.zeko_auto_statements else "false")
+    if payload.zeko_auto_drops is not None:
+        await set_setting(db, "zeko_auto_drops", "true" if payload.zeko_auto_drops else "false")
     if payload.zeko_ext_enabled is not None:
         await set_setting(db, "zeko_ext_enabled", "true" if payload.zeko_ext_enabled else "false")
     if payload.zeko_ext_provider is not None:

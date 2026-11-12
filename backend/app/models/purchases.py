@@ -34,6 +34,8 @@ class Vendor(Base):
     # Sa compagnie (TASK-044.6) ; vide seulement pour une ancienne fiche pas encore reliee ou desactivee
     company_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="SET NULL"))
     default_category_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("expense_categories.id", ondelete="SET NULL"))
+    # TASK-044.10 : fournisseur paye par cette carte -- ses nouvelles factures sont payees par la carte a leur date
+    default_card_account_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_accounts.id", ondelete="SET NULL"))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
@@ -118,13 +120,16 @@ class ReceiptDocument(Base):
     mime: Mapped[str | None] = mapped_column(String(100))
     size: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    # pending | reading | analyzing | created | review | failed | duplicate
+    # pending | reading | analyzing | created | review | failed | duplicate | attached (deja dans ERPCRM : document joint)
     status: Mapped[str] = mapped_column(String(12), nullable=False, default="pending")
     text: Mapped[str | None] = mapped_column(Text)
     extracted: Mapped[str | None] = mapped_column(Text)       # JSON lu par l'IA (corrige a la validation)
     checks: Mapped[str | None] = mapped_column(Text)          # JSON : verifications du programme
     error: Mapped[str | None] = mapped_column(Text)
     expense_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("expenses.id", ondelete="SET NULL"))
+    # TASK-044.9 : document venu d'un courriel (Zeko) ; facture fournisseur creee (ou deja la) a partir de lui
+    mail_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("mail_messages.id", ondelete="SET NULL"))
+    bill_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bills.id", ondelete="SET NULL"))
     uploaded_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -191,6 +196,34 @@ class BillLine(Base):
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     bill: Mapped["Bill"] = relationship("Bill", back_populates="lines")
     category: Mapped["ExpenseCategory | None"] = relationship("ExpenseCategory", lazy="selectin")
+
+
+class BillDocument(Base):
+    """TASK-044.7 : document d'une facture fournisseur (PDF, photo) -- piece justificative, ajoutee a la main ou reprise
+    de Zoho Books. Pas un recu a lire par l'IA (receipt_documents) : rien ne la transforme en depense."""
+    __tablename__ = "bill_documents"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    bill_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("bills.id", ondelete="CASCADE"), nullable=False, index=True)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    stored_path: Mapped[str] = mapped_column(Text, nullable=False)
+    mime: Mapped[str | None] = mapped_column(String(100))
+    size: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default="manual")   # manual | zoho | courriel
+    uploaded_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class VendorMailScan(Base):
+    """TASK-044.9 : courriel deja examine par Zeko pour y trouver une facture de fournisseur -- une seule fois ;
+    les nouveaux courriels sont examines a leur arrivee. result : candidat (document mis dans la file des recus) |
+    pas_une_facture | ignore (filtre du programme, sans IA) | deja_depose (meme fichier deja dans ERPCRM) | erreur."""
+    __tablename__ = "vendor_mail_scans"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    mail_message_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("mail_messages.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    result: Mapped[str] = mapped_column(String(20), nullable=False)
+    note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
 class RecurringBill(Base):

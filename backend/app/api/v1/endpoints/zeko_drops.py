@@ -45,8 +45,14 @@ async def _mine(db, did: uuid.UUID, user: User) -> ZekoDrop:
 
 @router.post("")
 async def drop(files: list[UploadFile] = File(...), page_company_id: uuid.UUID | None = Form(None), page_contact_id: uuid.UUID | None = Form(None),
+               page_ticket_id: uuid.UUID | None = Form(None),
                db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     got = [(f.filename or "document", await f.read()) for f in files]
+    if page_ticket_id and not (page_company_id or page_contact_id):     # TASK-006.26 : depose depuis un ticket = son client
+        from app.models.ticket import Ticket
+        t = await db.get(Ticket, page_ticket_id)
+        if t:
+            page_company_id, page_contact_id = t.company_id, t.contact_id
     created = await zd.store(db, user, got, page_company_id, page_contact_id)
     pos = await _positions(db)
     return [_out(d, pos) for d in created]

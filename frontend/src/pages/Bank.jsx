@@ -258,7 +258,11 @@ export default function Bank() {
                         : <span style={{ color: C.faint }}>{EMPTY}</span>}
                     </td>
                     <td style={{ padding: '14px 8px', color: C.faint }}>{internal ? '' : EMPTY}</td>
-                    <td style={{ padding: '14px 8px', textAlign: 'right', color: a.bank_balance == null ? C.faint : undefined }}>{internal ? '' : fmtMoney(a.bank_balance)}</td>
+                    <td style={{ padding: '14px 8px', textAlign: 'right', color: a.bank_balance == null && a.to_repay == null ? C.faint : undefined }}>
+                      {internal ? '' : a.account_type === 'credit_card'
+                        ? <span title="Achats payés par la carte, pas encore remboursés">{fmtMoney(a.to_repay)} <span style={{ fontSize: 11, color: C.muted }}>à rembourser</span></span>
+                        : fmtMoney(a.bank_balance)}
+                    </td>
                     <td style={{ padding: '14px 8px', color: C.faint, textAlign: 'right' }}>{EMPTY}</td>
                     <td style={{ padding: '14px 8px', textAlign: 'right' }}>
                       <Dropdown align="right" label="" buttonStyle={{ width: 26, height: 26, borderRadius: '50%', border: `1px solid ${C.border}`, justifyContent: 'center', color: C.muted, gap: 0 }}>
@@ -378,6 +382,7 @@ export function AccountModal({ initial, isNew, onClose, onSaved }) {
     institution: initial.institution || '',
     account_last4: initial.account_last4 || '',
     notes: initial.notes || '',
+    repayment_payee: initial.repayment_payee || '',
   })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState(null)
@@ -392,6 +397,7 @@ export function AccountModal({ initial, isNew, onClose, onSaved }) {
       institution: internal ? null : (form.institution.trim() || null),
       account_last4: internal ? null : (form.account_last4.trim() || null),
       notes: form.notes.trim() || null,
+      repayment_payee: form.account_type === 'credit_card' ? (form.repayment_payee.trim() || null) : null,
     }
     try {
       if (isNew) await api.post('/v1/bank/accounts', payload)
@@ -430,6 +436,13 @@ export function AccountModal({ initial, isNew, onClose, onSaved }) {
               <input value={form.account_last4} maxLength={4} inputMode="numeric" onChange={e => f('account_last4', e.target.value.replace(/\D/g, ''))} placeholder="1234" />
             </div>
           </>
+        )}
+        {form.account_type === 'credit_card' && (
+          <div className="form-group">
+            <label>Nom des remboursements sur le relevé de banque</label>
+            <input value={form.repayment_payee} onChange={e => f('repayment_payee', e.target.value)} placeholder="Ex. MASTERCARD WORLD ELI" />
+            <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>Un retrait de banque qui contient ce nom est reconnu comme un remboursement de cette carte.</div>
+          </div>
         )}
         <div className="form-group">
           <label>Notes (optionnel)</label>

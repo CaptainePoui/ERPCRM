@@ -114,7 +114,32 @@ def _system_prompt(categories: list[str], vendors: list[str]) -> str:
     )
 
 
-async def ai_extract(text: str, categories: list[str], vendors: list[str], filename: str = "", examples: list[dict] | None = None) -> dict:
+VISION_SIDE = 1024      # 2026-11-12 : 2 pages a 2000 px = memoire pleine meme seul (gemma4:31b) ; 1 page a 1024 px = lue juste en 2 min
+
+
+def page_images(path: Path, max_pages: int = 2) -> list[str]:
+    """TASK-044.12 : les pages d'un PDF image ou une photo, en adresses data: pour le modele des images."""
+    import base64
+    import io
+    from PIL import Image, ImageOps
+    out = []
+    with tempfile.TemporaryDirectory() as tmp:
+        if path.suffix.lower() == ".pdf":
+            _run(["pdftoppm", "-r", "150", "-png", "-l", str(max_pages), str(path), f"{tmp}/p"], timeout=300)
+            files = sorted(Path(tmp).glob("p*.png"))[:max_pages]
+        else:
+            files = [path]
+        for f in files:
+            im = ImageOps.exif_transpose(Image.open(f)).convert("RGB")
+            im.thumbnail((VISION_SIDE, VISION_SIDE))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=90)
+            out.append("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode())
+    return out
+
+
+async def ai_extract(text: str, categories: list[str], vendors: list[str], filename: str = "", examples: list[dict] | None = None,
+                     images: list[str] | None = None) -> dict:
     """examples : lectures deja validees (par le programme ou par Philippe) de factures du meme fournisseur --
     l'IA « apprend par l'exemple » la structure de ses factures (lignes, classes, compte)."""
     if not await zeko.enabled():
@@ -123,9 +148,19 @@ async def ai_extract(text: str, categories: list[str], vendors: list[str], filen
     for ex in (examples or [])[:2]:
         user += ("Exemple VALIDÉ d'une facture précédente du même fournisseur (même structure attendue ; les montants "
                  "changent, recopie ceux du nouveau reçu) :\n" + json.dumps(ex, ensure_ascii=False) + "\n")
-    user += "Texte du reçu :\n" + compact(text)[:24000]
-    content = await zeko.complete([{"role": "system", "content": _system_prompt(categories, vendors)},
-                                   {"role": "user", "content": user}], purpose="recu")
+    if images:
+        # TASK-044.12 : le modele REGARDE la page. Message court (sans listes de comptes/fournisseurs ni texte OCR) et une
+        # seule image : 2026-11-12, le message complet + 2 images = « CUDA out of memory » meme seul ; court + 1 image a
+        # 1 024 px = lu juste (40,00 + 2,00 + 3,99 = 45,99) en 2 min. Les verifications du programme restent les memes.
+        content = await zeko.complete([{"role": "system", "content": _system_prompt([], [])},
+                                       {"role": "user", "content": [{"type": "text", "text": f"Nom du fichier : {filename}\n"
+                                                                     "Lis les montants SUR L'IMAGE de cette facture."}]
+                                        + [{"type": "image_url", "image_url": {"url": u}} for u in images[:1]]}],
+                                      purpose="recu_image", model=(await zeko.config())["model_vision"])
+    else:
+        user += "Texte du reçu :\n" + compact(text)[:24000]
+        content = await zeko.complete([{"role": "system", "content": _system_prompt(categories, vendors)},
+                                       {"role": "user", "content": user}], purpose="recu")
     m = re.search(r"\{.*\}", content, re.S)
     if not m:
         raise ReadError("Réponse de l'IA illisible")
@@ -168,6 +203,8 @@ def check(r: dict) -> list[dict]:
     lines, total, tps, tvq = r["lignes"], r["total"], r["tps"], r["tvq"]
     if r.get("correction"):
         add(False, r["correction"])
+    if r.get("note"):
+        add(True, r["note"])
     add(r["fournisseur"], "Fournisseur trouvé")
     add(r["date"] and r["date"] <= clock.today(), "Date trouvée")
     add(total and total > 0, "Total trouvé")
@@ -186,8 +223,18 @@ def check(r: dict) -> list[dict]:
         base = taxable
     if tps or tvq:
         add(taxable > 0, "Lignes taxables présentes (le reçu a des taxes)")
-        add(abs(base * Decimal("0.05") - tps) <= Decimal("0.03"), f"TPS {tps} $ = 5 % des lignes taxables")
-        add(abs(base * Decimal("0.09975") - tvq) <= Decimal("0.03"), f"TVQ {tvq} $ = 9,975 % des lignes taxables")
+        # Philippe (2026-11-12, eBay : TVQ 21,60 $ au lieu de 21,53 $) : « c'est ce qui m'a chargé, on s'en fout du calcul ».
+        # Les taxes IMPRIMEES font foi quand la facture balance au cent (sous-total + TPS + TVQ = total) : une taxe mal lue
+        # ne balancerait pas. Sinon (prix taxes incluses, total qui ne balance pas), le calcul reste la verification.
+        printed = not r["prix_taxes_incluses"] and abs((r["sous_total"] if r["sous_total"] is not None else s) + tps + tvq - total) <= Decimal("0.02")
+        for name, amt, rate, pct in (("TPS", tps, Decimal("0.05"), "5 %"), ("TVQ", tvq, Decimal("0.09975"), "9,975 %")):
+            calc = (base * rate).quantize(C)
+            if abs(calc - amt) <= Decimal("0.03"):
+                add(True, f"{name} {amt} $ = {pct} des lignes taxables")
+            elif printed:
+                add(True, f"{name} {amt} $ : montant facturé (le calcul à {pct} donne {calc} $), la facture balance au cent")
+            else:
+                add(False, f"{name} {amt} $ = {pct} des lignes taxables (le calcul donne {calc} $)")
     else:
         add(taxable == 0, "Aucune taxe sur le reçu : lignes non taxables")
     return out
@@ -224,6 +271,13 @@ def settle(r: dict) -> dict:
         return r
     s = sum((l["montant"] for l in lines), Decimal("0"))
     tax = (r["tps"] or 0) + (r["tvq"] or 0)
+    # TASK-044.12 (Newegg 2026-11-12 : sous-total lu 1 181,30, lignes 1 181,26, et lignes + taxes = total au cent) : le
+    # sous-total est celui qui a ete mal lu -- remplace par la somme des lignes, sans bloquer (trois montants concordent)
+    if (not r["prix_taxes_incluses"] and r["sous_total"] is not None and abs(s - r["sous_total"]) > Decimal("0.02")
+            and abs(s + tax - r["total"]) <= Decimal("0.02")):
+        r["note"] = f"Sous-total lu {r['sous_total']} $, remplacé par la somme des lignes {s} $ (lignes + taxes = total au cent)"
+        r["sous_total"] = s
+        return r
     # Credits et reductions (facture de telecom) : si les taxes sont exactement celles des lignes, le
     # sous-total et le total lus « avant credits » sont remplaces par ceux des lignes -- a confirmer
     taxable = sum((l["montant"] for l in lines if l["taxable"]), Decimal("0"))

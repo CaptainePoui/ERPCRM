@@ -9,7 +9,7 @@ import uuid
 from datetime import date
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from pydantic import BaseModel
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +23,7 @@ from app.api.v1.endpoints.recurring_billing import FREQUENCIES, _cycle_bounds
 from app.models.purchases import (
     Vendor, ExpenseCategory, Expense, ExpenseLine, ReceiptDocument, LINE_CLASSES, RecurringExpense, Bill, BillLine,
     RecurringBill, RecurringBillLine, VendorPayment, VendorPaymentAllocation, VendorCredit, VendorCreditAllocation,
+    BillDocument,
 )
 from app.models.company import Company
 from app.models.user import User
@@ -91,6 +92,7 @@ class VendorIn(BaseModel):
     notes: str | None = None
     company_id: uuid.UUID | None = None
     default_category_id: uuid.UUID | None = None
+    default_card_account_id: uuid.UUID | None = None    # TASK-044.10 : ses factures sont payees par cette carte
     is_active: bool = True
 
 
@@ -105,6 +107,7 @@ def _vendor_out(v: Vendor, stats: dict | None = None, company: Company | None = 
             "fournisseur": v.company_id is None or (suppliers is not None and v.company_id in suppliers
                                                     and (company is None or company.is_active)),   # compagnie désactivée : sortie
             "default_category_id": str(v.default_category_id) if v.default_category_id else None,
+            "default_card_account_id": str(v.default_card_account_id) if v.default_card_account_id else None,
             "is_active": v.is_active, "bill_count": s.get("count", 0), "balance_due": float(s.get("due", 0))}
 
 
@@ -186,6 +189,8 @@ async def update_vendor(vid: uuid.UUID, p: VendorIn, db: AsyncSession = Depends(
         v.name = p.name.strip()
     for k in ("email", "phone", "address", "notes", "default_category_id", "is_active"):
         setattr(v, k, getattr(p, k))
+    if "default_card_account_id" in p.model_fields_set:   # TASK-044.10 : absent de l'ecran d'avant = inchange
+        v.default_card_account_id = p.default_card_account_id
     await db.commit()
     return await _vendor_full(db, v)
 
@@ -311,7 +316,20 @@ async def list_expenses(limit: int | None = None, offset: int | None = None, db:
     rows = (await db.execute(page(select(Expense).order_by(Expense.expense_date.desc(), Expense.created_at.desc(), Expense.id.desc()),
                                   limit, offset))).scalars().all()
     receipts = dict((await db.execute(select(ReceiptDocument.expense_id, ReceiptDocument.id).where(ReceiptDocument.expense_id.is_not(None)))).all())
-    return [_expense_out(e, receipts.get(e.id)) for e in rows]
+    counts = dict((await db.execute(select(ReceiptDocument.expense_id, func.count()).where(ReceiptDocument.expense_id.is_not(None))
+                                    .group_by(ReceiptDocument.expense_id))).all())     # TASK-044.8 : trombone + nombre
+    from app.models.bank_account import CardRepaymentAllocation, BankAccount
+    cards = set((await db.execute(select(BankAccount.id).where(BankAccount.account_type == "credit_card"))).scalars().all())
+    repaid = dict((await db.execute(select(CardRepaymentAllocation.expense_id, func.sum(CardRepaymentAllocation.amount))
+                                    .where(CardRepaymentAllocation.expense_id.is_not(None)).group_by(CardRepaymentAllocation.expense_id))).all())
+    out = []
+    for e in rows:
+        o = _expense_out(e, receipts.get(e.id))
+        o["document_count"] = counts.get(e.id, 0)
+        if e.bank_account_id in cards:                   # TASK-044.10 : payee par la carte -- ce qui reste a se rembourser
+            o["card_to_repay"] = float(e.total - repaid.get(e.id, ZERO))
+        out.append(o)
+    return out
 
 
 @router.post("/expenses", status_code=status.HTTP_201_CREATED)
@@ -319,21 +337,41 @@ async def create_expense(p: ExpenseIn, db: AsyncSession = Depends(get_db), _: Us
     e = Expense(lines=[])
     _apply_expense(e, p)
     db.add(e)
+    await db.flush()
+    await _card_after_expense(db, e.bank_account_id)
     await db.commit()
     return _expense_out(await _reload(db, Expense, e.id))
 
 
+async def _card_after_expense(db: AsyncSession, *account_ids) -> None:
+    """TASK-044.10 : une depense payee par la carte (ou qui ne l'est plus) -- la repartition des remboursements suit."""
+    from app.core import card_account
+    for acc in {a for a in account_ids if a}:
+        if await card_account.is_card(db, acc):
+            await card_account.allocate(db, acc)
+
+
 @router.put("/expenses/{eid}")
 async def update_expense(eid: uuid.UUID, p: ExpenseIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import card_account
     e = await _get(db, Expense, eid, "Dépense")
+    before = (e.bank_account_id, e.total)
     _apply_expense(e, p)
+    if before != (e.bank_account_id, e.total):          # TASK-044.10 : montant ou compte change -> parts refaites
+        await card_account.release_charge(db, expense_id=e.id)
+    await db.flush()
+    await _card_after_expense(db, before[0], e.bank_account_id)
     await db.commit()
     return _expense_out(await _reload(db, Expense, eid))
 
 
 @router.delete("/expenses/{eid}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_expense(eid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
-    await db.delete(await _get(db, Expense, eid, "Dépense"))
+    e = await _get(db, Expense, eid, "Dépense")
+    acc = e.bank_account_id
+    await db.delete(e)
+    await db.flush()
+    await _card_after_expense(db, acc)
     await db.commit()
 
 
@@ -572,31 +610,48 @@ async def get_bill(bid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User =
     creds = (await db.execute(select(VendorCredit, VendorCreditAllocation.amount)
                               .join(VendorCreditAllocation, VendorCreditAllocation.credit_id == VendorCredit.id)
                               .where(VendorCreditAllocation.bill_id == bid))).all()
-    out["payments"] = [{"id": str(p.id), "date": p.payment_date, "amount": float(a), "method": p.method, "reference": p.reference,
-                        "payee": p.vendor.name if p.vendor else p.payee_label} for p, a in pays]
+    from app.core import card_account
+    from app.models.bank_account import BankAccount
+    out["payments"] = []
+    for p, a in pays:
+        o = {"id": str(p.id), "date": p.payment_date, "amount": float(a), "method": p.method, "reference": p.reference,
+             "payee": p.vendor.name if p.vendor else p.payee_label}
+        acc = await db.get(BankAccount, p.bank_account_id) if p.bank_account_id else None
+        if acc and acc.account_type == "credit_card":     # TASK-044.10 : payee par la carte, remboursee (ou pas) ensuite
+            o["card_name"] = acc.name
+            o["card_reimbursed"] = await card_account.reimbursements_of(db, vendor_payment_id=p.id)
+            o["card_to_repay"] = float(Decimal(p.amount) - sum((Decimal(str(x["amount"])) for x in o["card_reimbursed"]), ZERO))
+        out["payments"].append(o)
     out["credits"] = [{"id": str(c.id), "date": c.credit_date, "amount": float(a), "number": c.credit_number} for c, a in creds]
+    docs = (await db.execute(select(BillDocument).where(BillDocument.bill_id == bid).order_by(BillDocument.created_at))).scalars().all()
+    out["documents"] = [_bill_doc_out(d) for d in docs]
     return out
 
 
 @router.post("/bills", status_code=status.HTTP_201_CREATED)
 async def create_bill(p: BillIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     await _get(db, Vendor, p.vendor_id, "Fournisseur")
+    from app.core import card_account
     b = Bill(status="brouillon" if p.is_draft else "ouverte", lines=[])
     _apply_bill(b, p)
     db.add(b)
     await db.flush()
     await recalc_bill_status(db, b.id)
+    if await card_account.pay_bill_by_card(db, b):       # TASK-044.10 : fournisseur paye par la carte
+        await recalc_bill_status(db, b.id)
     await db.commit()
     return await get_bill(b.id, db)
 
 
 @router.put("/bills/{bid}")
 async def update_bill(bid: uuid.UUID, p: BillIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import card_account
     b = await _get(db, Bill, bid, "Facture fournisseur")
     _apply_bill(b, p)
     if b.status == "brouillon" and not p.is_draft:
         b.status = "ouverte"
     await db.flush()
+    await _card_follow_bill(db, b)                       # TASK-044.10
     paid = (await _bill_balances(db, [bid])).get(bid, ZERO)
     if paid > b.total:
         raise HTTPException(status_code=400, detail="Le total ne peut pas être inférieur à ce qui est déjà réglé")
@@ -605,12 +660,94 @@ async def update_bill(bid: uuid.UUID, p: BillIn, db: AsyncSession = Depends(get_
     return await get_bill(bid, db)
 
 
+async def _card_payments_of_bill(db: AsyncSession, bid) -> list:
+    return list((await db.execute(select(VendorPayment).join(VendorPaymentAllocation, VendorPaymentAllocation.payment_id == VendorPayment.id)
+                                  .where(VendorPaymentAllocation.bill_id == bid, VendorPayment.source == "card"))).scalars().all())
+
+
+async def _card_follow_bill(db: AsyncSession, b: Bill) -> None:
+    """TASK-044.10 : la facture payee automatiquement par la carte suit son total et sa date ; une facture qui sort
+    du brouillon d'un fournisseur paye par la carte est payee par la carte."""
+    from app.core import card_account
+    cps = await _card_payments_of_bill(db, b.id)
+    if len(cps) == 1 and len(cps[0].allocations) == 1 and (cps[0].amount != b.total or cps[0].payment_date != b.bill_date):
+        p = cps[0]
+        await card_account.release_charge(db, vendor_payment_id=p.id)
+        p.amount, p.payment_date, p.allocations[0].amount = b.total, b.bill_date, b.total
+        await db.flush()
+        await card_account.allocate(db, p.bank_account_id)
+    elif not cps:
+        await card_account.pay_bill_by_card(db, b)
+
+
 @router.delete("/bills/{bid}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_bill(bid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import card_account
+    from app.models.bank_account import CardRepaymentAllocation
     b = await _get(db, Bill, bid, "Facture fournisseur")
+    cps = await _card_payments_of_bill(db, bid)          # TASK-044.10 : payee par la carte, pas encore remboursee -> retiree avec
+    if cps and not (await db.execute(select(func.count()).select_from(CardRepaymentAllocation)
+                                     .where(CardRepaymentAllocation.vendor_payment_id.in_([p.id for p in cps])))).scalar_one():
+        for p in cps:
+            if len(p.allocations) == 1:
+                await db.delete(p)
+        await db.flush()
     if (await _bill_balances(db, [bid])).get(bid, ZERO) > 0:
         raise HTTPException(status_code=400, detail="Facture déjà réglée en partie : retirez d'abord ses paiements")
     await db.delete(b)
+    await db.commit()
+
+
+# ── Documents des factures fournisseurs (TASK-044.7) ─────────────────────────
+
+def _bill_doc_out(d: BillDocument) -> dict:
+    return {"id": str(d.id), "filename": d.filename, "mime": d.mime, "size": d.size, "source": d.source, "created_at": d.created_at}
+
+
+def store_bill_document(bill_id: uuid.UUID, raw: bytes, name: str, mime: str | None, source: str, user_id) -> BillDocument:
+    """Garde le fichier dans storage/bill_documents/<facture>/ (le nom d'origine est garde pour l'affichage)."""
+    d = BillDocument(id=uuid.uuid4(), bill_id=bill_id, filename=(name or "document")[:255], mime=mime, size=len(raw),
+                     sha256=hashlib.sha256(raw).hexdigest(), source=source, uploaded_by=user_id, stored_path="")
+    folder = BILL_DOCS_DIR / str(bill_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", d.filename)[-100:]
+    path = folder / f"{d.id}_{safe}"
+    path.write_bytes(raw)
+    d.stored_path = str(path)
+    return d
+
+
+@router.post("/bills/{bid}/documents", status_code=status.HTTP_201_CREATED)
+async def upload_bill_documents(bid: uuid.UUID, files: list[UploadFile] = File(...), db: AsyncSession = Depends(get_db),
+                                user: User = Depends(get_current_user)):
+    await _get(db, Bill, bid, "Facture fournisseur")
+    created = []
+    for f in files:
+        raw = await f.read()
+        if len(raw) > MAX_RECEIPT_BYTES:
+            raise HTTPException(status_code=400, detail=f"{f.filename} : fichier trop volumineux (25 Mo maximum)")
+        d = store_bill_document(bid, raw, f.filename, f.content_type, "manual", user.id)
+        db.add(d)
+        created.append(d)
+    await db.commit()
+    return [_bill_doc_out(d) for d in created]
+
+
+@router.get("/bills/{bid}/documents/{did}/file")
+async def bill_document_file(bid: uuid.UUID, did: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    d = await _get(db, BillDocument, did, "Document")
+    if d.bill_id != bid or not Path(d.stored_path).exists():
+        raise HTTPException(status_code=404, detail="Fichier introuvable")
+    return FileResponse(d.stored_path, filename=d.filename, media_type=d.mime or None)
+
+
+@router.delete("/bills/{bid}/documents/{did}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_bill_document(bid: uuid.UUID, did: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    d = await _get(db, BillDocument, did, "Document")
+    if d.bill_id != bid:
+        raise HTTPException(status_code=404, detail="Document introuvable")
+    Path(d.stored_path).unlink(missing_ok=True)
+    await db.delete(d)
     await db.commit()
 
 
@@ -694,6 +831,9 @@ async def create_recurring_bill(db: AsyncSession, r: RecurringBill) -> Bill:
     r.last_generated_date = c["current_cycle_start"]
     await db.flush()
     await recalc_bill_status(db, b.id)
+    from app.core import card_account
+    if await card_account.pay_bill_by_card(db, b):       # TASK-044.10 : fournisseur paye par la carte
+        await recalc_bill_status(db, b.id)
     return b
 
 
@@ -821,24 +961,40 @@ async def _save_payment(db: AsyncSession, p: VendorPaymentIn, vp: VendorPayment 
 
 @router.post("/payments", status_code=status.HTTP_201_CREATED)
 async def create_vendor_payment(p: VendorPaymentIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import card_account
     vp = await _save_payment(db, p, None)
+    if await card_account.is_card(db, p.bank_account_id):     # TASK-044.10 : achat paye par la carte
+        await card_account.allocate(db, p.bank_account_id)
+        await db.commit()
     return await _payment_out(db, await _reload(db, VendorPayment, vp.id))
 
 
 @router.put("/payments/{pid}")
 async def update_vendor_payment(pid: uuid.UUID, p: VendorPaymentIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
-    await _save_payment(db, p, await _get(db, VendorPayment, pid, "Paiement"))
+    from app.core import card_account
+    vp = await _get(db, VendorPayment, pid, "Paiement")
+    before = vp.bank_account_id
+    await card_account.release_charge(db, vendor_payment_id=pid)     # TASK-044.10 : parts refaites apres la modification
+    await _save_payment(db, p, vp)
+    for acc in {before, p.bank_account_id}:
+        if await card_account.is_card(db, acc):
+            await card_account.allocate(db, acc)
+    await db.commit()
     return await _payment_out(db, await _reload(db, VendorPayment, pid))
 
 
 @router.delete("/payments/{pid}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_vendor_payment(pid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import card_account
     vp = await _get(db, VendorPayment, pid, "Paiement")
     bills = [a.bill_id for a in vp.allocations]
+    acc = vp.bank_account_id
     await db.delete(vp)
     await db.flush()
     for bid in bills:
         await recalc_bill_status(db, bid)
+    if await card_account.is_card(db, acc):                   # TASK-044.10 : sa part de remboursement va a l'achat suivant
+        await card_account.allocate(db, acc)
     await db.commit()
 
 
@@ -939,6 +1095,7 @@ from fastapi import UploadFile, File
 from fastapi.responses import FileResponse
 
 RECEIPTS_DIR = Path(__file__).resolve().parents[4] / "storage" / "receipts"
+BILL_DOCS_DIR = Path(__file__).resolve().parents[4] / "storage" / "bill_documents"   # TASK-044.7
 MAX_RECEIPT_BYTES = 25 * 1024 * 1024
 SECONDS_PER_RECEIPT = 90     # lecture + IA, ordre de grandeur mesure sur ce serveur sans carte graphique
 RECEIPT_QUEUE_ORDER = (ReceiptDocument.created_at, ReceiptDocument.id)
@@ -959,12 +1116,23 @@ def _store_receipt(raw: bytes, name: str, from_zip: str | None, user_id) -> Rece
 def _receipt_out(d: ReceiptDocument, pos: dict) -> dict:
     return {"id": str(d.id), "filename": d.filename, "from_zip": d.from_zip, "status": d.status, "size": d.size,
             "error": d.error, "created_at": d.created_at, "processed_at": d.processed_at,
-            "expense_id": str(d.expense_id) if d.expense_id else None,
+            "expense_id": str(d.expense_id) if d.expense_id else None, "bill_id": str(d.bill_id) if d.bill_id else None,
+            "from_mail": bool(d.mail_message_id),
             "extracted": _json.loads(d.extracted) if d.extracted else None, "checks": _json.loads(d.checks) if d.checks else [],
-            "queue_position": pos.get(d.id), "eta_seconds": pos[d.id] * SECONDS_PER_RECEIPT if d.id in pos else None}
+            "queue_position": pos.get(d.id), "eta_seconds": pos[d.id] * _eta["s"] if d.id in pos else None}
+
+
+_eta = {"s": SECONDS_PER_RECEIPT}
 
 
 async def _queue_positions(db: AsyncSession) -> dict:
+    """Positions dans la file ; l'attente estimee vient de la duree REELLE des 10 dernieres lectures (mediane) --
+    2026-11-12 : « environ 2 min » affiche alors qu'une lecture prenait 10 a 20 min."""
+    from app.models.zeko import ZekoInvocation
+    durs = sorted((await db.execute(select(ZekoInvocation.duration_ms).where(ZekoInvocation.purpose == "recu", ZekoInvocation.status == "ok")
+                                    .order_by(ZekoInvocation.created_at.desc()).limit(10))).scalars().all())
+    if durs:
+        _eta["s"] = int(durs[len(durs) // 2] / 1000) + 30          # + lecture du texte
     ids = (await db.execute(select(ReceiptDocument.id).where(ReceiptDocument.status.in_(["pending", "reading", "analyzing"]))
                             .order_by(*RECEIPT_QUEUE_ORDER))).scalars().all()
     return {i: k + 1 for k, i in enumerate(ids)}
@@ -1020,6 +1188,78 @@ async def receipt_file(rid: uuid.UUID, db: AsyncSession = Depends(get_db), _: Us
     return FileResponse(d.stored_path, filename=d.filename)
 
 
+# TASK-044.8 : documents d'une depense (glisses dans la depense) -- deja justifies, pas relus par l'IA
+@router.get("/expenses/{eid}/documents")
+async def list_expense_documents(eid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    await _get(db, Expense, eid, "Dépense")
+    rows = (await db.execute(select(ReceiptDocument).where(ReceiptDocument.expense_id == eid).order_by(ReceiptDocument.created_at))).scalars().all()
+    return [{"id": str(d.id), "filename": d.filename, "size": d.size, "created_at": d.created_at,
+             "source": "zoho" if d.from_zip == "Zoho Books" else ("ia" if d.extracted else "manual")} for d in rows]
+
+
+@router.post("/expenses/{eid}/documents", status_code=status.HTTP_201_CREATED)
+async def upload_expense_documents(eid: uuid.UUID, files: list[UploadFile] = File(...), db: AsyncSession = Depends(get_db),
+                                   user: User = Depends(get_current_user)):
+    await _get(db, Expense, eid, "Dépense")
+    for f in files:
+        raw = await f.read()
+        if len(raw) > MAX_RECEIPT_BYTES:
+            raise HTTPException(status_code=400, detail=f"{f.filename} : fichier trop volumineux (25 Mo maximum)")
+        d = _store_receipt(raw, f.filename or "document", None, user.id)
+        d.expense_id, d.status, d.mime = eid, "created", f.content_type
+        db.add(d)
+    await db.commit()
+    return await list_expense_documents(eid, db)
+
+
+@router.delete("/expenses/{eid}/documents/{rid}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_expense_document(eid: uuid.UUID, rid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Retire un document de SA depense (choix de la personne, apres confirmation a l'ecran)."""
+    d = await _get(db, ReceiptDocument, rid, "Document")
+    if d.expense_id != eid:
+        raise HTTPException(status_code=404, detail="Document introuvable")
+    Path(d.stored_path).unlink(missing_ok=True)
+    await db.delete(d)
+    await db.commit()
+
+
+# Pages d'un recu en images (TASK-044.11) : l'apercu de « À vérifier » zoome et se deplace pareil pour un PDF et une photo
+RECEIPT_PAGES_DIR = RECEIPTS_DIR / "_pages"
+
+
+def _pdf_pages(path: Path) -> int:
+    import subprocess
+    out = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True, timeout=30).stdout
+    m = _re.search(r"Pages:\s+(\d+)", out)
+    return min(int(m.group(1)), 20) if m else 1
+
+
+@router.get("/receipts/{rid}/pages")
+async def receipt_pages(rid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    d = await _get(db, ReceiptDocument, rid, "Reçu")
+    p = Path(d.stored_path)
+    return {"pages": _pdf_pages(p) if p.suffix.lower() == ".pdf" else 1}
+
+
+@router.get("/receipts/{rid}/pages/{n}")
+async def receipt_page(rid: uuid.UUID, n: int, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    import asyncio, subprocess
+    d = await _get(db, ReceiptDocument, rid, "Reçu")
+    p = Path(d.stored_path)
+    if p.suffix.lower() != ".pdf":
+        return FileResponse(p)
+    if not 1 <= n <= _pdf_pages(p):
+        raise HTTPException(status_code=404, detail="Page introuvable")
+    RECEIPT_PAGES_DIR.mkdir(parents=True, exist_ok=True)
+    out = RECEIPT_PAGES_DIR / f"{d.id}-{n}.png"
+    if not out.exists():
+        await asyncio.to_thread(subprocess.run, ["pdftoppm", "-r", "150", "-png", "-singlefile", "-f", str(n), "-l", str(n),
+                                                  str(p), str(out.with_suffix(""))], capture_output=True, timeout=120)
+    if not out.exists():
+        raise HTTPException(status_code=500, detail="Page illisible")
+    return FileResponse(out, media_type="image/png")
+
+
 @router.post("/receipts/{rid}/retry")
 async def retry_receipt(rid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     d = await _get(db, ReceiptDocument, rid, "Reçu")
@@ -1034,9 +1274,21 @@ async def retry_receipt(rid: uuid.UUID, db: AsyncSession = Depends(get_db), _: U
 async def delete_receipt(rid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     """Retire un recu depose. Refuse s'il justifie une depense (piece justificative a garder)."""
     d = await _get(db, ReceiptDocument, rid, "Reçu")
-    if d.expense_id:
-        raise HTTPException(status_code=400, detail="Ce reçu justifie une dépense : il est gardé")
+    if d.expense_id or d.bill_id:
+        raise HTTPException(status_code=400, detail="Ce reçu justifie une dépense ou une facture fournisseur : il est gardé")
+    # TASK-044.12 (Philippe 2026-11-12 : « quand je clique retirer, est-ce que ça enlève le PDF aussi ? ») : tout part --
+    # le fichier, les images de l'apercu et la copie gardee par Zeko quand il a ete depose sur Zeko (meme fichier)
+    from app.models.zeko import ZekoDrop
     Path(d.stored_path).unlink(missing_ok=True)
+    for f in RECEIPT_PAGES_DIR.glob(f"{d.id}-*.png"):
+        f.unlink(missing_ok=True)
+    others = (await db.execute(select(func.count()).select_from(ReceiptDocument).where(ReceiptDocument.sha256 == d.sha256,
+                                                                                         ReceiptDocument.id != d.id))).scalar_one()
+    if not others:
+        for z in (await db.execute(select(ZekoDrop).where(ZekoDrop.sha256 == d.sha256, ZekoDrop.status.in_(["done", "archived"])))).scalars().all():
+            if (z.analysis or {}).get("type") == "depense":
+                Path(z.stored_path).unlink(missing_ok=True)
+                await db.delete(z)
     await db.delete(d)
     await db.commit()
 
@@ -1087,6 +1339,10 @@ async def create_expense_from_receipt(db: AsyncSession, doc: ReceiptDocument, r:
                 tax_code="tps_tvq" if any(l["taxable"] for l in r["lignes"]) else "aucune",
                 amount=total, subtotal=total - tps - tvq, tps_amount=tps, tvq_amount=tvq, total=total,
                 reference=r["numero"], notes=f"Créée depuis le reçu « {doc.filename} »", source="receipt", lines=[])
+    from app.core import card_account                    # TASK-044.10 : paye par la carte (sauf retrait de banque trouve)
+    cards = [c for c in await card_account.card_accounts(db) if c.is_active]
+    if len(cards) == 1:
+        e.bank_account_id, e.paid_through = cards[0].id, cards[0].name
     from app.core.receipt_reader import aggregate_lines
     for n, l in enumerate(aggregate_lines(r["lignes"])):
         e.lines.append(ExpenseLine(line_class=l["classe"], description=l["description"] or None, amount=l["montant"],
@@ -1095,6 +1351,8 @@ async def create_expense_from_receipt(db: AsyncSession, doc: ReceiptDocument, r:
     db.add(e)
     await db.flush()
     doc.expense_id, doc.status = e.id, "created"
+    if e.bank_account_id:
+        await card_account.allocate(db, e.bank_account_id)
     return e
 
 
@@ -1110,11 +1368,126 @@ async def link_expense_to_bank(db: AsyncSession, e: Expense) -> bool:
     if len(cands) != 1:
         return False
     try:
+        from app.core import card_account
+        from app.models.bank_account import BankAccount
+        card = e.bank_account_id                         # TASK-044.10 : un retrait de banque l'a payee, pas la carte
+        acc = await db.get(BankAccount, cands[0].account_id)
+        await card_account.release_charge(db, expense_id=e.id)
+        e.bank_account_id, e.paid_through = cands[0].account_id, acc.name if acc else e.paid_through
+        await db.flush()
         await match_withdrawal(cands[0].id, WithdrawalMatchIn(expense_id=e.id), db)
+        if card and await card_account.is_card(db, card):
+            await card_account.allocate(db, card)
+            await db.commit()
         return True
     except HTTPException:
         await db.rollback()
         return False
+
+
+# ── Factures fournisseurs lues dans les courriels (TASK-044.9) ───────────────
+
+def _norm_ref(v) -> str:
+    return _re.sub(r"[^0-9A-Z]", "", (v or "").upper())
+
+
+async def vendor_uses_bills(db: AsyncSession, vendor_id) -> bool:
+    """Fournisseur dont les achats sont entres en factures fournisseurs (ScopServ, Bell…) plutot qu'en depenses."""
+    if not vendor_id:
+        return False
+    nb = (await db.execute(select(func.count()).select_from(Bill).where(Bill.vendor_id == vendor_id))).scalar_one()
+    ne = (await db.execute(select(func.count()).select_from(Expense).where(Expense.vendor_id == vendor_id))).scalar_one()
+    return nb > ne
+
+
+async def find_existing(db: AsyncSession, r: dict, vendor_id) -> tuple:
+    """Facture deja dans ERPCRM (venue de Zoho, entree a la main ou deja lue) : ("bill"|"expense", id, texte) ou (None, None, None).
+    1) meme fournisseur et meme numero ; 2) meme fournisseur, meme date et meme total."""
+    num = _norm_ref(r.get("numero"))
+    if vendor_id:
+        bills = (await db.execute(select(Bill).where(Bill.vendor_id == vendor_id))).scalars().all()
+        exps = (await db.execute(select(Expense).where(Expense.vendor_id == vendor_id))).scalars().all()
+        # Meme numero ET (meme total ou dates a 40 jours au plus) : chez Bell, le « numero » lu est le n° de compte,
+        # le meme sur toutes ses factures -- le numero seul ne prouve pas que c'est la meme facture
+        def near(d, t):
+            return (r.get("total") is not None and t == r["total"]) or (r.get("date") and d and abs((d - r["date"]).days) <= 40)
+        if num:
+            for b in bills:
+                if _norm_ref(b.bill_number) == num and near(b.bill_date, b.total):
+                    return "bill", b.id, f"facture fournisseur n° {b.bill_number} du {b.bill_date}"
+            for e in exps:
+                if _norm_ref(e.reference) == num and near(e.expense_date, e.total):
+                    return "expense", e.id, f"dépense n° {e.reference} du {e.expense_date}"
+        if r.get("date") and r.get("total"):
+            for b in bills:
+                if b.bill_date == r["date"] and b.total == r["total"]:
+                    return "bill", b.id, f"facture fournisseur du {b.bill_date} ({b.total} $)"
+            for e in exps:
+                if e.expense_date == r["date"] and e.total == r["total"]:
+                    return "expense", e.id, f"dépense du {e.expense_date} ({e.total} $)"
+    return None, None, None
+
+
+async def create_bill_from_receipt(db: AsyncSession, doc: ReceiptDocument, r: dict, vendor_id, category_id=None) -> Bill:
+    """Facture fournisseur a partir d'une lecture verifiee (taxes et total REELS de la facture) ; payee par la carte si
+    le fournisseur est paye par la carte (TASK-044.10) ; le document est joint. Ne fait pas le commit."""
+    from app.core import card_account
+    from app.core.receipt_reader import aggregate_lines
+    from app.models.mailbox import MailMessage
+    vendor = await db.get(Vendor, vendor_id)
+    cats = {c.name.lower(): c.id for c in (await db.execute(select(ExpenseCategory))).scalars().all()}
+    # Compte de depense : celui de la derniere facture du fournisseur (ScopServ -> Frais de fournisseur), sinon lu
+    last = (await db.execute(select(Bill).where(Bill.vendor_id == vendor_id).order_by(Bill.bill_date.desc()).limit(1))).scalar_one_or_none()
+    last_cats = {l.category_id for l in (last.lines if last else []) if l.category_id}
+    category_id = (category_id or (next(iter(last_cats)) if len(last_cats) == 1 else None)
+                   or cats.get((r.get("compte") or "").strip().lower()) or vendor.default_category_id)
+    groups = aggregate_lines(r["lignes"])
+    descs = {}
+    for l in r["lignes"]:
+        if l["description"]:
+            descs.setdefault((l["classe"], l["taxable"]), []).append(l["description"])
+    lines = [BillLineIn(description="; ".join(descs.get((g["classe"], g["taxable"]), []))[:250] or f"Facture {r['numero'] or ''}".strip(),
+                        category_id=cats.get(CLASS_DEFAULT_CATEGORY.get(g["classe"], "").lower()) or category_id,
+                        qty=1, rate=float(g["montant"]), tax_code="tps_tvq" if g["taxable"] else "aucune") for g in groups]
+    m = await db.get(MailMessage, doc.mail_message_id) if doc.mail_message_id else None
+    note = (f"Créée par Zéko depuis le courriel « {m.subject or ''} » de {m.from_email} ({m.sent_at.date() if m.sent_at else ''})"
+            if m else f"Créée depuis le reçu « {doc.filename} »")
+    b = Bill(status="ouverte", source="courriel" if m else "receipt", lines=[])
+    _apply_bill(b, BillIn(vendor_id=vendor_id, bill_number=r["numero"], bill_date=r["date"],
+                          tax_mode="inclusive" if r["prix_taxes_incluses"] else "exclusive", notes=note, lines=lines))
+    # Les taxes et le total sont ceux de la facture (pas recalcules) ; un ecart de quelques cents va dans l'ajustement
+    tps, tvq, total = r["tps"] or ZERO, r["tvq"] or ZERO, r["total"]
+    if abs(b.tps_amount - tps) > Decimal("0.05") or abs(b.tvq_amount - tvq) > Decimal("0.05"):
+        raise ValueError(f"Taxes calculées ({b.tps_amount} / {b.tvq_amount}) différentes de la facture ({tps} / {tvq})")
+    b.tps_amount, b.tvq_amount = tps, tvq
+    base = (total - tps - tvq) if r["prix_taxes_incluses"] else b.subtotal
+    b.adjustment = total - (base + tps + tvq) if not r["prix_taxes_incluses"] else ZERO
+    if r["prix_taxes_incluses"]:
+        b.subtotal = base
+    b.total = total
+    db.add(b)
+    await db.flush()
+    raw = Path(doc.stored_path).read_bytes()
+    db.add(store_bill_document(b.id, raw, doc.filename, doc.mime, "courriel" if m else "manual", None))
+    await recalc_bill_status(db, b.id)
+    if await card_account.pay_bill_by_card(db, b):
+        await recalc_bill_status(db, b.id)
+    doc.bill_id, doc.status = b.id, "created"
+    return b
+
+
+async def attach_to_existing(db: AsyncSession, doc: ReceiptDocument, kind: str, oid) -> None:
+    """Facture deja dans ERPCRM : rien n'est cree, le document y est joint (s'il n'y est pas deja)."""
+    if kind == "bill":
+        if not (await db.execute(select(BillDocument.id).where(BillDocument.bill_id == oid, BillDocument.sha256 == doc.sha256))).first():
+            db.add(store_bill_document(oid, Path(doc.stored_path).read_bytes(), doc.filename, doc.mime, "courriel", None))
+        doc.bill_id = oid
+    else:
+        already = (await db.execute(select(ReceiptDocument.id).where(ReceiptDocument.expense_id == oid, ReceiptDocument.sha256 == doc.sha256,
+                                                                     ReceiptDocument.id != doc.id))).first()
+        if not already:
+            doc.expense_id = oid
+    doc.status = "attached"
 
 
 @router.post("/receipts/{rid}/create")
@@ -1130,6 +1503,17 @@ async def create_from_receipt(rid: uuid.UUID, p: ReceiptCreateIn, db: AsyncSessi
     for l, src in zip(r["lignes"], p.lignes):
         l["taxable"] = src.taxable          # choix explicite de Philippe
     d.extracted, d.checks = to_json(r), _json.dumps(check(r), ensure_ascii=False)
+    if d.bill_id:
+        raise HTTPException(status_code=400, detail="Ce document a déjà sa facture fournisseur")
+    # TASK-044.9 : facture lue dans un courriel, d'un fournisseur entre en factures fournisseurs -> facture fournisseur
+    if d.mail_message_id and p.vendor_id and await vendor_uses_bills(db, p.vendor_id):
+        try:
+            b = await create_bill_from_receipt(db, d, r, p.vendor_id, p.category_id)
+        except ValueError as ex:
+            await db.rollback()
+            raise HTTPException(status_code=400, detail=str(ex))
+        await db.commit()
+        return {"expense_id": None, "bill_id": str(b.id), "bank_linked": False}
     e = await create_expense_from_receipt(db, d, r, p.vendor_id, p.category_id)
     await db.commit()
     linked = await link_expense_to_bank(db, e)

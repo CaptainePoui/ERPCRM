@@ -56,12 +56,22 @@ def path_of(name: str) -> Path:
     return DIR / Path(name).name                        # jamais de chemin fourni de l'exterieur
 
 
+MODEL_SIDE = 1024       # TASK-006.27 : 2 images a 1 600 px = memoire du modele pleine (2026-11-12) ; 1 024 px = lues justes
+
+
 def data_url(name: str) -> str | None:
-    """L'image telle qu'envoyee au modele (format OpenAI image_url) ; None si le fichier n'existe plus."""
+    """L'image telle qu'envoyee au modele (format OpenAI image_url), reduite a MODEL_SIDE ; None si le fichier n'existe plus."""
+    from PIL import Image
     p = path_of(name)
     if not p.exists():
         return None
-    return f"data:{MEDIA.get(p.suffix, 'image/jpeg')};base64,{base64.b64encode(p.read_bytes()).decode()}"
+    img = Image.open(p)
+    if max(img.size) <= MODEL_SIDE:
+        return f"data:{MEDIA.get(p.suffix, 'image/jpeg')};base64,{base64.b64encode(p.read_bytes()).decode()}"
+    img.thumbnail((MODEL_SIDE, MODEL_SIDE))
+    out = io.BytesIO()
+    img.convert("RGB").save(out, "JPEG", quality=88)
+    return f"data:image/jpeg;base64,{base64.b64encode(out.getvalue()).decode()}"
 
 
 def remove(names) -> None:
@@ -70,3 +80,58 @@ def remove(names) -> None:
             path_of(n).unlink()
         except FileNotFoundError:
             pass
+
+
+# ── TASK-006.28 : photos d'une facture envoyees dans la conversation -> file des recus ─────────────────────────────────
+INVOICE_WORDS = re.compile(r"(?i)\b(factures?|re[çc]us?|achats?|d[ée]penses?|invoices?|receipts?|bills?)\b")
+
+
+def _pil_from_data_url(data_url: str):
+    from PIL import Image, ImageOps
+    m = _DATA_URL.match(data_url or "")
+    if not m:
+        return None
+    img = Image.open(io.BytesIO(base64.b64decode(m.group(2), validate=False)))
+    img.load()
+    return ImageOps.exif_transpose(img)
+
+
+def to_pdf(images) -> bytes:
+    """Les images (PIL) d'UNE facture -> un seul PDF, une page par image, dans l'ordre (« les deux parties de facture
+    d'un achat ») : la file des recus lit alors la facture en entier. Pleine resolution (au plus 3000 px) pour la lecture."""
+    pages = []
+    for img in images:
+        img = img.convert("RGB")
+        img.thumbnail((3000, 3000))
+        pages.append(img)
+    out = io.BytesIO()
+    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=200)
+    return out.getvalue()
+
+
+def pdf_from_data_urls(urls: list[str]) -> bytes | None:
+    imgs = [i for i in (_pil_from_data_url(u) for u in urls) if i is not None]
+    return to_pdf(imgs) if imgs else None
+
+
+def pdf_from_names(names: list[str]) -> bytes | None:
+    from PIL import Image
+    imgs = [Image.open(path_of(n)) for n in names if path_of(n).exists()]
+    return to_pdf(imgs) if imgs else None
+
+
+async def queue_receipt(db, raw: bytes, title: str, user_id) -> tuple[str, str | None]:
+    """Met le PDF dans la file des recus d'Achats › Depenses (meme file qu'un depot). (texte pour Zeko, id du recu)."""
+    import hashlib
+    from sqlalchemy import select
+    from app.api.v1.endpoints.purchases import _store_receipt
+    from app.models.purchases import ReceiptDocument
+    sha = hashlib.sha256(raw).hexdigest()
+    if (await db.execute(select(ReceiptDocument.id).where(ReceiptDocument.sha256 == sha, ReceiptDocument.status != "failed"))).first():
+        return "ces images sont déjà dans la file des reçus d'Achats › Dépenses", None
+    safe = re.sub(r"[^\w\- ]+", "", title or "")[:60].strip() or "Facture"
+    d = _store_receipt(raw, f"{safe} (photos Zéko).pdf", "photos envoyées dans la conversation avec Zéko", user_id)
+    d.mime = "application/pdf"
+    db.add(d)
+    await db.commit()
+    return "les images ont été mises ensemble en un seul document et envoyées dans la file des reçus d'Achats › Dépenses", str(d.id)

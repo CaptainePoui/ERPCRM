@@ -28,6 +28,8 @@ export default function Vendors() {
   const [edit, setEdit] = useState(null)   // null | {..form, id?}
   const [error, setError] = useState('')
   useEffect(() => { api.get('/v1/companies').then(r => setCompanies(r.data)) }, [])
+  const [cards, setCards] = useState([])        // TASK-044.10 : cartes de credit
+  useEffect(() => { api.get('/v1/bank/cards').then(r => setCards(r.data)) }, [])
 
   const q = search.trim().toLowerCase()
   const shown = vendors
@@ -119,6 +121,13 @@ export default function Vendors() {
           </>}
           {edit.linking && <div style={{ fontSize: 12, color: C.faint }}>Sera relié à « {companyName(edit.company_id)} » à l'enregistrement.</div>}
           <Field label="Catégorie de dépense par défaut"><CategorySelect categories={categories} value={edit.default_category_id} onChange={v => setEdit({ ...edit, default_category_id: v })} /></Field>
+          {edit.id && cards.length > 0 && <Field label="Ses factures sont payées par">
+            <select value={edit.default_card_account_id || ''} onChange={e => setEdit({ ...edit, default_card_account_id: e.target.value || null })}>
+              <option value="">Autre chose (banque, Interac, chèque…)</option>
+              {cards.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+            <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>Avec une carte : chaque nouvelle facture est payée par la carte à sa date, à te rembourser.</div>
+          </Field>}
           <Field label="Notes"><textarea rows={2} value={edit.notes || ''} onChange={e => setEdit({ ...edit, notes: e.target.value })} /></Field>
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 14 }}>
             <input type="checkbox" checked={edit.is_active} onChange={e => setEdit({ ...edit, is_active: e.target.checked })} /> Actif

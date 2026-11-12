@@ -6,7 +6,7 @@ import api from '../../services/api'
 import AutoRecurringToggle from '../../components/AutoRecurringToggle'
 import {
   C, EMPTY, fmtMoney, fmtD, today, th, thR, td, tdR, headRow, rowStyle, Card, Modal, Field, Select, VendorPicker,
-  CategorySelect, TaxTotals, Filters, TAX_CODES, TAX_MODES, FREQS, freqLabel, BILL_STATUS, computeTaxes, useRefs, errText,
+  CategorySelect, TaxTotals, Filters, TAX_CODES, TAX_MODES, FREQS, freqLabel, BILL_STATUS, computeTaxes, useRefs, errText, DocumentsBox,
 } from './common'
 import { recurringState } from './Expenses'
 import { PaymentModal } from './Payments'
@@ -131,6 +131,26 @@ export function PurchaseBills() {
   )
 }
 
+// TASK-044.7 / 044.8 : documents de la facture (PDF, photos) -- glisses dans la boite ou repris de Zoho Books
+function BillDocuments({ billId, documents, onChange }) {
+  async function add(files) {
+    const fd = new FormData()
+    files.forEach(f => fd.append('files', f))
+    await api.post(`/v1/purchases/bills/${billId}/documents`, fd); await onChange()
+  }
+  async function open(d) {
+    try {
+      const r = await api.get(`/v1/purchases/bills/${billId}/documents/${d.id}/file`, { responseType: 'blob' })
+      window.open(URL.createObjectURL(r.data), '_blank')
+    } catch (e) { showAlert(errText(e, 'Document introuvable')) }
+  }
+  async function remove(d) {
+    if (!await askConfirm(`Retirer le document « ${d.filename} » de cette facture ?`)) return
+    try { await api.delete(`/v1/purchases/bills/${billId}/documents/${d.id}`); await onChange() } catch (e) { showAlert(errText(e)) }
+  }
+  return <Card style={{ marginTop: 16, padding: 20 }}><DocumentsBox documents={documents} onAdd={add} onOpen={open} onRemove={remove} /></Card>
+}
+
 export function PurchaseBillDetail() {
   const { id } = useParams()
   const isNew = id === 'new'
@@ -233,7 +253,15 @@ export function PurchaseBillDetail() {
             <tbody>
               {bill.payments.map(p => (
                 <tr key={p.id} style={{ borderBottom: `1px solid ${C.border}` }}>
-                  <td style={td}>{fmtD(p.date)}</td><td style={td}>Paiement{p.payee ? ` — ${p.payee}` : ''}{p.method ? ` · ${p.method}` : ''}{p.reference ? ` · ${p.reference}` : ''}</td>
+                  <td style={td}>{fmtD(p.date)}</td>
+                  <td style={td}>{p.card_name
+                    // TASK-044.10 : payee par la carte a sa date, puis remboursee (ou pas encore) par un retrait de banque
+                    ? <>Payée par {p.card_name}
+                        <div style={{ fontSize: 12, color: p.card_to_repay > 0 ? C.red : C.muted }}>
+                          {p.card_reimbursed.length ? `Remboursée le ${p.card_reimbursed.map(x => fmtD(x.date) + (p.card_reimbursed.length > 1 ? ` (${fmtMoney(x.amount)})` : '')).join(', ')}` : ''}
+                          {p.card_to_repay > 0 ? `${p.card_reimbursed.length ? ' · ' : ''}À te rembourser : ${fmtMoney(p.card_to_repay)}` : ''}
+                        </div></>
+                    : <>Paiement{p.payee ? ` — ${p.payee}` : ''}{p.method ? ` · ${p.method}` : ''}{p.reference ? ` · ${p.reference}` : ''}</>}</td>
                   <td style={{ ...tdR, fontWeight: 600 }}>{fmtMoney(p.amount)}</td>
                 </tr>
               ))}
@@ -247,6 +275,9 @@ export function PurchaseBillDetail() {
           <div style={{ textAlign: 'right', fontSize: 13, marginTop: 8 }}>Réglé : <strong>{fmtMoney(bill.paid)}</strong> · Solde : <strong style={{ color: bill.balance > 0 ? C.red : C.green }}>{fmtMoney(bill.balance)}</strong></div>
         </Card>
       )}
+
+      {!isNew && bill && <BillDocuments billId={bill.id} documents={bill.documents || []}
+        onChange={async () => { const r = await api.get(`/v1/purchases/bills/${id}`); setBill(b => ({ ...b, documents: r.data.documents })) }} />}
 
       {paying && <PaymentModal presetVendorId={bill.vendor_id} presetBillId={bill.id} onClose={() => setPaying(false)} onSaved={() => { setPaying(false); load() }} />}
     </div>

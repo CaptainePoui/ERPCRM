@@ -14,8 +14,10 @@ export async function dropOnZeko(files, path) {
   for (const f of files) fd.append('files', f)
   const co = path.match(new RegExp(`^/companies/(${UUID})`))
   const ct = path.match(new RegExp(`^/contacts/(${UUID})`))
+  const tk = path.match(new RegExp(`^/tickets/(${UUID})`))      // TASK-006.26 : deposé depuis un ticket = son client
   if (co) fd.append('page_company_id', co[1])
   if (ct) fd.append('page_contact_id', ct[1])
+  if (tk) fd.append('page_ticket_id', tk[1])
   await api.post('/v1/zeko/drops', fd, { headers: { 'Content-Type': 'multipart/form-data' } })
   window.dispatchEvent(new Event('zeko-drops'))
 }

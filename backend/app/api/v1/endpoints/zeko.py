@@ -3,6 +3,7 @@
 le texte apparait mot par mot ; Zeko lit ERPCRM avec ses outils (core/zeko_tools.py), sans rien modifier."""
 import asyncio
 import json
+import logging
 import uuid
 from datetime import datetime, timezone
 
@@ -24,6 +25,7 @@ from app.models.contact_company import ContactCompany
 from app.models.zeko import ZekoProject, ZekoConversation, ZekoMessage, ZekoInvocation
 
 router = APIRouter()
+log = logging.getLogger("zeko_api")
 
 _MAX_TOOL_ROUNDS = 20               # protege seulement d une boucle sans fin (TASK-006.12) ; « Arreter » reste la
 _HISTORY_CHARS = 9000
@@ -779,6 +781,16 @@ async def send_message(cid: uuid.UUID, payload: SendMessage, db: AsyncSession = 
     except ValueError as e:
         zeko_images.remove(names)
         raise HTTPException(status_code=400, detail=str(e))
+    # TASK-006.28 : photos d'une facture (« c'est les deux parties de facture d'un achat ») -> file des recus tout de suite,
+    # sans attendre le modele (le programme decide, pas l'IA) ; Zeko le dit dans sa reponse
+    receipt_note = None
+    if payload.images and zeko_images.INVOICE_WORDS.search(text):
+        try:
+            raw = zeko_images.pdf_from_data_urls(payload.images)
+            if raw:
+                receipt_note, _rid = await zeko_images.queue_receipt(db, raw, text[:60], current_user.id)
+        except Exception as e:
+            log.warning("Photos de facture vers les recus : %s", e)
     db.add(ZekoMessage(conversation_id=c.id, user_id=current_user.id, role="user", content=text, images=names or None))
     if not c.title:
         c.title = text[:80] or "Image"
@@ -795,6 +807,10 @@ async def send_message(cid: uuid.UUID, payload: SendMessage, db: AsyncSession = 
                 system += "\n\n" + await _ticket_context(s, ticket_id)
             elif about := await _client_context(s, conv):
                 system += "\n\n" + about
+            if receipt_note:
+                system += (f"\n\nLe programme vient de traiter les images du dernier message : {receipt_note}. Dis-le en une "
+                           "phrase ; la dépense se crée après la lecture et la vérification des taxes (ou va « À vérifier »). "
+                           "Ne recopie pas les montants toi-même.")
             zeko_tools.FOCUS.set((conv.company_id, conv.contact_id))     # departage les fiches du meme nom (TASK-006.8)
             messages = [{"role": "system", "content": system}] + _history(conv)
 

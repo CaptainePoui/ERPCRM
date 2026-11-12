@@ -780,7 +780,7 @@ function ZekoSettingsPanel() {
     api.get('/v1/zeko/active').then(r => setActive(r.data)).catch(() => setActive(null))
   }
   const fromSettings = d => ({ enabled: d.zeko_enabled, url: d.zeko_url, tasks: d.zeko_model_tasks, chat: d.zeko_model_chat, vision: d.zeko_model_vision || '',
-    autoStatements: d.zeko_auto_statements !== false,
+    autoStatements: d.zeko_auto_statements !== false, autoDrops: d.zeko_auto_drops !== false,
     burl: d.zeko_url_backup, btasks: d.zeko_model_tasks_backup, bchat: d.zeko_model_chat_backup })
   useEffect(() => {
     api.get('/v1/settings').then(r => setF(fromSettings(r.data)))
@@ -791,7 +791,7 @@ function ZekoSettingsPanel() {
   async function save() {
     setSaving(true)
     try {
-      const r = await api.put('/v1/settings', { zeko_enabled: f.enabled, zeko_url: f.url, zeko_model_tasks: f.tasks, zeko_model_chat: f.chat, zeko_model_vision: f.vision, zeko_auto_statements: f.autoStatements,
+      const r = await api.put('/v1/settings', { zeko_enabled: f.enabled, zeko_url: f.url, zeko_model_tasks: f.tasks, zeko_model_chat: f.chat, zeko_model_vision: f.vision, zeko_auto_statements: f.autoStatements, zeko_auto_drops: f.autoDrops,
         zeko_url_backup: f.burl, zeko_model_tasks_backup: f.btasks, zeko_model_chat_backup: f.bchat })
       setF(fromSettings(r.data))
       setSaved(true)
@@ -828,6 +828,11 @@ function ZekoSettingsPanel() {
         <input type="checkbox" checked={f.autoStatements} onChange={e => set('autoStatements', e.target.checked)} />
         Importer sans demander un relevé bancaire déposé dont le compte est reconnu par son numéro
         <span style={{ color: 'var(--c-muted)', fontSize: 12 }}>(compte deviné ou numéro différent : Zéko demande quand même)</span>
+      </label>
+      <label style={{ ...row, cursor: 'pointer' }}>
+        <input type="checkbox" checked={f.autoDrops} onChange={e => set('autoDrops', e.target.checked)} />
+        Placer sans demander les factures, les cartes d'affaires, et les photos ou documents d'un client reconnu
+        <span style={{ color: 'var(--c-muted)', fontSize: 12 }}>(client reconnu par son nom, un courriel connu, ou la fiche ou le ticket d'où il est déposé ; sinon Zéko demande)</span>
       </label>
       <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--c-muted)', textTransform: 'uppercase', margin: '16px 0 4px' }}>Serveur de secours</div>
       <p style={{ color: 'var(--c-muted)', fontSize: 13, marginBottom: 10 }}>

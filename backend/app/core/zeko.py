@@ -24,6 +24,11 @@ from app.core.database import AsyncSessionLocal, engine
 log = logging.getLogger("zeko")
 
 CHAT_LOCK = 0x5A454B4F          # « ZEKO »
+# TASK-006.27 (Philippe 2026-11-12 : « s'il a les ressources il passe, s'il ne les a pas il se met en file d'attente et il
+# attend que les ressources arrivent !!! ») : UN seul appel au modele local a la fois, pour les deux services (8010/8011),
+# par un verrou Postgres exclusif ; une conversation passe avant les taches de fond (qui sont coupees, puis reprises).
+GPU_LOCK = 0x5A454B47           # « ZEKG »
+_OOM_TRIES = 8                  # memoire du modele pleine : autres modeles liberes, puis attente de plus en plus longue
 
 # Modele local (TASK-006.12) : aucune limite de duree, il peut reflechir 10 min et plus. Seule la connexion a une
 # limite (serveur d'IA eteint). Une machine d'IA morte en pleine reponse est detectee par le keep-alive TCP (aucun
@@ -203,6 +208,61 @@ async def chat_active() -> bool:
     return bool(n)
 
 
+async def _gpu_slot(background: bool):
+    """Connexion qui tient le tour du modele local (fermee = tour rendu, meme apres une erreur). Une tache de fond
+    attend aussi qu'aucune conversation ne soit en cours ; une conversation attend seulement son tour."""
+    while True:
+        if background:
+            while await chat_active():
+                await asyncio.sleep(3)
+        conn = await engine.connect()
+        try:
+            got = (await conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": GPU_LOCK})).scalar()
+            await conn.commit()
+        except Exception:
+            await conn.close()
+            raise
+        if got:
+            return conn
+        await conn.close()
+        await asyncio.sleep(2 if background else 1)
+
+
+async def _release(conn) -> None:
+    try:
+        await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": GPU_LOCK})
+        await conn.commit()
+    except Exception:
+        pass
+    try:
+        await conn.close()
+    except Exception:
+        pass
+
+
+def _oom(msg: str) -> bool:
+    m = (msg or "").lower()
+    return "out of memory" in m or "cudamalloc" in m or "failed to allocate" in m
+
+
+async def _free_memory(url: str, keep: str) -> list[str]:
+    """Memoire du modele pleine (« cudaMalloc failed: out of memory », 2026-11-12) : decharge les AUTRES modeles encore
+    en memoire sur ce serveur Ollama (keep_alive 0) ; celui qui doit repondre reste."""
+    base = url[:-3] if url.endswith("/v1") else url
+    freed = []
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=5)) as c:
+            loaded = (await c.get(f"{base}/api/ps")).json().get("models") or []
+            for m in loaded:
+                name = m.get("name") or m.get("model")
+                if name and name != keep:
+                    await c.post(f"{base}/api/generate", json={"model": name, "keep_alive": 0})
+                    freed.append(name)
+    except Exception as e:
+        log.warning("Zeko : liberation de la memoire impossible (%s)", e)
+    return freed
+
+
 async def _post(url: str, payload: dict) -> dict:
     async with _local_client() as client:
         r = await client.post(f"{url}/chat/completions", json=payload)
@@ -222,10 +282,9 @@ async def complete(messages: list[dict], *, purpose: str, model: str | None = No
     where = "local"
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
-    for _attempt in range(20):
-        if priority == "background":
-            while await chat_active():
-                await asyncio.sleep(3)
+    oom = 0
+    for _attempt in range(20 + _OOM_TRIES):
+        slot = await _gpu_slot(priority == "background")       # TASK-006.27 : en file jusqu'a son tour
         t0 = time.monotonic()
         url, payload["model"], where = await pick_server(cfg, "tasks", model)    # principal, sinon secours
         task = asyncio.create_task(_post(url, payload))
@@ -251,9 +310,21 @@ async def complete(messages: list[dict], *, purpose: str, model: str | None = No
             task.cancel()
             raise
         except Exception as e:
+            body = e.response.text if isinstance(e, httpx.HTTPStatusError) else str(e)
+            if _oom(body) and oom < _OOM_TRIES:                  # TASK-006.27 : memoire pleine -> liberer, attendre, reessayer
+                oom += 1
+                freed = await _free_memory(url, payload["model"])
+                await _journal(purpose=purpose, provider=where, model=payload["model"], status="attente", user_id=user_id,
+                               duration_ms=int((time.monotonic() - t0) * 1000),
+                               error=f"Mémoire du modèle pleine : {', '.join(freed) or 'aucun autre modèle'} libéré(s), nouvel essai {oom}/{_OOM_TRIES}")
+                await _release(slot)
+                await asyncio.sleep(10 * oom)
+                continue
             await _journal(purpose=purpose, provider=where, model=payload["model"], status="erreur",
-                           duration_ms=int((time.monotonic() - t0) * 1000), user_id=user_id, error=str(e)[:2000])
+                           duration_ms=int((time.monotonic() - t0) * 1000), user_id=user_id, error=str(body)[:2000])
             raise
+        finally:
+            await _release(slot)
         usage = data.get("usage") or {}
         await _journal(purpose=purpose, provider=where, model=payload["model"], status="ok", duration_ms=int((time.monotonic() - t0) * 1000),
                        prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"), user_id=user_id)
@@ -296,13 +367,33 @@ async def stream_chat(messages: list[dict], *, tools: list[dict] | None = None, 
     usage = {}
     status, error = "ok", None
     lock_conn = await engine.connect()
+    slot = None
     try:
         await lock_conn.execute(text("SELECT pg_advisory_lock_shared(:k)"), {"k": CHAT_LOCK})
         await lock_conn.commit()
-        async with _local_client() as client:
-            async with client.stream("POST", f"{url}/chat/completions", json=payload) as r:
-                if r.status_code >= 400:
-                    raise ZekoUnavailable(f"Le modèle a répondu {r.status_code} : {(await r.aread())[:300]!r}")
+        oom = 0
+        while True:                                  # TASK-006.27 : son tour du modele, puis memoire pleine -> nouvel essai
+            if slot:
+                await _release(slot)
+            slot = await _gpu_slot(False)
+            client = _local_client()
+            r = await client.send(client.build_request("POST", f"{url}/chat/completions", json=payload), stream=True)
+            if r.status_code < 400:
+                break
+            body = (await r.aread()).decode("utf-8", "replace")
+            await r.aclose()
+            await client.aclose()
+            if _oom(body) and oom < _OOM_TRIES:
+                oom += 1
+                freed = await _free_memory(url, payload["model"])
+                log.warning("Zeko : memoire pleine pour %s, %s libere(s), essai %s", payload["model"], freed, oom)
+                yield ("pense", f"La mémoire de Zéko est pleine : je libère de la place et je réessaie ({oom}/{_OOM_TRIES})…\n")
+                await _release(slot)
+                slot = None
+                await asyncio.sleep(5 * oom)
+                continue
+            raise ZekoUnavailable(f"Le modèle a répondu {r.status_code} : {body[:300]!r}")
+        try:
                 async for line in r.aiter_lines():
                     if not line.startswith("data: "):
                         continue
@@ -324,6 +415,9 @@ async def stream_chat(messages: list[dict], *, tools: list[dict] | None = None, 
                             c["id"] = c["id"] or tc.get("id")
                             c["name"] += fn.get("name") or ""
                             c["arguments"] += fn.get("arguments") or ""
+        finally:
+            await r.aclose()
+            await client.aclose()
         if calls:
             yield ("outils", [calls[i] for i in sorted(calls)])
         else:
@@ -335,6 +429,8 @@ async def stream_chat(messages: list[dict], *, tools: list[dict] | None = None, 
         status, error = "erreur", str(e)[:2000]
         raise
     finally:
+        if slot:
+            await _release(slot)
         try:
             await lock_conn.execute(text("SELECT pg_advisory_unlock_shared(:k)"), {"k": CHAT_LOCK})
             await lock_conn.commit()

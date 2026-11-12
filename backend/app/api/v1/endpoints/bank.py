@@ -42,6 +42,8 @@ class BankAccountOut(BaseModel):
     institution: str | None
     account_last4: str | None
     notes: str | None
+    repayment_payee: str | None = None      # TASK-044.10 : carte -- beneficiaire des retraits qui la remboursent
+    to_repay: float | None = None           # TASK-044.10 : carte -- achats pas encore rembourses
     feed_connected: bool
     last_synced_at: datetime | None
     is_active: bool
@@ -101,6 +103,7 @@ class TransactionOut(BaseModel):
     expense_id: uuid.UUID | None = None
     vendor_payment_id: uuid.UUID | None = None
     vendor_credit_id: uuid.UUID | None = None   # TASK-042.16 : depot venant d'un fournisseur (avoir rembourse)
+    card_account_id: uuid.UUID | None = None    # TASK-044.10 : retrait qui rembourse une carte de credit
     withdrawal_label: str | None = None     # ce qui explique le retrait associe
     ai_queue_position: int | None = None    # place dans la file de l'IA (1 = la prochaine)
     ai_eta_seconds: int | None = None       # attente estimee
@@ -159,6 +162,7 @@ class BankAccountCreate(BaseModel):
     institution: str | None = None
     account_last4: str | None = None
     notes: str | None = None
+    repayment_payee: str | None = None
 
     _type = field_validator("account_type")(_check_type)
     _last4 = field_validator("account_last4")(_check_last4)
@@ -170,6 +174,7 @@ class BankAccountUpdate(BaseModel):
     institution: str | None = None
     account_last4: str | None = None
     notes: str | None = None
+    repayment_payee: str | None = None
     is_active: bool | None = None
 
     _type = field_validator("account_type")(_check_type)
@@ -196,6 +201,9 @@ async def _account_out(acc: BankAccount, db: AsyncSession) -> BankAccountOut:
     if last:
         out.bank_balance = float(last.ledger_balance)
         out.bank_balance_date = last.ledger_balance_date
+    if acc.account_type == "credit_card":       # TASK-044.10
+        from app.core import card_account
+        out.to_repay = (await card_account.summary(db, acc))["to_repay"]
     return out
 
 
@@ -420,6 +428,14 @@ async def _auto_associate(db: AsyncSession, tx_ids: list) -> int:
         if not tx or tx.status != "unclassified":
             continue
         if tx.amount < 0:
+            from app.core import card_account          # TASK-044.10 : remboursement de la carte de credit
+            card = await card_account.card_for_withdrawal(db, tx)
+            if card:
+                await card_account.link_repayment(db, tx, card)
+                tx.auto_matched = True
+                await db.commit()
+                n += 1
+                continue
             gov = await bm.best_government(db, tx)        # versement TPS/TVQ a Revenu Quebec (2026-11-05)
             if gov:
                 try:
@@ -612,6 +628,8 @@ async def _tx_out_bulk(txs: list[BankTransaction], db: AsyncSession) -> list[Tra
             c = vcreds.get(t.vendor_credit_id)
             if c:
                 o.withdrawal_label = _refund_label(c)
+        elif t.card_account_id:
+            o.withdrawal_label = await _card_label(db, t)
         out.append(o)
     return out
 
@@ -682,9 +700,20 @@ async def _tx_out(t: BankTransaction, db: AsyncSession, with_suggestion: bool = 
         c = (await db.execute(select(VendorCredit).where(VendorCredit.id == t.vendor_credit_id).execution_options(populate_existing=True))).scalar_one_or_none()
         if c:
             out.withdrawal_label = _refund_label(c)
+    elif t.card_account_id:
+        out.withdrawal_label = await _card_label(db, t)
     if with_suggestion and t.status == "unclassified" and t.amount < 0:
         out.suggestion = await bm.best_exact_withdrawal(db, t)
     return out
+
+
+async def _card_label(db: AsyncSession, t: BankTransaction) -> str:
+    """TASK-044.10 : « Remboursement de Mastercard World Elite ****3364 — 13 achats »."""
+    from app.models.bank_account import CardRepaymentAllocation
+    card = await db.get(BankAccount, t.card_account_id)
+    n = (await db.execute(select(func.count()).select_from(CardRepaymentAllocation)
+                          .where(CardRepaymentAllocation.bank_transaction_id == t.id))).scalar_one()
+    return f"Remboursement de {card.name if card else 'la carte'} — {n} achat{'s' if n > 1 else ''}"
 
 
 async def _get_tx(tx_id: uuid.UUID, db: AsyncSession) -> BankTransaction:
@@ -919,6 +948,12 @@ async def unmatch_transaction(tx_id: uuid.UUID, db: AsyncSession = Depends(get_d
         for tp in sorted(tps, key=lambda x: x.period_end, reverse=True):
             await undeclare_from_payment(db, tp.id)
         return await _tx_out(tx, db)
+    if tx.status == "matched" and tx.card_account_id:      # TASK-044.10 : remboursement de carte
+        from app.core import card_account
+        await card_account.unlink_repayment(db, tx)
+        tx.status, tx.matched_at, tx.payment_created, tx.auto_matched = "unclassified", None, False, False
+        await db.commit()
+        return await _tx_out(tx, db)
     if tx.status == "matched" and (tx.expense_id or tx.vendor_payment_id or tx.vendor_credit_id):
         return await _unmatch_withdrawal(tx, db)
     if tx.status != "matched" or not tx.client_payment_id:
@@ -1150,6 +1185,54 @@ async def match_withdrawal(tx_id: uuid.UUID, payload: WithdrawalMatchIn, db: Asy
             await _remember_vendor(db, tx.payee or tx.description, vendor_id, category_id)
     await db.commit()
     return await _tx_out(tx, db, with_suggestion=False)
+
+
+class CardRepaymentIn(BaseModel):
+    card_account_id: uuid.UUID
+
+
+@router.post("/transactions/{tx_id}/card-repayment", response_model=TransactionOut)
+async def match_card_repayment(tx_id: uuid.UUID, payload: CardRepaymentIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-044.10 : ce retrait rembourse la carte de credit -- reparti sur les achats non rembourses, plus vieux d'abord."""
+    from app.core import card_account
+    tx = await _get_tx(tx_id, db)
+    if tx.status != "unclassified":
+        raise HTTPException(status_code=400, detail="Transaction déjà traitée")
+    if tx.amount >= 0:
+        raise HTTPException(status_code=400, detail="Seul un retrait peut rembourser une carte")
+    card = await db.get(BankAccount, payload.card_account_id)
+    if not card or card.account_type != "credit_card":
+        raise HTTPException(status_code=400, detail="Choisissez une carte de crédit")
+    await card_account.link_repayment(db, tx, card)
+    await db.commit()
+    return await _tx_out(tx, db, with_suggestion=False)
+
+
+@router.get("/cards")
+async def list_cards(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import card_account
+    return [{"id": str(c.id), "name": c.name, "to_repay": (await card_account.summary(db, c))["to_repay"]} for c in await card_account.card_accounts(db) if c.is_active]
+
+
+@router.get("/cards/{card_id}")
+async def card_detail(card_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Compte de la carte : a rembourser (achats non rembourses), remboursements et ce que chacun couvre."""
+    from app.core import card_account
+    card = await db.get(BankAccount, card_id)
+    if not card or card.account_type != "credit_card":
+        raise HTTPException(status_code=404, detail="Carte introuvable")
+    out = await card_account.summary(db, card)
+    out.update({"id": str(card.id), "name": card.name, "repayment_payee": card.repayment_payee})
+    return out
+
+
+@router.get("/cards/{card_id}/repayments/{tx_id}")
+async def card_repayment_detail(card_id: uuid.UUID, tx_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import card_account
+    tx = await _get_tx(tx_id, db)
+    if tx.card_account_id != card_id:
+        raise HTTPException(status_code=404, detail="Remboursement introuvable")
+    return await card_account.repayment_detail(db, tx)
 
 
 def _refund_label(c) -> str:

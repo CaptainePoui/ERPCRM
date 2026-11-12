@@ -1,6 +1,7 @@
 // Recus deposes (TASK-044.1) : depot de PDF, images ou ZIP -> lecture + IA locale + verifications du
 // programme -> depense creee (fichier joint) ou « A verifier » (lecture pre-remplie, recu affiche a cote).
 import { useState, useEffect, useRef } from 'react'
+import { useNavigate } from 'react-router-dom'
 import api from '../../services/api'
 import { C, EMPTY, fmtMoney, fmtD, th, thR, td, tdR, headRow, Card, Modal, Field, VendorPicker, CategorySelect, useRefs, errText } from './common'
 import { askConfirm, showAlert } from '../../components/Dialog'
@@ -16,6 +17,7 @@ const TAXABLE_BY_DEFAULT = { materiel_taxable: true, service_taxable: true, frai
 const STATUS = {
   pending: ['En file', C.muted], reading: ['Lecture du document…', '#2563EB'], analyzing: ['Analyse par l\'IA…', '#6D28D9'],
   created: ['Dépense créée', C.green], review: ['À vérifier', '#D97706'], failed: ['Échec', C.red], duplicate: ['Doublon', C.faint],
+  attached: ['Déjà dans ERPCRM — document joint', C.faint],   // TASK-044.9 : facture d'un courriel deja entree
 }
 
 // Ouvre le fichier original (requete authentifiee -> adresse locale du navigateur)
@@ -24,19 +26,63 @@ export async function openReceipt(id) {
   window.open(URL.createObjectURL(r.data), '_blank')
 }
 
+// Apercu du recu (TASK-044.11, Philippe 2026-11-12 : « zoomer avec la roulette de la souris et la déplacer aussi avec le
+// clic droit ») : PDF et photo affiches en images (pages rendues par le serveur), roulette = zoom autour du curseur,
+// clic droit maintenu = deplacer, double-clic = taille d'origine.
 function ReceiptPreview({ id, filename }) {
-  const [url, setUrl] = useState(null)
+  const [pages, setPages] = useState([])
+  const [view, setView] = useState({ z: 1, x: 0, y: 0 })
+  const box = useRef(null)
+  const drag = useRef(null)
   useEffect(() => {
-    let u
-    api.get(`/v1/purchases/receipts/${id}/file`, { responseType: 'blob' }).then(r => { u = URL.createObjectURL(r.data); setUrl(u) })
-    return () => u && URL.revokeObjectURL(u)
+    let urls = [], alive = true
+    if (!/\.(pdf|jpe?g|png|gif|webp|bmp)$/i.test(filename)) { setPages(null); return }
+    api.get(`/v1/purchases/receipts/${id}/pages`).then(async r => {
+      for (let n = 1; n <= r.data.pages; n++) {
+        const b = await api.get(`/v1/purchases/receipts/${id}/pages/${n}`, { responseType: 'blob' })
+        urls.push(URL.createObjectURL(b.data))
+        if (alive) setPages([...urls])
+      }
+    }).catch(() => alive && setPages(null))
+    return () => { alive = false; urls.forEach(u => URL.revokeObjectURL(u)) }
   }, [id])
-  if (!url) return <div style={{ color: C.muted, fontSize: 13 }}>Chargement du reçu…</div>
-  return /\.pdf$/i.test(filename)
-    ? <iframe title="reçu" src={url} style={{ width: '100%', height: '70vh', border: `1px solid ${C.border}`, borderRadius: 8 }} />
-    : /\.(jpe?g|png|gif|webp|bmp)$/i.test(filename)
-      ? <img alt="reçu" src={url} style={{ width: '100%', maxHeight: '70vh', objectFit: 'contain', border: `1px solid ${C.border}`, borderRadius: 8 }} />
-      : <a href={url} target="_blank" rel="noreferrer">Ouvrir {filename}</a>
+  useEffect(() => {          // roulette : zoom autour du curseur (ecouteur non passif pour bloquer le defilement)
+    const el = box.current
+    if (!el) return
+    const onWheel = e => {
+      e.preventDefault()
+      const r = el.getBoundingClientRect()
+      const cx = e.clientX - r.left, cy = e.clientY - r.top
+      setView(v => {
+        const z = Math.min(8, Math.max(0.3, v.z * (e.deltaY < 0 ? 1.15 : 1 / 1.15)))
+        return { z, x: cx - (cx - v.x) * (z / v.z), y: cy - (cy - v.y) * (z / v.z) }
+      })
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [pages?.length])
+  if (pages === null) return <a href="#" onClick={e => { e.preventDefault(); openReceipt(id) }}>Ouvrir {filename}</a>
+  if (!pages.length) return <div style={{ color: C.muted, fontSize: 13 }}>Chargement du reçu…</div>
+  return (
+    <div>
+      <div ref={box}
+        onContextMenu={e => e.preventDefault()}
+        onMouseDown={e => { if (e.button === 2) { drag.current = { sx: e.clientX, sy: e.clientY, x: view.x, y: view.y }; e.preventDefault() } }}
+        onMouseMove={e => { const d = drag.current; if (d) setView(v => ({ ...v, x: d.x + e.clientX - d.sx, y: d.y + e.clientY - d.sy })) }}
+        onMouseUp={() => { drag.current = null }} onMouseLeave={() => { drag.current = null }}
+        onDoubleClick={() => setView({ z: 1, x: 0, y: 0 })}
+        style={{ height: '70vh', overflow: 'hidden', border: `1px solid ${C.border}`, borderRadius: 8, background: 'var(--c-surface-2)',
+                 cursor: drag.current ? 'grabbing' : 'zoom-in', position: 'relative', userSelect: 'none' }}>
+        <div style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, transformOrigin: '0 0', width: '100%' }}>
+          {pages.map((u, i) => <img key={i} alt={`page ${i + 1}`} src={u} draggable={false} style={{ width: '100%', display: 'block', marginBottom: 6 }} />)}
+        </div>
+      </div>
+      <div style={{ fontSize: 11, color: C.faint, marginTop: 4, display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+        <span>Roulette : zoom · clic droit maintenu : déplacer · double-clic : taille d'origine</span>
+        <span style={{ color: C.link, cursor: 'pointer', whiteSpace: 'nowrap' }} onClick={() => openReceipt(id)}>Ouvrir l'original</span>
+      </div>
+    </div>
+  )
 }
 
 function groupLines(lines) {
@@ -85,13 +131,13 @@ function ReviewModal({ doc, onClose, onDone }) {
   }
 
   return (
-    <Modal title={`À vérifier — ${doc.filename}`} width={1180} actions={<>
+    <Modal title={`À vérifier — ${doc.filename}`} width="min(1500px, 94vw)" actions={<>
       <button className="btn-secondary" onClick={onClose}>Annuler</button>
       <button className="btn-primary" disabled={saving} onClick={save}>Créer la dépense</button>
     </>}>
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 1fr) minmax(420px, 1.3fr)', gap: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1.3fr)', gap: 16 }}>
         <ReceiptPreview id={doc.id} filename={doc.filename} />
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
           {doc.checks?.length > 0 && (
             <div style={{ fontSize: 12, background: 'var(--c-surface-2)', borderRadius: 8, padding: '8px 10px' }}>
               {doc.checks.map((c, i) => <div key={i} style={{ color: c.ok ? C.green : C.red }}>{c.ok ? '✓' : '✗'} {c.label}</div>)}
@@ -124,7 +170,7 @@ function ReviewModal({ doc, onClose, onDone }) {
           <label style={{ fontSize: 13, display: 'flex', gap: 6, alignItems: 'center' }}>
             <input type="checkbox" checked={f.prix_taxes_incluses} onChange={e => setF({ ...f, prix_taxes_incluses: e.target.checked })} /> Les prix des lignes incluent déjà les taxes
           </label>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8 }}>
             <Field label={`Sous-total (lignes : ${sum.toFixed(2)})`}><input type="number" step="0.01" value={f.sous_total} onChange={e => setF({ ...f, sous_total: e.target.value })} /></Field>
             <Field label="TPS payée"><input type="number" step="0.01" value={f.tps} onChange={e => setF({ ...f, tps: e.target.value })} /></Field>
             <Field label="TVQ payée"><input type="number" step="0.01" value={f.tvq} onChange={e => setF({ ...f, tvq: e.target.value })} /></Field>
@@ -165,12 +211,13 @@ export function ReceiptDrop({ onExpenseCreated }) {
   async function act(d, what) {
     try {
       if (what === 'retry') await api.post(`/v1/purchases/receipts/${d.id}/retry`)
-      if (what === 'delete') { if (!await askConfirm(`Retirer « ${d.filename} » ?`)) return; await api.delete(`/v1/purchases/receipts/${d.id}`) }
+      if (what === 'delete') { if (!await askConfirm(`Retirer « ${d.filename} » ? Le fichier est effacé aussi (aucune dépense n'y est rattachée).`)) return; await api.delete(`/v1/purchases/receipts/${d.id}`) }
       await load()
     } catch (e) { showAlert(errText(e)) }
   }
-  const open = docs.filter(d => d.status !== 'created')
-  const done = docs.filter(d => d.status === 'created')
+  const navigate = useNavigate()
+  const open = docs.filter(d => !['created', 'attached'].includes(d.status))
+  const done = docs.filter(d => ['created', 'attached'].includes(d.status))
   const shown = showDone ? docs : open
   const eta = s => s < 60 ? `${s} s` : `${Math.ceil(s / 60)} min`
 
@@ -188,7 +235,7 @@ export function ReceiptDrop({ onExpenseCreated }) {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0' }}>
             <strong style={{ fontSize: 13 }}>Reçus déposés {open.length > 0 && `— ${open.length} à traiter ou en cours`}</strong>
             <label style={{ fontSize: 12, color: C.muted, display: 'flex', gap: 6, alignItems: 'center' }}>
-              <input type="checkbox" checked={showDone} onChange={e => setShowDone(e.target.checked)} /> Afficher aussi les dépenses créées ({done.length})
+              <input type="checkbox" checked={showDone} onChange={e => setShowDone(e.target.checked)} /> Afficher aussi ce qui est fait ({done.length})
             </label>
           </div>
           <div style={{ overflowX: 'auto' }}>
@@ -199,7 +246,7 @@ export function ReceiptDrop({ onExpenseCreated }) {
               </tr></thead>
               <tbody>
                 {shown.slice(0, 200).map(d => {
-                  const [sl, sc] = STATUS[d.status] || [d.status, C.muted]
+                  const [sl, sc] = d.status === 'created' && d.bill_id ? ['Facture fournisseur créée', C.green] : (STATUS[d.status] || [d.status, C.muted])
                   const x = d.extracted
                   return (
                     <tr key={d.id} style={{ borderTop: `1px solid ${C.border}` }}>
@@ -207,6 +254,7 @@ export function ReceiptDrop({ onExpenseCreated }) {
                       <td style={{ ...td, color: sc, fontWeight: 600, fontSize: 12, whiteSpace: 'nowrap' }}>
                         {sl}{d.queue_position ? ` (n° ${d.queue_position} — environ ${eta(d.eta_seconds)})` : ''}
                         {d.error && <div style={{ fontWeight: 400, color: C.muted }}>{d.error}</div>}
+                        {d.bill_id && <div><span style={{ fontWeight: 400, color: C.link, cursor: 'pointer' }} onClick={() => navigate(`/purchases/bills/${d.bill_id}`)}>Voir la facture fournisseur</span></div>}
                       </td>
                       <td style={{ ...td, fontSize: 12, color: C.muted }}>{x ? `${x.fournisseur || '?'} · ${x.date ? fmtD(x.date) : '?'}` : ''}</td>
                       <td style={{ ...tdR, fontWeight: 600 }}>{x?.total != null ? fmtMoney(x.total) : ''}</td>
