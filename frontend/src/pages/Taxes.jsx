@@ -1,7 +1,8 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, Fragment } from 'react'
 import EntityLink from '../components/EntityLink'
 import { useSearchParams, useNavigate } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
 import { C, EMPTY, fmtMoney, fmtDate } from './Bank'
 import { todayIso } from '../utils/date'
 import { askConfirm, showAlert } from '../components/Dialog'
@@ -448,34 +449,145 @@ function PaymentModal({ initial, onClose, onSaved }) {
 }
 
 function PaymentsSection({ refreshKey, onEdit, onChanged }) {
+  const navigate = useNavigate()
   const [rows, setRows] = useState(null)
-  useEffect(() => { api.get('/v1/taxes/payments').then(r => setRows(r.data)) }, [refreshKey])
+  const load = () => api.get('/v1/taxes/payments').then(r => setRows(r.data))
+  useEffect(() => { load() }, [refreshKey])
+  useLiveRefresh(['tax_payments', 'gov_credit_entries'], load)   // TASK-058
   async function remove(p) {
-    if (!await askConfirm('Supprimer ce paiement de taxe ?')) return
-    await api.delete(`/v1/taxes/payments/${p.id}`); await onChanged()
+    if (!await askConfirm(p.from_credit ? 'Retirer ce paiement fait avec le crédit au dossier ? Le crédit redevient disponible.' : 'Supprimer ce paiement de taxe ?')) return
+    try { await api.delete(`/v1/taxes/payments/${p.id}`); await onChanged() } catch (e) { showAlert(errText(e)) }
   }
+  const link = { background: 'none', border: 'none', cursor: 'pointer', fontSize: 12 }
+  // TASK-043.8 : chaque versement avec son vrai découpage ; Total = ce qui est sorti (banque) ou ce que le crédit a payé
   return (
     <div style={card}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-        <div style={{ fontSize: 13, color: C.muted }}>Versements faits à Revenu Québec (TPS et TVQ), rattachés à leur période.</div>
-        <button className="btn-primary" onClick={() => onEdit({})}>+ Paiement de taxe</button>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 12 }}>
+        <div style={{ fontSize: 13, color: C.muted }}>Versements faits au gouvernement, rattachés à leur période. Les pénalités et intérêts ne sont pas déductibles. Un versement venu d'un retrait se corrige dans Banque.</div>
+        <button className="btn-primary" style={{ whiteSpace: 'nowrap' }} onClick={() => onEdit({})}>+ Paiement de taxe</button>
       </div>
-      <Table head={<><th style={th}>Date</th><th style={th}>Période</th><th style={th}>Mode / référence</th><th style={thR}>TPS</th><th style={thR}>TVQ</th><th style={thR}>Total</th><th style={th}></th></>}>
+      <Table minWidth={980} head={<><th style={th}>Date</th><th style={th}>Type</th><th style={th}>Période</th><th style={th}>Provenance</th><th style={thR}>TPS</th><th style={thR}>TVQ</th>
+        <th style={thR}>Impôt / retenues / autre</th><th style={thR}>Pénalités et intérêts</th><th style={thR}>Total</th><th style={th}></th></>}>
         {rows?.map(p => (
           <tr key={p.id} style={{ borderBottom: `1px solid ${C.border}` }}>
             <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtD(p.payment_date)}</td>
+            <td style={{ ...td, whiteSpace: 'nowrap' }}>{p.kind_label}</td>
             <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtD(p.period_start)} au {fmtD(p.period_end)}</td>
-            <td style={td}>{[p.method, p.reference].filter(Boolean).join(' · ')}</td>
-            <td style={tdR}>{fmtMoney(p.tps_amount)}</td><td style={tdR}>{fmtMoney(p.tvq_amount)}</td>
-            <td style={{ ...tdR, fontWeight: 600 }}>{fmtMoney(p.tps_amount + p.tvq_amount)}</td>
-            <td style={tdR}>
-              <button type="button" onClick={() => onEdit(p)} style={{ background: 'none', border: 'none', color: C.link, cursor: 'pointer', fontSize: 12 }}>Modifier</button>
-              <button type="button" onClick={() => remove(p)} style={{ background: 'none', border: 'none', color: C.red, cursor: 'pointer', fontSize: 12 }}>Supprimer</button>
+            <td style={td}>{p.from_credit ? `Crédit au dossier ${p.from_credit}` : [p.method, p.reference].filter(Boolean).join(' · ')}</td>
+            <td style={tdR}>{p.tps_amount ? fmtMoney(p.tps_amount) : ''}</td>
+            <td style={tdR}>{p.tvq_amount ? fmtMoney(p.tvq_amount) : ''}</td>
+            <td style={tdR}>{p.amount ? fmtMoney(p.amount) : ''}</td>
+            <td style={{ ...tdR, color: p.penalty_amount ? C.red : undefined }}>{p.penalty_amount ? fmtMoney(p.penalty_amount) : ''}</td>
+            <td style={{ ...tdR, fontWeight: 600 }}>{fmtMoney(p.total)}</td>
+            <td style={{ ...tdR, whiteSpace: 'nowrap' }}>
+              {p.bank_transaction_id
+                ? <button type="button" onClick={() => navigate(p.bank_account_id ? `/bank/${p.bank_account_id}` : '/bank')} style={{ ...link, color: C.link }} title="Annuler ou refaire l'association dans Banque">Dans Banque</button>
+                : <>
+                  {!p.from_credit && <button type="button" onClick={() => onEdit(p)} style={{ ...link, color: C.link }}>Modifier</button>}
+                  <button type="button" onClick={() => remove(p)} style={{ ...link, color: C.red }}>{p.from_credit ? 'Retirer' : 'Supprimer'}</button>
+                </>}
             </td>
           </tr>
         ))}
-        {rows && !rows.length && <tr><td colSpan={7} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucun paiement de taxe inscrit.</td></tr>}
+        {rows && !rows.length && <tr><td colSpan={10} style={{ ...td, textAlign: 'center', color: C.faint, padding: 24 }}>Aucun paiement de taxe inscrit.</td></tr>}
       </Table>
+    </div>
+  )
+}
+
+// ── Crédit au dossier (TASK-043.8, Philippe 2026-11-13 : « il me faut un crédit pour que la balance marche, il faut
+// débit et crédit ») : trop-payé gardé par Revenu Québec. Il entre avec son retrait (Banque › rattacher le versement),
+// il sort quand il paie une période (« Utiliser ») ; retirer l'utilisation rend le crédit.
+
+const GOV_KINDS_T = [['tps_tvq', 'TPS/TVQ'], ['impot_societe', 'Impôt des sociétés'], ['das', 'Retenues à la source'], ['autre', 'Autre (911)']]
+
+function CreditUseModal({ dossier, onClose, onSaved }) {
+  const defCol = dossier.kind === 'tps_tvq' ? dossier.part : 'amount'
+  const [f, setF] = useState({ use_date: todayIso(), target_kind: dossier.kind, column: defCol, amount: '', period: '', note: '' })
+  const [periods, setPeriods] = useState([])
+  const [error, setError] = useState(null)
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    api.get('/v1/taxes/government/periods', { params: { kind: f.target_kind } }).then(r => setPeriods(r.data)).catch(e => setError(errText(e)))
+  }, [f.target_kind])
+  const cols = f.target_kind === 'tps_tvq' ? [['tps', 'TPS due'], ['tvq', 'TVQ due'], ['penalty', 'Pénalités et intérêts']] : [['amount', 'Montant dû'], ['penalty', 'Pénalités et intérêts']]
+  async function save() {
+    const per = periods.find(p => `${p.start}|${p.end}` === f.period)
+    if (!per) { setError('Choisis la période'); return }
+    setSaving(true); setError(null)
+    try {
+      await api.post('/v1/taxes/government/credits/use', { kind: dossier.kind, part: dossier.part, use_date: f.use_date, target_kind: f.target_kind,
+        period_start: per.start, period_end: per.end, column: f.column, amount: parseFloat(f.amount) || 0, note: f.note || null })
+      await onSaved()
+    } catch (e) { setError(errText(e)); setSaving(false) }
+  }
+  return (
+    <div className="modal-overlay">
+      <div className="modal-box" style={{ width: 'min(560px, 94vw)' }}>
+        <div className="modal-title">Utiliser le crédit {dossier.label}</div>
+        <div style={{ fontSize: 13, color: C.muted, marginBottom: 12 }}>Solde : <strong>{fmtMoney(dossier.balance)}</strong>. Revenu Québec peut envoyer un crédit vers un autre dossier : choisis ce qu'il a payé.</div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="form-group"><label>Date (selon Revenu Québec)</label><input type="date" value={f.use_date} onChange={e => setF({ ...f, use_date: e.target.value })} /></div>
+          <div className="form-group"><label>Paie</label>
+            <select value={f.target_kind} onChange={e => setF({ ...f, target_kind: e.target.value, period: '', column: e.target.value === 'tps_tvq' ? (dossier.part || 'tvq') : 'amount' })}>
+              {GOV_KINDS_T.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+          <div className="form-group"><label>Période</label>
+            <select value={f.period} onChange={e => setF({ ...f, period: e.target.value })}>
+              <option value="">—</option>
+              {periods.slice().reverse().map(p => <option key={`${p.start}|${p.end}`} value={`${p.start}|${p.end}`}>{periodLabel(p)}</option>)}</select></div>
+          <div className="form-group"><label>Ce qu'il paie</label>
+            <select value={f.column} onChange={e => setF({ ...f, column: e.target.value })}>{cols.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+          <div className="form-group"><label>Montant</label><input type="number" step="0.01" min="0" value={f.amount} onChange={e => setF({ ...f, amount: e.target.value })} /></div>
+          <div className="form-group"><label>Note</label><input value={f.note} onChange={e => setF({ ...f, note: e.target.value })} /></div>
+        </div>
+        {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
+        <div className="modal-actions">
+          <button className="btn-secondary" onClick={onClose}>Annuler</button>
+          <button className="btn-primary" onClick={save} disabled={saving || !f.period || !(parseFloat(f.amount) > 0)}>{saving ? '...' : 'Utiliser'}</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function CreditsCard({ refreshKey, onChanged }) {
+  const navigate = useNavigate()
+  const [rows, setRows] = useState(null)
+  const [open, setOpen] = useState({})
+  const [using, setUsing] = useState(null)
+  const load = () => api.get('/v1/taxes/government/credits').then(r => setRows(r.data))
+  useEffect(() => { load() }, [refreshKey])
+  useLiveRefresh(['gov_credit_entries', 'tax_payments'], load)
+  async function removeUse(e) {
+    if (!await askConfirm('Retirer cette utilisation ? Le crédit redevient disponible.')) return
+    await api.delete(`/v1/taxes/payments/${e.used.tax_payment_id}`); await load(); await onChanged()
+  }
+  if (!rows) return null
+  return (
+    <div style={{ ...card, marginBottom: 16 }}>
+      <div style={{ fontWeight: 700, marginBottom: 4 }}>Crédits au dossier (Revenu Québec)</div>
+      <div style={{ fontSize: 13, color: C.muted, marginBottom: 12 }}>Trop-payés gardés par le gouvernement. Ils entrent avec leur versement (Banque) et sortent quand ils paient une période.</div>
+      <Table minWidth={560} head={<><th style={th}>Dossier</th><th style={thR}>Solde</th><th style={th}>Mouvements</th><th style={th}></th></>}>
+        {rows.map(d => { const k = `${d.kind}|${d.part || ''}`; return (<Fragment key={k}>
+          <tr style={{ borderBottom: `1px solid ${C.border}` }}>
+            <td style={td}>{d.label}</td>
+            <td style={{ ...tdR, fontWeight: 600, color: d.balance > 0 ? C.green : undefined }}>{fmtMoney(d.balance)}</td>
+            <td style={td}>{d.entries.length ? <button type="button" onClick={() => setOpen({ ...open, [k]: !open[k] })} style={{ background: 'none', border: 'none', color: C.link, cursor: 'pointer', fontSize: 12, padding: 0 }}>
+              {open[k] ? 'Cacher' : `Voir (${d.entries.length})`}</button> : <span style={{ color: C.faint }}>aucun</span>}</td>
+            <td style={tdR}>{d.balance > 0 && <button className="btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => setUsing(d)}>Utiliser</button>}</td>
+          </tr>
+          {open[k] && d.entries.map(e => (
+            <tr key={e.id} style={{ borderBottom: `1px solid ${C.border}`, background: 'var(--c-surface-2)', fontSize: 13 }}>
+              <td style={{ ...td, whiteSpace: 'nowrap' }}>{fmtD(e.date)}</td>
+              <td style={{ ...tdR, color: e.amount < 0 ? C.red : C.green }}>{e.amount > 0 ? '+' : ''}{fmtMoney(e.amount)}</td>
+              <td style={td}>{e.used ? `Utilisé : ${e.used.kind} ${fmtD(e.used.period_start)} au ${fmtD(e.used.period_end)} (${e.used.what})` : e.note}
+                {e.bank && <> · <button type="button" onClick={() => navigate(`/bank/${e.bank.account_id}`)} style={{ background: 'none', border: 'none', color: C.link, cursor: 'pointer', fontSize: 12, padding: 0 }}>
+                  retrait du {fmtD(e.bank.date)} ({fmtMoney(Math.abs(e.bank.amount))})</button></>}</td>
+              <td style={tdR}>{e.used && <button type="button" onClick={() => removeUse(e)} style={{ background: 'none', border: 'none', color: C.red, cursor: 'pointer', fontSize: 12 }}>Retirer</button>}</td>
+            </tr>))}
+        </Fragment>) })}
+      </Table>
+      {using && <CreditUseModal dossier={using} onClose={() => setUsing(null)} onSaved={async () => { setUsing(null); await load(); await onChanged() }} />}
     </div>
   )
 }
@@ -585,6 +697,7 @@ export default function Taxes() {
             onAddAdjustment={p => setAdjEdit({ adjustment_date: p.end < todayIso() ? p.end : todayIso() })}
             onAddPayment={p => setPayEdit({ period_start: p.start, period_end: p.end })} />}
           {section === 'adjustments' && <AdjustmentsSection refreshKey={refreshKey} onEdit={setAdjEdit} onChanged={refresh} />}
+          {section === 'payments' && <CreditsCard refreshKey={refreshKey} onChanged={refresh} />}
           {section === 'payments' && <PaymentsSection refreshKey={refreshKey} onEdit={setPayEdit} onChanged={refresh} />}
           {section === 'slips' && <SlipsSection />}
         </div>

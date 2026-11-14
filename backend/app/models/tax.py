@@ -82,3 +82,24 @@ class TaxDeclaration(Base):
     period_end: Mapped[date] = mapped_column(Date, nullable=False, unique=True)
     declared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     how: Mapped[str] = mapped_column(String(20), nullable=False, default="manuel")
+
+
+class GovCredit(Base):
+    """Credit au dossier chez le gouvernement (TASK-043.8, Philippe 2026-11-13 : « il me faut un credit pour que la balance
+    marche, il faut debit et credit »). Un mouvement par ligne, par dossier (type + partie TPS/TVQ) :
+      + : trop-paye garde par Revenu Quebec (part d'un retrait qui ne paie aucune periode) ;
+      - : credit utilise sur une periode (un TaxPayment « Credit au dossier », tax_payment_id) ou rembourse par un depot.
+    Solde du dossier = somme des montants. Supprimer le versement ou le paiement d'origine supprime le mouvement (CASCADE)."""
+    __tablename__ = "gov_credit_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)            # tps_tvq | impot_societe | das | autre
+    part: Mapped[str | None] = mapped_column(String(5))                      # tps | tvq (seulement pour tps_tvq)
+    entry_date: Mapped[date] = mapped_column(Date, nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    bank_transaction_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_transactions.id", ondelete="CASCADE"))
+    tax_payment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tax_payments.id", ondelete="CASCADE"))
+    note: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))

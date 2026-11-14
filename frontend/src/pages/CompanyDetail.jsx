@@ -3,6 +3,8 @@ import { useBack } from '../components/navTrail'
 import EntityLink, { InvoiceLinks } from '../components/EntityLink'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import api, { getToken } from '../services/api'
+import { useLiveRefresh } from '../services/live'
+const FIN_TABLES = ['invoices', 'client_payments', 'payment_allocations', 'credit_allocations', 'bills', 'vendor_payments', 'barter_exchanges', 'barter_deductions', 'devis']   // TASK-058
 import { createChecked } from '../utils/duplicates'
 import Autocomplete from '../components/Autocomplete'
 import PaymentModal from '../components/PaymentModal'
@@ -324,7 +326,9 @@ function FinanceOverview({ companyId, onOpen, ledgers = ['receivables'], onOpenP
   const [f, setF] = useState(null)
   const [ap, setAp] = useState(null)      // comptes à payer (TASK-002.13 étape 2), seulement pour un fournisseur
   const receivable = ledgers.includes('receivables'), payable = ledgers.includes('payables')
-  useEffect(() => { api.get(`/v1/companies/${companyId}/finance`).then(r => setF(r.data.summary)) }, [companyId])
+  const loadF = () => api.get(`/v1/companies/${companyId}/finance`).then(r => setF(r.data.summary))
+  useEffect(() => { loadF() }, [companyId])
+  useLiveRefresh(FIN_TABLES, loadF)            // TASK-058
   useEffect(() => { if (payable) api.get(`/v1/companies/${companyId}/payables`, { params: { summary_only: true } }).then(r => setAp(r.data.summary)).catch(() => setAp(null)) }, [companyId, payable])
   if (!f) return null
   const card = (label, value, sub, opts = {}) => (
@@ -494,6 +498,7 @@ function TransactionsTab({ companyId, companyName, filter, setFilter, onOpenInvo
   const [rows, setRows] = useState(null)
   const reload = () => api.get(`/v1/companies/${companyId}/finance`).then(r => setRows(r.data.transactions))
   useEffect(() => { reload() }, [companyId])
+  useLiveRefresh(FIN_TABLES, reload)           // TASK-058
   const live = t => t.status !== 'brouillon' && t.status !== 'annulee'
   // Avoir entièrement appliqué aux factures de la liste : montré sur la ligne de sa facture, pas sur une ligne à part
   // (2026-10-26, Philippe : « j'aimerais voir le crédit sur la même ligne que la facture ») -- sauf dans « Avoirs »
@@ -685,9 +690,12 @@ export default function CompanyDetail({ isNew }) {
     loadTabs()
     load().finally(extras)
   }, [id, isNew])
+  // TASK-058 : fiche changee sur le serveur (Zeko, courriel, autre poste) -> relue sans « Chargement… » (onglet garde)
+  useLiveRefresh(isNew ? [] : ['companies', 'entities', 'addresses', 'communication_channels', 'contact_companies', 'entity_statuses', 'contacts'],
+    () => { load(true); loadTabs() })
 
-  async function load() {
-    setLoading(true)
+  async function load(silent) {
+    if (!silent) setLoading(true)
     const r = await api.get(`/v1/companies/${id}`)
     setCompany(r.data)
     setLoading(false)
@@ -1266,10 +1274,9 @@ function TicketsTab({ companyId }) {
   const [loading, setLoading] = useState(true)
   const navigate = useNavigate()
 
-  useEffect(() => {
-    setLoading(true)
-    api.get(`/v1/tickets?company_id=${companyId}`).then(r => setTickets(r.data)).finally(() => setLoading(false))
-  }, [companyId])
+  const loadT = () => api.get(`/v1/tickets?company_id=${companyId}`).then(r => setTickets(r.data)).finally(() => setLoading(false))
+  useEffect(() => { setLoading(true); loadT() }, [companyId])
+  useLiveRefresh(['tickets', 'ticket_messages', 'ticket_time_periods'], loadT)   // TASK-058
 
   if (loading) return <div className="loading">Chargement...</div>
 
@@ -1561,6 +1568,7 @@ function PhotosTab({ companyId }) {
   const load = () => Promise.all([api.get(`/v1/companies/${companyId}/photos`), api.get(`/v1/zeko/drops/company/${companyId}`).catch(() => ({ data: [] }))])
     .then(([r, d]) => { setPhotos(r.data); setDocs(d.data); setLoading(false) })
   useEffect(() => { load() }, [companyId])
+  useLiveRefresh(['installation_photos', 'zeko_drops'], load)   // TASK-058 : photo ou document classe par Zeko
 
   async function openDoc(d) {
     const r = await api.get(`/v1/zeko/drops/${d.id}/file`, { responseType: 'blob' })
@@ -1668,9 +1676,9 @@ function TachesTab({ companyId, companyName, onShowTask }) {
   const [loading, setLoading] = useState(true)
   const [showCompleted, setShowCompleted] = useState(false)
 
-  useEffect(() => {
-    api.get(`/v1/tasks?company_id=${companyId}`).then(r => { setTasks(r.data); setLoading(false) })
-  }, [companyId])
+  const loadTasks = () => api.get(`/v1/tasks?company_id=${companyId}`).then(r => { setTasks(r.data); setLoading(false) })
+  useEffect(() => { loadTasks() }, [companyId])
+  useLiveRefresh(['tasks', 'task_reminders', 'task_checklist_items'], loadTasks)   // TASK-058
 
   async function toggleComplete(task) {
     if (task.completed) {

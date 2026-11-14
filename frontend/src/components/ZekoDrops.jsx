@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
 
 const DONE_CLOSE_MS = 8000
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -127,6 +128,7 @@ export default function ZekoDropPopup() {
     window.addEventListener('zeko-drops', on)
     return () => window.removeEventListener('zeko-drops', on)
   }, [])
+  useLiveRefresh(['zeko_drops'], load)          // TASK-058 : analyse finie -> question tout de suite
   const working = list.some(d => ['pending', 'reading', 'analyzing'].includes(d.status))
   useEffect(() => {
     clearTimeout(timer.current)

@@ -30,7 +30,7 @@ router = APIRouter()
 STATEMENTS_DIR = Path(__file__).resolve().parents[4] / "storage" / "bank_statements"
 MAX_STATEMENT_BYTES = 5 * 1024 * 1024
 
-ACCOUNT_TYPES = ("bank", "credit_card", "petty_cash")
+ACCOUNT_TYPES = ("bank", "credit_card", "petty_cash", "reimbursement")   # reimbursement : 2026-11-14, ce que l'entreprise doit a Philippe
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
@@ -131,6 +131,7 @@ class CompanyAssignIn(BaseModel):
     remember: bool = True
     auto_match: bool = True     # « Accepter » va jusqu'au bout : associe aussitot si c'est sur
     forget: bool = False        # retrait du client (company_id vide) : oublier aussi la regle de ce beneficiaire
+    restore_source: str | None = None   # 2026-11-13 : « Fermer » sans OK remet la transaction exactement comme a l'ouverture
 
 
 class RuleUpdate(BaseModel):
@@ -201,7 +202,7 @@ async def _account_out(acc: BankAccount, db: AsyncSession) -> BankAccountOut:
     if last:
         out.bank_balance = float(last.ledger_balance)
         out.bank_balance_date = last.ledger_balance_date
-    if acc.account_type == "credit_card":       # TASK-044.10
+    if acc.account_type in ("credit_card", "reimbursement"):       # TASK-044.10 (+ compte de remboursement, 2026-11-14)
         from app.core import card_account
         out.to_repay = (await card_account.summary(db, acc))["to_repay"]
     return out
@@ -386,11 +387,12 @@ async def import_statement(
 def _match_body(sug: dict) -> "MatchIn":
     """Suggestion sure -> association : paiement a lier, ou factures (les plus vieilles d'abord)."""
     if sug["kind"] == "payment":
-        return MatchIn(client_payment_id=sug["id"])
+        return MatchIn(client_payment_id=sug["id"], remember_payee=False)
     if sug["kind"] == "credit":
-        return MatchIn(company_id=sug["company_id"])
+        return MatchIn(company_id=sug["company_id"], remember_payee=False)
     allocs = sug.get("allocations") or [{"invoice_id": sug["id"], "amount": sug["balance"]}]
-    return MatchIn(allocations=[AllocIn(invoice_id=a["invoice_id"], amount=a["amount"]) for a in allocs])
+    # 2026-11-13 : une association automatique ne reecrit jamais les regles de beneficiaire (elle les suit)
+    return MatchIn(allocations=[AllocIn(invoice_id=a["invoice_id"], amount=a["amount"]) for a in allocs], remember_payee=False)
 
 
 def _desc_key(desc: str | None) -> str:
@@ -591,20 +593,41 @@ async def _tx_out_bulk(txs: list[BankTransaction], db: AsyncSession) -> list[Tra
     if tax_ids:
         for x in (await db.execute(select(TaxPayment).where(TaxPayment.bank_transaction_id.in_([t.id for t in txs if t.tax_payment_id])))).scalars().all():
             tax_lines.setdefault(x.bank_transaction_id, []).append(x)
+    tax_credits = await _gov_credits(db, [t.id for t in txs if t.tax_payment_id])      # TASK-043.8
     vpays = {x.id: x for x in (await db.execute(select(VendorPayment).where(VendorPayment.id.in_(vp_ids)))).scalars().all()} if vp_ids else {}
     vc_ids = ids("vendor_credit_id")
     vcreds = {x.id: x for x in (await db.execute(select(VendorCredit).where(VendorCredit.id.in_(vc_ids)))).scalars().all()} if vc_ids else {}
 
+    # TASK-042.22 : depots de plusieurs clients -> noms des clients et factures de toutes les parts
+    from app.models.bank_account import BankDepositSplit
+    split_rows = (await db.execute(select(BankDepositSplit, Company.name).join(Company, Company.id == BankDepositSplit.company_id)
+                                   .where(BankDepositSplit.bank_transaction_id.in_([t.id for t in txs])))).all() if txs else []
+    splits: dict = {}
+    for sp, cname in split_rows:
+        splits.setdefault(sp.bank_transaction_id, []).append((sp, cname))
+    split_inv: dict = {}
+    if split_rows:
+        for pid, num, iid in (await db.execute(select(PaymentAllocation.payment_id, Invoice.number, Invoice.id).join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
+                                               .where(PaymentAllocation.payment_id.in_([sp.client_payment_id for sp, _ in split_rows])))).all():
+            split_inv.setdefault(pid, []).append((num, iid))
+    from app.models.bank_account import ClientRefund
+    refunded_tx = set((await db.execute(select(ClientRefund.bank_transaction_id).where(ClientRefund.bank_transaction_id.in_([t.id for t in txs if t.amount < 0])))).scalars().all()) if txs else set()
     out = []
     for t in txs:
         o = TransactionOut.model_validate(t)
         if t.company_id:
             o.company_name = companies.get(t.company_id)
+        if t.id in splits:
+            o.company_name = " + ".join(dict.fromkeys(c for _, c in splits[t.id]))
         if t.ai_company_id:
             o.ai_company_name = companies.get(t.ai_company_id)
         if t.client_payment_id:
             o.invoice_numbers = [n for n, _ in numbers.get(t.client_payment_id, [])]
             o.invoices = [{"id": str(i), "number": n} for n, i in numbers.get(t.client_payment_id, [])]
+        if t.id in splits:
+            parts = [x for sp, _ in splits[t.id] for x in split_inv.get(sp.client_payment_id, [])]
+            o.invoice_numbers = [n for n, _ in parts]
+            o.invoices = [{"id": str(i), "number": n} for n, i in parts]
             cp = payments.get(t.client_payment_id)
             if cp and cp.lost_invoice:
                 o.lost_invoice, o.lost_invoice_number = True, cp.lost_invoice_number
@@ -619,7 +642,7 @@ async def _tx_out_bulk(txs: list[BankTransaction], db: AsyncSession) -> list[Tra
         elif t.tax_payment_id:
             tp = taxes.get(t.tax_payment_id)
             if tp:
-                o.withdrawal_label = _gov_label(tax_lines.get(t.id) or [tp])
+                o.withdrawal_label = _gov_label(tax_lines.get(t.id) or [tp], tax_credits.get(t.id))
         elif t.vendor_payment_id:
             p = vpays.get(t.vendor_payment_id)
             if p:
@@ -630,6 +653,8 @@ async def _tx_out_bulk(txs: list[BankTransaction], db: AsyncSession) -> list[Tra
                 o.withdrawal_label = _refund_label(c)
         elif t.card_account_id:
             o.withdrawal_label = await _card_label(db, t)
+        elif t.amount < 0 and t.status == "matched" and t.company_id and t.id in refunded_tx:     # TASK-042.23
+            o.withdrawal_label = f"Remboursement au client — {companies.get(t.company_id) or ''}"
         out.append(o)
     return out
 
@@ -657,6 +682,12 @@ async def _tx_out(t: BankTransaction, db: AsyncSession, with_suggestion: bool = 
     out = TransactionOut.model_validate(t)
     if t.company_id:
         out.company_name = (await db.get(Company, t.company_id)).name
+    if t.client_payment_id and not t.company_id:   # TASK-042.22 : depot de plusieurs clients
+        from app.models.bank_account import BankDepositSplit
+        rows = (await db.execute(select(Company.name, BankDepositSplit.client_payment_id).join(BankDepositSplit, BankDepositSplit.company_id == Company.id)
+                                 .where(BankDepositSplit.bank_transaction_id == t.id))).all()
+        if rows:
+            out.company_name = " + ".join(dict.fromkeys(n for n, _ in rows))
     if t.ai_company_id:
         c = await db.get(Company, t.ai_company_id)
         out.ai_company_name = c.name if c else None
@@ -689,7 +720,7 @@ async def _tx_out(t: BankTransaction, db: AsyncSession, with_suggestion: bool = 
         from app.core.government import KINDS
         tp = await db.get(TaxPayment, t.tax_payment_id)
         if tp:
-            out.withdrawal_label = _gov_label(await _gov_lines(db, t, tp))
+            out.withdrawal_label = _gov_label(await _gov_lines(db, t, tp), (await _gov_credits(db, [t.id])).get(t.id))
     elif t.vendor_payment_id:
         from app.models.purchases import VendorPayment
         p = (await db.execute(select(VendorPayment).where(VendorPayment.id == t.vendor_payment_id).execution_options(populate_existing=True))).scalar_one_or_none()
@@ -702,6 +733,10 @@ async def _tx_out(t: BankTransaction, db: AsyncSession, with_suggestion: bool = 
             out.withdrawal_label = _refund_label(c)
     elif t.card_account_id:
         out.withdrawal_label = await _card_label(db, t)
+    elif t.amount < 0 and t.status == "matched" and t.company_id:     # TASK-042.23 : remboursement au client
+        from app.models.bank_account import ClientRefund
+        if (await db.execute(select(ClientRefund.id).where(ClientRefund.bank_transaction_id == t.id))).first():
+            out.withdrawal_label = f"Remboursement au client — {out.company_name or ''}"
     if with_suggestion and t.status == "unclassified" and t.amount < 0:
         out.suggestion = await bm.best_exact_withdrawal(db, t)
     return out
@@ -713,6 +748,8 @@ async def _card_label(db: AsyncSession, t: BankTransaction) -> str:
     card = await db.get(BankAccount, t.card_account_id)
     n = (await db.execute(select(func.count()).select_from(CardRepaymentAllocation)
                           .where(CardRepaymentAllocation.bank_transaction_id == t.id))).scalar_one()
+    if card and card.account_type == "reimbursement":       # 2026-11-14 : « Remboursement à Philippe — 26 dépenses »
+        return f"{card.name} — remboursement de {n} dépense{'s' if n > 1 else ''}"
     return f"Remboursement de {card.name if card else 'la carte'} — {n} achat{'s' if n > 1 else ''}"
 
 
@@ -763,7 +800,7 @@ async def _forget_company_rule(db: AsyncSession, payee: str, company_id: uuid.UU
 async def _remember(db: AsyncSession, payee: str | None, company_id: uuid.UUID) -> None:
     """Mode 3 : cree ou met a jour la regle beneficiaire -> compagnie, puis l'applique."""
     key = bm.payee_key(payee)
-    if not key:
+    if not key or bm.card_processor(payee):     # 2026-11-13 : Elavon, GBL… versent les cartes de tous les clients
         return
     rule = (await db.execute(select(BankPayeeRule).where(BankPayeeRule.payee_key == key))).scalar_one_or_none()
     if rule and rule.company_id is None:
@@ -783,6 +820,17 @@ async def _remember(db: AsyncSession, payee: str | None, company_id: uuid.UUID) 
 
 
 # ── Attribution (3 modes) ────────────────────────────────────────────────────
+
+@router.get("/transactions/{tx_id}/period-plan")
+async def tx_period_plan(tx_id: uuid.UUID, company_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-042.21 : proposition de la fenetre manuelle pour la compagnie choisie (meme regle que l'association
+    automatique, regle de la periode) ; rien n'est enregistre. ambiguous = plusieurs comptes exacts : a choisir."""
+    tx = await _get_tx(tx_id, db)
+    if tx.amount <= 0:
+        raise HTTPException(status_code=400, detail="Seulement pour un dépôt")
+    plan = await bm.period_plan(db, tx, company_id)
+    return {"ambiguous": True} if plan is None else plan
+
 
 @router.get("/transactions/{tx_id}/suggestions")
 async def tx_suggestions(tx_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
@@ -889,6 +937,162 @@ async def match_transaction(tx_id: uuid.UUID, payload: MatchIn, db: AsyncSession
     return await _tx_out(tx, db, with_suggestion=False)
 
 
+class SplitPartIn(BaseModel):
+    company_id: uuid.UUID
+    amount: float
+    allocations: list[AllocIn] | None = None    # vide = regle de la periode pour ce client et ce montant
+    proof: str | None = None                    # recu de carte, historique de paiement, a la main
+
+
+class SplitIn(BaseModel):
+    parts: list[SplitPartIn]
+    method_code: str | None = None
+
+
+async def create_split(db: AsyncSession, tx: BankTransaction, parts: list[SplitPartIn], method_code: str | None) -> None:
+    """TASK-042.22 : un depot reparti entre plusieurs clients ; chaque part = un encaissement de ce client, reparti par les
+    factures donnees (recu) ou par la regle de la periode ; ce qui reste d'une part = credit de ce client."""
+    from types import SimpleNamespace
+    from app.models.bank_account import BankDepositSplit
+    from app.core.company_tree import family_ids
+    from app.core import client_credit
+    if tx.status != "unclassified" or tx.amount <= 0:
+        raise HTTPException(status_code=400, detail="Seul un dépôt non classé se répartit entre plusieurs clients")
+    D2 = lambda v: Decimal(str(v)).quantize(Decimal("0.01"))
+    if not parts or any(D2(p.amount) <= 0 for p in parts) or sum(D2(p.amount) for p in parts) != Decimal(tx.amount):
+        raise HTTPException(status_code=400, detail=f"Les parts doivent faire exactement le dépôt ({tx.amount} $)")
+    code = method_code or bm.guess_method(tx.description)
+    method = (await db.execute(select(PaymentMethod).where(PaymentMethod.code == code))).scalar_one_or_none()
+    if not method:
+        raise HTTPException(status_code=400, detail="Mode de paiement inconnu")
+    plans = []
+    for p in parts:
+        comp = await db.get(Company, p.company_id)
+        if not comp:
+            raise HTTPException(status_code=404, detail="Compagnie introuvable")
+        amt = D2(p.amount)
+        if p.allocations:
+            allocs = [(a.invoice_id, D2(a.amount)) for a in p.allocations if a.amount > 0]
+        else:
+            plan = await bm.period_plan(db, SimpleNamespace(amount=amt, posted_date=tx.posted_date, company_id=p.company_id), p.company_id)
+            if plan is None:
+                raise HTTPException(status_code=400, detail=f"{comp.name} : plusieurs combinaisons de factures possibles, coche les factures payées")
+            allocs = [(uuid.UUID(a["invoice_id"]), D2(a["amount"])) for a in plan["allocations"]]
+        if sum(v for _, v in allocs) > amt:
+            raise HTTPException(status_code=400, detail=f"{comp.name} : la répartition dépasse sa part")
+        fam = set(await family_ids(db, p.company_id))
+        invs = [await db.get(Invoice, i) for i, _ in allocs]
+        if any(i is None or i.company_id not in fam or i.status in ("brouillon", "annulee") for i in invs):
+            raise HTTPException(status_code=400, detail=f"{comp.name} : facture invalide pour ce client")
+        plans.append((p, comp, amt, allocs, invs))
+    first = None
+    for p, comp, amt, allocs, invs in plans:
+        released = [inv for inv in invs if await client_credit.release(db, inv.id) > 0]
+        cp = ClientPayment(company_id=comp.id, status="confirmed", source="bank_import", method_code=method.code, method_name=method.name,
+                           amount=amt, received_at=tx.posted_date,
+                           notes=f"Part de {amt} $ du dépôt bancaire du {tx.posted_date} ({tx.amount} $) : {tx.description}"
+                                 + (f" — {tx.payee}" if tx.payee else "") + (f" — preuve : {p.proof}" if p.proof else ""))
+        db.add(cp)
+        await db.flush()
+        for (iid, v), inv in zip(allocs, invs):
+            db.add(PaymentAllocation(payment_id=cp.id, invoice_id=iid, amount_allocated=v))
+        db.add(BankDepositSplit(bank_transaction_id=tx.id, client_payment_id=cp.id, company_id=comp.id, amount=amt, proof=p.proof))
+        await db.flush()
+        for inv in invs:
+            await _recalculate_invoice_status(inv.id, db)
+        for inv in released:
+            await client_credit.pay_invoice(db, inv)
+        first = first or cp
+    tx.client_payment_id, tx.payment_created = first.id, True
+    tx.status, tx.matched_at = "matched", datetime.now(timezone.utc)
+    tx.company_id, tx.company_source = (plans[0][1].id, "manual") if len({x[1].id for x in plans}) == 1 else (None, None)
+    await db.commit()
+
+
+@router.post("/transactions/{tx_id}/match-split", response_model=TransactionOut)
+async def match_split(tx_id: uuid.UUID, payload: SplitIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-042.22 : depot reparti entre plusieurs clients (lot de cartes de credit…)."""
+    tx = await _get_tx(tx_id, db)
+    await create_split(db, tx, payload.parts, payload.method_code)
+    return await _tx_out(tx, db, with_suggestion=False)
+
+
+@router.get("/transactions/{tx_id}/split-plan")
+async def split_plan(tx_id: uuid.UUID, company_id: uuid.UUID, amount: float, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Proposition pour une part (regle de la periode) : rien n'est enregistre."""
+    from types import SimpleNamespace
+    tx = await _get_tx(tx_id, db)
+    plan = await bm.period_plan(db, SimpleNamespace(amount=Decimal(str(amount)).quantize(Decimal("0.01")), posted_date=tx.posted_date,
+                                                    company_id=company_id), company_id)
+    return {"ambiguous": True} if plan is None else plan
+
+
+class ClientRefundIn(BaseModel):
+    company_id: uuid.UUID
+
+
+async def _refundable(db: AsyncSession, company_id) -> dict:
+    """Ce qu'on peut rembourser a un client : ses avoirs non appliques (reste) et son credit (argent recu en trop)."""
+    from app.core import client_credit
+    from app.api.v1.endpoints.payments import _credit_summary
+    avoirs = []
+    for c in (await db.execute(select(Invoice).where(Invoice.company_id == company_id, Invoice.credit_of_id.is_not(None),
+                                                     Invoice.status.not_in(["brouillon", "annulee"])).order_by(Invoice.issue_date))).scalars().all():
+        sm = await _credit_summary(db, c)
+        if sm["remaining"] > 0.004:
+            avoirs.append({"id": str(c.id), "number": c.number, "date": c.issue_date, "remaining": sm["remaining"]})
+    credits = await client_credit.credits(db, company_id)
+    return {"avoirs": avoirs, "credit": float(sum((left for _cp, left in credits), Decimal("0"))),
+            "credits": [(cp, left) for cp, left in credits]}
+
+
+@router.get("/companies/{company_id}/refundable")
+async def company_refundable(company_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-042.23 : avoirs non appliques et credit d'un client, remboursables par un retrait."""
+    r = await _refundable(db, company_id)
+    return {"avoirs": r["avoirs"], "credit": r["credit"], "total": round(r["credit"] + sum(a["remaining"] for a in r["avoirs"]), 2)}
+
+
+@router.post("/transactions/{tx_id}/client-refund", response_model=TransactionOut)
+async def match_client_refund(tx_id: uuid.UUID, p: ClientRefundIn, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-042.23 (Philippe 2026-11-14) : un retrait rembourse un client -- d'abord ses avoirs non appliques (plus vieux
+    d'abord), puis son credit (argent recu en trop, plus vieux d'abord). Refuse au-dela de ce qui est remboursable."""
+    from app.models.bank_account import ClientRefund
+    from app.api.v1.endpoints.payments import recalc_credit_status
+    tx = await _get_tx(tx_id, db)
+    if tx.status != "unclassified" or tx.amount >= 0:
+        raise HTTPException(status_code=400, detail="Seul un retrait non classé peut rembourser un client")
+    comp = await db.get(Company, p.company_id)
+    if not comp:
+        raise HTTPException(status_code=404, detail="Compagnie introuvable")
+    r = await _refundable(db, p.company_id)
+    left = -Decimal(tx.amount)
+    avail = Decimal(str(r["credit"])) + sum((Decimal(str(a["remaining"])) for a in r["avoirs"]), Decimal("0"))
+    if left > avail + Decimal("0.004"):
+        raise HTTPException(status_code=400, detail=f"{comp.name} n'a que {avail} $ à rembourser (avoirs et crédit), pas {left} $")
+    touched = []
+    for a in r["avoirs"]:
+        if left <= 0:
+            break
+        take = min(left, Decimal(str(a["remaining"])))
+        db.add(ClientRefund(bank_transaction_id=tx.id, company_id=comp.id, credit_invoice_id=uuid.UUID(a["id"]), amount=take))
+        touched.append(uuid.UUID(a["id"]))
+        left -= take
+    for cp, c_left in r["credits"]:
+        if left <= 0:
+            break
+        take = min(left, c_left)
+        db.add(ClientRefund(bank_transaction_id=tx.id, company_id=comp.id, client_payment_id=cp.id, amount=take))
+        left -= take
+    tx.status, tx.matched_at, tx.payment_created = "matched", datetime.now(timezone.utc), True
+    tx.company_id, tx.company_source = comp.id, "manual"
+    await db.flush()
+    for c in touched:
+        await recalc_credit_status(c, db)
+    await db.commit()
+    return await _tx_out(tx, db, with_suggestion=False)
+
+
 class LostInvoiceIn(BaseModel):
     company_id: uuid.UUID
     invoice_number: str | None = None
@@ -939,6 +1143,7 @@ async def unmatch_transaction(tx_id: uuid.UUID, db: AsyncSession = Depends(get_d
         # TASK-043.7 : un retrait reparti sur plusieurs periodes = plusieurs versements, tous defaits
         tps = (await db.execute(select(TaxPayment).where(or_(TaxPayment.id == tx.tax_payment_id,
                                                              TaxPayment.bank_transaction_id == tx.id)))).scalars().all()
+        await _drop_gov_credits(db, tx)         # TASK-043.8 : refuse si le credit cree ici est deja utilise
         tx.tax_payment_id = None
         for tp in tps:
             await db.delete(tp)
@@ -954,10 +1159,41 @@ async def unmatch_transaction(tx_id: uuid.UUID, db: AsyncSession = Depends(get_d
         tx.status, tx.matched_at, tx.payment_created, tx.auto_matched = "unclassified", None, False, False
         await db.commit()
         return await _tx_out(tx, db)
+    from app.models.bank_account import ClientRefund
+    refs = (await db.execute(select(ClientRefund).where(ClientRefund.bank_transaction_id == tx.id))).scalars().all()
+    if tx.status == "matched" and refs:           # TASK-042.23 : remboursement au client annule (credit ou avoir rendu)
+        cns = {x.credit_invoice_id for x in refs if x.credit_invoice_id}
+        for x in refs:
+            await db.delete(x)
+        tx.status, tx.matched_at, tx.payment_created, tx.auto_matched = "unclassified", None, False, False
+        await db.flush()
+        from app.api.v1.endpoints.payments import recalc_credit_status
+        for c in cns:
+            await recalc_credit_status(c, db)
+        await db.commit()
+        return await _tx_out(tx, db)
     if tx.status == "matched" and (tx.expense_id or tx.vendor_payment_id or tx.vendor_credit_id):
         return await _unmatch_withdrawal(tx, db)
     if tx.status != "matched" or not tx.client_payment_id:
         raise HTTPException(status_code=400, detail="Transaction non associée")
+    from app.models.bank_account import BankDepositSplit
+    splits = (await db.execute(select(BankDepositSplit).where(BankDepositSplit.bank_transaction_id == tx.id))).scalars().all()
+    if splits:                                  # TASK-042.22 : depot de plusieurs clients -> toutes les parts retirees
+        pids = [x.client_payment_id for x in splits]
+        invoice_ids = list((await db.execute(select(PaymentAllocation.invoice_id).where(PaymentAllocation.payment_id.in_(pids)))).scalars().all())
+        tx.client_payment_id, tx.status, tx.matched_at, tx.payment_created, tx.auto_matched = None, "unclassified", None, False, False
+        for x in splits:
+            await db.delete(x)
+        await db.flush()
+        for pid in pids:
+            cp = await db.get(ClientPayment, pid)
+            if cp:
+                await db.delete(cp)
+        await db.flush()
+        for iid in set(invoice_ids):
+            await _recalculate_invoice_status(iid, db)
+        await db.commit()
+        return await _tx_out(tx, db)
     cp = await db.get(ClientPayment, tx.client_payment_id)
     if cp and tx.payment_created:
         from app.models.client_payment import PaymentDocument
@@ -993,7 +1229,11 @@ async def set_transaction_company(tx_id: uuid.UUID, payload: CompanyAssignIn, db
         await _forget_company_rule(db, tx.payee, old_company)
     tx.company_id = payload.company_id
     tx.company_source = "manual" if payload.company_id else None
-    if payload.company_id and tx.ai_company_id == payload.company_id:
+    if payload.restore_source is not None:      # annulation de la fenetre : source d'origine, proposition de l'IA rouverte
+        tx.company_source = payload.restore_source or None
+        if tx.ai_status == "accepted" and tx.ai_company_id != payload.company_id:
+            tx.ai_status = "done"
+    elif payload.company_id and tx.ai_company_id == payload.company_id:
         tx.ai_status = "accepted"
     if payload.company_id and payload.remember and tx.payee:
         await _remember(db, tx.payee, payload.company_id)
@@ -1076,6 +1316,7 @@ class VendorAssignIn(BaseModel):
     category_id: uuid.UUID | None = None
     remember: bool = True
     auto_match: bool = True
+    restore_source: str | None = None   # 2026-11-13 : « Fermer » sans OK remet la transaction comme a l'ouverture
 
 
 def _withdrawal_body(sug: dict) -> WithdrawalMatchIn:
@@ -1201,8 +1442,8 @@ async def match_card_repayment(tx_id: uuid.UUID, payload: CardRepaymentIn, db: A
     if tx.amount >= 0:
         raise HTTPException(status_code=400, detail="Seul un retrait peut rembourser une carte")
     card = await db.get(BankAccount, payload.card_account_id)
-    if not card or card.account_type != "credit_card":
-        raise HTTPException(status_code=400, detail="Choisissez une carte de crédit")
+    if not card or card.account_type not in ("credit_card", "reimbursement"):
+        raise HTTPException(status_code=400, detail="Choisissez une carte de crédit ou un compte de remboursement")
     await card_account.link_repayment(db, tx, card)
     await db.commit()
     return await _tx_out(tx, db, with_suggestion=False)
@@ -1219,7 +1460,7 @@ async def card_detail(card_id: uuid.UUID, db: AsyncSession = Depends(get_db), _:
     """Compte de la carte : a rembourser (achats non rembourses), remboursements et ce que chacun couvre."""
     from app.core import card_account
     card = await db.get(BankAccount, card_id)
-    if not card or card.account_type != "credit_card":
+    if not card or card.account_type not in ("credit_card", "reimbursement"):
         raise HTTPException(status_code=404, detail="Carte introuvable")
     out = await card_account.summary(db, card)
     out.update({"id": str(card.id), "name": card.name, "repayment_payee": card.repayment_payee})
@@ -1336,7 +1577,19 @@ async def transaction_detail(tx_id: uuid.UUID, db: AsyncSession = Depends(get_db
     acc = await db.get(BankAccount, tx.account_id)
     out.update({"account_name": acc.name if acc else None, "statement_file": imp.filename if imp else None,
                 "statement_imported_at": imp.created_at if imp else None, "fitid": tx.fitid, "linked": None, "suggestions": None})
-    if tx.client_payment_id:
+    from app.models.bank_account import BankDepositSplit
+    split_parts = (await db.execute(select(BankDepositSplit).where(BankDepositSplit.bank_transaction_id == tx.id))).scalars().all() if tx.client_payment_id else []
+    if split_parts:                             # TASK-042.22 : depot de plusieurs clients
+        parts = []
+        for sp in split_parts:
+            allocs = (await db.execute(select(PaymentAllocation, Invoice).join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
+                                       .where(PaymentAllocation.payment_id == sp.client_payment_id).order_by(Invoice.issue_date))).all()
+            comp = await db.get(Company, sp.company_id)
+            parts.append({"company_id": str(sp.company_id), "company": comp.name if comp else "", "amount": float(sp.amount), "proof": sp.proof,
+                          "payment_id": str(sp.client_payment_id), "credit": float(sp.amount - sum(a.amount_allocated for a, _ in allocs)),
+                          "items": [{"id": str(i.id), "number": i.number, "date": i.issue_date, "total": float(i.total), "amount": float(a.amount_allocated)} for a, i in allocs]})
+        out["linked"] = {"kind": "split", "created_by_link": True, "amount": float(tx.amount), "parts": parts}
+    elif tx.client_payment_id:
         cp = await db.get(ClientPayment, tx.client_payment_id)
         if cp:
             allocs = (await db.execute(select(PaymentAllocation, Invoice).join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
@@ -1361,6 +1614,10 @@ async def transaction_detail(tx_id: uuid.UUID, db: AsyncSession = Depends(get_db
                              "amount": float(-tx.amount), "tps": float(tp.tps_amount), "tvq": float(tp.tvq_amount),
                              "applied": float(tp.tps_amount + tp.tvq_amount + tp.amount), "penalty": float(tp.penalty_amount), "notes": tp.notes}
             rows = await _gov_lines(db, tx, tp)
+            from app.core.government import credit_label
+            creds = (await _gov_credits(db, [tx.id])).get(tx.id) or []
+            if creds:                           # TASK-043.8 : credit au dossier
+                out["linked"]["credits"] = [{"dossier": credit_label(c.kind, c.part), "amount": float(abs(c.amount))} for c in creds]
             if len(rows) > 1:                   # TASK-043.7 : retrait reparti sur plusieurs periodes
                 out["linked"].update(
                     tps=float(sum(r.tps_amount for r in rows)), tvq=float(sum(r.tvq_amount for r in rows)),
@@ -1384,6 +1641,21 @@ async def transaction_detail(tx_id: uuid.UUID, db: AsyncSession = Depends(get_db
                              "vendor": c.vendor.name if c.vendor else None, "number": c.credit_number, "total": float(c.total),
                              "tps": float(c.tps_amount), "tvq": float(c.tvq_amount), "category": c.category.name if getattr(c, "category", None) else None,
                              "description": c.description, "id": str(c.id)}
+    if not out.get("linked") and tx.status == "matched" and tx.amount < 0:      # TASK-042.23 : remboursement au client
+        from app.models.bank_account import ClientRefund
+        refs = (await db.execute(select(ClientRefund).where(ClientRefund.bank_transaction_id == tx.id))).scalars().all()
+        if refs:
+            comp = await db.get(Company, refs[0].company_id)
+            items = []
+            for x in refs:
+                if x.credit_invoice_id:
+                    cn = await db.get(Invoice, x.credit_invoice_id)
+                    items.append({"what": f"avoir {cn.number if cn else ''}", "amount": float(x.amount)})
+                else:
+                    cp = await db.get(ClientPayment, x.client_payment_id)
+                    items.append({"what": f"crédit du paiement du {cp.received_at if cp else ''}", "amount": float(x.amount)})
+            out["linked"] = {"kind": "client_refund", "created_by_link": True, "company": comp.name if comp else "", "company_id": str(refs[0].company_id),
+                             "amount": float(-tx.amount), "items": items}
     if tx.status == "unclassified":
         if tx.amount > 0:
             sg = await bm.suggestions(db, tx)
@@ -1409,15 +1681,39 @@ async def _gov_lines(db: AsyncSession, tx: BankTransaction, tp) -> list:
     return sorted(rows or [tp], key=lambda r: r.period_start)
 
 
-def _gov_label(rows: list) -> str:
-    from app.core.government import KINDS
+async def _drop_gov_credits(db: AsyncSession, tx: BankTransaction) -> None:
+    """TASK-043.8 : le credit au dossier cree (ou rembourse) par ce retrait disparait avec l'association ; refuse si ce
+    credit a deja servi (le solde du dossier deviendrait negatif)."""
+    from app.models.tax import GovCredit
+    from app.core.government import credit_balance, credit_label
+    mine = (await db.execute(select(GovCredit).where(GovCredit.bank_transaction_id == tx.id))).scalars().all()
+    for c in mine:
+        if c.amount > 0 and await credit_balance(db, c.kind, c.part, exclude_ids=[x.id for x in mine if (x.kind, x.part) == (c.kind, c.part)]) < 0:
+            raise HTTPException(status_code=400, detail=f"Le crédit {credit_label(c.kind, c.part)} de ce versement a déjà servi : "
+                                                        "retire d'abord son utilisation (Impôts › Paiements, crédits au dossier)")
+    for c in mine:
+        await db.delete(c)
+
+
+async def _gov_credits(db: AsyncSession, tx_ids: list) -> dict:
+    from app.models.tax import GovCredit
+    out: dict = {}
+    if tx_ids:
+        for c in (await db.execute(select(GovCredit).where(GovCredit.bank_transaction_id.in_(tx_ids)))).scalars().all():
+            out.setdefault(c.bank_transaction_id, []).append(c)
+    return out
+
+
+def _gov_label(rows: list, credits: list | None = None) -> str:
+    from app.core.government import KINDS, credit_label
     rows = sorted(rows, key=lambda r: r.period_start)
     tp, pen = rows[0], sum(r.penalty_amount for r in rows)
+    cred = "".join(f" + crédit au dossier {credit_label(c.kind, c.part)} {abs(c.amount)} $" for c in credits or [])
     what = " + ".join(dict.fromkeys(KINDS.get(r.kind, r.kind) for r in rows))       # TASK-043.7 : plusieurs dossiers
     when = f"{tp.period_start} au {tp.period_end}" if len(rows) == 1 else f"{len(rows)} périodes, du {tp.period_start} au {rows[-1].period_end}"
     if sum(r.tps_amount + r.tvq_amount + r.amount + r.penalty_amount for r in rows) < 0:   # remboursement (depot)
-        return f"Remboursement — {what} ({when})" + (f" dont {-pen} $ d'intérêts" if pen else "")
-    return f"Versement — {what} ({when})" + (f" dont {pen} $ de pénalités et intérêts" if pen else "")
+        return f"Remboursement — {what} ({when})" + (f" dont {-pen} $ d'intérêts" if pen else "") + cred
+    return f"Versement — {what} ({when})" + (f" dont {pen} $ de pénalités et intérêts" if pen else "") + cred
 
 
 class GovernmentMatchIn(BaseModel):
@@ -1429,6 +1725,8 @@ class GovernmentMatchIn(BaseModel):
     # TASK-043.7 (Philippe 2026-11-06 : « comme pour les paiements de facture, je peux payer plusieurs taxes en un coup ») :
     # un retrait reparti sur plusieurs periodes ; period_start/period_end ci-dessus ignores quand lines est donne
     lines: list["GovLineIn"] | None = None
+    # TASK-043.8 : part du retrait gardee en credit au dossier par le gouvernement (depot : credit rembourse)
+    credits: list["GovCreditLineIn"] | None = None
     note: str | None = None     # ajoutee a la note du versement (ex. texte de l'ancienne depense Zoho remplacee)
 
 
@@ -1440,6 +1738,12 @@ class GovLineIn(BaseModel):
     tvq: float = 0
     amount: float = 0           # impot, retenues, autre (pas TPS/TVQ)
     penalty: float = 0          # penalites, interets et frais de cette periode
+
+
+class GovCreditLineIn(BaseModel):
+    kind: str                   # dossier : tps_tvq (+ part tps/tvq), impot_societe, das, autre
+    part: str | None = None
+    amount: float
 
 
 GovernmentMatchIn.model_rebuild()
@@ -1527,8 +1831,24 @@ async def _create_government_lines(db: AsyncSession, tx: BankTransaction, p: Gov
             continue
         rows.append((ln, kind, tps * sign, tvq * sign, amt * sign, pen * sign))
         total += tps + tvq + amt + pen
+    from app.core.government import credit_dossier, credit_balance, credit_label
+    credits = []                                # TASK-043.8 : credit au dossier
+    for c in p.credits or []:
+        amt = D(c.amount)
+        if amt < 0:
+            raise HTTPException(status_code=400, detail="Montants négatifs refusés")
+        if not amt:
+            continue
+        try:
+            ck, cp = credit_dossier(c.kind, c.part)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if tx.amount > 0 and amt > await credit_balance(db, ck, cp):
+            raise HTTPException(status_code=400, detail=f"Crédit {credit_label(ck, cp)} : il reste {await credit_balance(db, ck, cp)} $, pas {amt} $")
+        credits.append((ck, cp, amt))
+        total += amt
     if not rows:
-        raise HTTPException(status_code=400, detail="Aucun montant saisi")
+        raise HTTPException(status_code=400, detail="Aucune période saisie : un versement doit payer au moins une période (le crédit s'ajoute à côté)")
     if total != abs(Decimal(tx.amount)):
         raise HTTPException(status_code=400, detail=f"Les lignes font {total} $, la transaction {abs(Decimal(tx.amount))} $")
     note = f"Retrait bancaire du {tx.posted_date} : {tx.description}" + (f" — {tx.payee}" if tx.payee else "") + (
@@ -1540,6 +1860,11 @@ async def _create_government_lines(db: AsyncSession, tx: BankTransaction, p: Gov
                         notes=note, bank_transaction_id=tx.id, created_by=user_id)
         db.add(tp)
         tps_rows.append(tp)
+    from app.models.tax import GovCredit
+    for ck, cp, amt in credits:                 # retrait : le credit entre ; depot : il est rembourse (sort)
+        db.add(GovCredit(kind=ck, part=cp, entry_date=tx.posted_date, amount=amt if tx.amount < 0 else -amt, bank_transaction_id=tx.id,
+                         note=(f"Trop-payé gardé au dossier — retrait du {tx.posted_date}" if tx.amount < 0 else f"Crédit remboursé — dépôt du {tx.posted_date}"),
+                         created_by=user_id))
     await db.flush()
     tx.tax_payment_id, tx.status, tx.matched_at, tx.payment_created = tps_rows[0].id, "matched", datetime.now(timezone.utc), True
     await db.commit()
@@ -1560,7 +1885,7 @@ async def _create_government_payment(db: AsyncSession, tx: BankTransaction, p: G
     from app.models.tax import TaxPayment
     if tx.status != "unclassified":
         raise HTTPException(status_code=400, detail="Seule une transaction non classée peut devenir un versement")
-    if p.lines:
+    if p.lines or p.credits:
         return await _create_government_lines(db, tx, p, user_id)
     _gov_sign_ok(tx, p.kind)
     pv = await _government_preview(db, tx, p)
@@ -1596,6 +1921,8 @@ async def set_transaction_vendor(tx_id: uuid.UUID, payload: VendorAssignIn, db: 
         raise HTTPException(status_code=400, detail="Annulez d'abord l'association")
     tx.vendor_id = payload.vendor_id
     tx.vendor_source = "manual" if payload.vendor_id else None
+    if payload.restore_source is not None:      # annulation de la fenetre : source d'origine (regle, nom probable...)
+        tx.vendor_source = payload.restore_source or None
     if payload.vendor_id and payload.remember:
         await _remember_vendor(db, tx.payee or tx.description, payload.vendor_id, payload.category_id)
     await db.commit()

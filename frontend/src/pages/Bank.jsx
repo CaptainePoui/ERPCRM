@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import api from '../services/api'
+import { useLiveRefresh, BANK_TABLES } from '../services/live'
 import Autocomplete from '../components/Autocomplete'
 import { IconBank, IconCreditCard, IconCash, IconSearch, IconChevronDown, IconCalendar } from '../components/Icons'
 import { parseDay } from '../utils/date'
@@ -14,6 +15,7 @@ import BankRulesPanel from '../components/BankRulesPanel'
 export const ACCOUNT_TYPES = {
   bank:        { label: 'Compte bancaire', Icon: IconBank },
   credit_card: { label: 'Carte de crédit', Icon: IconCreditCard },
+  reimbursement: { label: 'Remboursements (dépenses payées de ma poche)', Icon: IconCash },   // 2026-11-14 : kilométrage, etc.
   petty_cash:  { label: 'Petite caisse',   Icon: IconCash },
 }
 
@@ -116,6 +118,7 @@ export default function Bank() {
     setLoading(false)
   }
   useEffect(() => { load() }, [])
+  useLiveRefresh(BANK_TABLES, load)          // TASK-058 : import par Zéko, association automatique, carte...
 
   const activeAccounts = accounts.filter(a => a.is_active)
   const scopeAccount = scope === 'all' ? null : accounts.find(a => a.id === scope)
@@ -259,7 +262,7 @@ export default function Bank() {
                     </td>
                     <td style={{ padding: '14px 8px', color: C.faint }}>{internal ? '' : EMPTY}</td>
                     <td style={{ padding: '14px 8px', textAlign: 'right', color: a.bank_balance == null && a.to_repay == null ? C.faint : undefined }}>
-                      {internal ? '' : a.account_type === 'credit_card'
+                      {internal ? '' : ['credit_card', 'reimbursement'].includes(a.account_type)
                         ? <span title="Achats payés par la carte, pas encore remboursés">{fmtMoney(a.to_repay)} <span style={{ fontSize: 11, color: C.muted }}>à rembourser</span></span>
                         : fmtMoney(a.bank_balance)}
                     </td>
@@ -475,6 +478,7 @@ export function StatementsModal({ accounts, initialAccountId, onClose, onImporte
     setHistory(r.data)
   }
   useEffect(() => { loadHistory() }, [accountId])
+  useLiveRefresh(BANK_TABLES, () => loadHistory())   // TASK-058
 
   function errText(e) {
     const d = e.response?.data?.detail

@@ -20,10 +20,14 @@ from app.models.purchases import VendorPayment, VendorPaymentAllocation, Expense
 
 ZERO = Decimal("0")
 CARD_METHOD = "Carte de crédit"
+# 2026-11-14 (Philippe : kilométrage et dépenses payées de sa poche, remboursés par virement Interac quand il a besoin
+# d'argent) : un compte « remboursement » fonctionne comme la carte -- dépenses payées pour l'entreprise, remboursements,
+# reste à rembourser. Les deux types partagent toute la mécanique ci-dessous.
+OWED_TYPES = ("credit_card", "reimbursement")
 
 
 async def card_accounts(db) -> list[BankAccount]:
-    return list((await db.execute(select(BankAccount).where(BankAccount.account_type == "credit_card")
+    return list((await db.execute(select(BankAccount).where(BankAccount.account_type.in_(OWED_TYPES))
                                   .order_by(BankAccount.name))).scalars().all())
 
 
@@ -31,7 +35,7 @@ async def is_card(db, account_id) -> bool:
     if not account_id:
         return False
     acc = await db.get(BankAccount, account_id)
-    return bool(acc and acc.account_type == "credit_card")
+    return bool(acc and acc.account_type in OWED_TYPES)
 
 
 async def card_for_withdrawal(db, tx: BankTransaction) -> BankAccount | None:
@@ -154,7 +158,7 @@ async def pay_bill_by_card(db, bill: Bill) -> VendorPayment | None:
     if (await db.execute(select(func.count()).select_from(VendorPaymentAllocation).where(VendorPaymentAllocation.bill_id == bill.id))).scalar_one():
         return None
     card = await db.get(BankAccount, vendor.default_card_account_id)
-    if not card or card.account_type != "credit_card":
+    if not card or card.account_type not in OWED_TYPES:
         return None
     p = VendorPayment(payment_date=bill.bill_date, vendor_id=vendor.id, amount=bill.total, method=CARD_METHOD,
                       bank_account_id=card.id, source="card", notes=f"Payée par {card.name}", allocations=[])

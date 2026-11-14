@@ -4,6 +4,7 @@
 import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh, BANK_TABLES } from '../services/live'
 import { C, EMPTY, fmtMoney, Dropdown, MenuItem } from './Bank'
 
 const card = { background: 'var(--c-card, rgba(255,255,255,.03))', border: `1px solid ${C.border}`, borderRadius: 12, padding: 20 }
@@ -24,7 +25,9 @@ export default function CardAccount({ account, accounts, onEdit }) {
   const navigate = useNavigate()
   const [data, setData] = useState(null)
   const [open, setOpen] = useState({})          // remboursement deplie -> achats couverts
-  useEffect(() => { api.get(`/v1/bank/cards/${account.id}`).then(x => setData(x.data)) }, [account.id])
+  const load = () => api.get(`/v1/bank/cards/${account.id}`).then(x => setData(x.data))
+  useEffect(() => { load() }, [account.id])
+  useLiveRefresh(BANK_TABLES, load)          // TASK-058 : remboursement associe, achat ajoute
 
   async function toggle(t) {
     if (open[t.id]) { setOpen(o => ({ ...o, [t.id]: undefined })); return }

@@ -1,5 +1,17 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
+
+// TASK-058 : tables affichées par chaque liste -> relue en entier (sans revenir à 40 lignes) quand le serveur les change
+const LIVE = {
+  '/v1/companies': ['companies', 'entities', 'entity_statuses'],
+  '/v1/invoices': ['invoices', 'client_payments', 'payment_allocations', 'credit_allocations'],
+  '/v1/payments': ['client_payments', 'payment_allocations', 'bank_transactions'],
+  '/v1/purchases/bills': ['bills', 'vendor_payments', 'vendor_payment_allocations', 'card_repayment_allocations', 'bill_documents'],
+  '/v1/purchases/expenses': ['expenses', 'expense_lines', 'card_repayment_allocations', 'bank_transactions', 'receipt_documents'],
+  '/v1/purchases/payments': ['vendor_payments', 'vendor_payment_allocations', 'card_repayment_allocations'],
+  '/v1/catalogue': ['catalogue_items'],
+}
 
 // Listes en deux temps (TASK-057, Philippe 2026-11-05 : « on en loade 40 avec la page et le reste après la page
 // ouverte… j'accepte 1 seconde mais pas plus ») : 40 lignes demandées au serveur (?limit=40) pour ouvrir la page
@@ -38,6 +50,7 @@ export default function useProgressiveList(url, params) {
 
   useEffect(() => { load(false) }, [load])
   const reload = useCallback(() => load(true), [load])
+  useLiveRefresh(LIVE[url] || [], reload)
   return { rows, setRows, loading, complete, reload }
 }
 

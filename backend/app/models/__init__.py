@@ -29,8 +29,8 @@ from app.models.appointment import Appointment
 from app.models.recurring_billing import CompanyRecurringBilling, RecurringBillingLine
 from app.models.backup import CloudBackupConnection, BackupCycle, BackupRunLog
 from app.models.cdr_report import CdrReportSchedule, CdrReportRunLog
-from app.models.bank_account import BankAccount, BankStatementImport, BankTransaction, BankPayeeRule, InteracNotice, CardReceipt, CardRepaymentAllocation
-from app.models.tax import TaxAdjustment, TaxPayment, TaxObligation, TaxDeclaration
+from app.models.bank_account import BankAccount, BankStatementImport, BankTransaction, BankPayeeRule, InteracNotice, CardReceipt, CardRepaymentAllocation, BankDepositSplit, ClientRefund
+from app.models.tax import TaxAdjustment, TaxPayment, TaxObligation, TaxDeclaration, GovCredit
 from app.models.purchases import ExpenseLine, ReceiptDocument, BillDocument, VendorMailScan
 from app.models.purchases import Vendor, ExpenseCategory, Expense, RecurringExpense, Bill, BillLine, RecurringBill, RecurringBillLine, VendorPayment, VendorPaymentAllocation, VendorCredit, VendorCreditAllocation
 from app.models.document_counter import DocumentCounter

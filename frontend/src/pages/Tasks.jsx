@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import EntityLink from '../components/EntityLink'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
 import NewTaskModal from '../components/NewTaskModal'
 import Autocomplete from '../components/Autocomplete'
 import QuickNewCompany from '../components/QuickNewCompany'
@@ -1225,8 +1226,8 @@ export default function Tasks({ defaultView = 'list' }) {
     })
   }
 
-  const load = useCallback(async () => {
-    setLoading(true)
+  const load = useCallback(async silent => {
+    if (silent !== true) setLoading(true)
     try {
       const r = await api.get('/v1/tasks')
       setTasks(r.data)
@@ -1234,6 +1235,7 @@ export default function Tasks({ defaultView = 'list' }) {
   }, [])
 
   useEffect(() => { load() }, [load])
+  useLiveRefresh(['tasks', 'task_reminders', 'task_checklist_items'], () => load(true))   // TASK-058
 
   async function handleToggle(task) {
     if (task.completed) {
@@ -1735,6 +1737,7 @@ function RdvTasksSection({ ticketId, ticketTitle }) {
   }, [ticketId])
 
   useEffect(() => { load() }, [load])
+  useLiveRefresh(['tasks', 'task_checklist_items'], load)   // TASK-058
 
   async function toggleComplete(task) {
     const r = task.completed

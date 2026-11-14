@@ -5,6 +5,7 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
 import MailBrowser from '../components/MailBrowser'
 
 export default function Mail() {
@@ -17,6 +18,7 @@ export default function Mail() {
 
   const loadFolders = () => api.get('/v1/mail/folders').then(r => setData(r.data))
   useEffect(() => { loadFolders(); const t = setInterval(loadFolders, 60000); return () => clearInterval(t) }, [])
+  useLiveRefresh(['mail_messages', 'mail_folders'], loadFolders)   // TASK-058 : compteurs a jour tout de suite
 
   async function syncNow() {
     setSyncing(true)

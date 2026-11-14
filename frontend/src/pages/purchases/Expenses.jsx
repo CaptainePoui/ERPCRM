@@ -220,12 +220,12 @@ function PaidBy({ f, set, accounts }) {
     if (v.startsWith('acc:')) { const a = accounts.find(x => x.id === v.slice(4)); set({ ...f, bank_account_id: a.id, paid_through: a.name }) }
     else if (v === 'emp') set({ ...f, bank_account_id: null, paid_through: EMP })
   }
-  const isCard = known && accounts.find(a => a.id === f.bank_account_id)?.account_type === 'credit_card'
+  const isCard = known && ['credit_card', 'reimbursement'].includes(accounts.find(a => a.id === f.bank_account_id)?.account_type)
   return (
     <Field label="Payé par">
       <select value={value} onChange={e => change(e.target.value)}>
         {!value && <option value="">—</option>}
-        {accounts.map(a => <option key={a.id} value={`acc:${a.id}`}>{a.name}{a.account_type === 'credit_card' ? ' (carte de crédit)' : ''}</option>)}
+        {accounts.map(a => <option key={a.id} value={`acc:${a.id}`}>{a.name}{a.account_type === 'credit_card' ? ' (carte de crédit)' : a.account_type === 'reimbursement' ? ' (payé de ma poche)' : ''}</option>)}
         <option value="emp">{EMP}</option>
         {value === 'other' && <option value="other">{f.paid_through}</option>}
       </select>

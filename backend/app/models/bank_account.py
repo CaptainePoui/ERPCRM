@@ -176,3 +176,34 @@ class CardRepaymentAllocation(Base):
     expense_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("expenses.id", ondelete="CASCADE"), index=True)
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class BankDepositSplit(Base):
+    """Depot reparti entre plusieurs clients (TASK-042.22, Philippe 2026-11-13 : « un depot peut porter sur plusieurs
+    clients ; avec la preuve de quel client a paye quoi, on applique la regle normale sur chacun des montants »). Un lot de
+    cartes (Elavon, GBL, Stripe…) verse en un depot les paiements de plusieurs clients. Une part = un encaissement
+    (ClientPayment) de ce client pour ce montant, reparti par la regle de la periode (ou les factures du recu)."""
+    __tablename__ = "bank_deposit_splits"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    bank_transaction_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_transactions.id", ondelete="CASCADE"), nullable=False, index=True)
+    client_payment_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("client_payments.id", ondelete="CASCADE"), nullable=False, index=True)
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    proof: Mapped[str | None] = mapped_column(Text)            # « reçu Elavon INV-… », « historique de paiement », « à la main »
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ClientRefund(Base):
+    """Remboursement a un client par un retrait de la banque (TASK-042.23, Philippe 2026-11-14) : il rembourse soit le
+    credit du client (part non repartie d'un encaissement, ex. Rubi Canada qui avait paye en double), soit un avoir
+    rembourse au lieu d'etre applique (ex. ABC Gestion parasitaire, CN-00208). Annuler l'association le retire."""
+    __tablename__ = "client_refunds"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    bank_transaction_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_transactions.id", ondelete="CASCADE"), nullable=False, index=True)
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False)
+    client_payment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("client_payments.id", ondelete="CASCADE"), index=True)
+    credit_invoice_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id", ondelete="CASCADE"), index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

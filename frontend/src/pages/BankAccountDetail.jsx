@@ -3,6 +3,7 @@ import EntityLink, { InvoiceLinks } from '../components/EntityLink'
 import ZekoProposals from '../components/ZekoProposals'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh, BANK_TABLES } from '../services/live'
 import Autocomplete from '../components/Autocomplete'
 import PaymentModal from '../components/PaymentModal'
 import { useRefs, VendorPicker, CategorySelect, AllocationTable, allocList, allocSum, computeTaxes, TAX_CODES, TAX_MODES } from './purchases/common'
@@ -160,12 +161,57 @@ function Wrap({ embedded, width, children }) {
   )
 }
 
-function MatchModal({ tx, onClose, onDone, embedded }) {
+// TASK-042.22 (2026-11-13) : dépôt de plusieurs clients (lot de cartes de crédit…). Une ligne par client : montant payé ;
+// la proposition de chaque part suit la règle de la période (calculée au serveur) ; OK enregistre tout.
+function SplitRows({ tx, rows, setRows, companies }) {
+  const set = (k, patch) => setRows(rs => rs.map((x, i) => i === k ? { ...x, ...patch } : x))
+  useEffect(() => {
+    rows.forEach((x, k) => {
+      const amt = parseFloat(x.amount)
+      const key = `${x.company?.id}|${amt}`
+      if (!x.company || !(amt > 0) || x.planKey === key) return
+      set(k, { planKey: key, plan: null })
+      api.get(`/v1/bank/transactions/${tx.id}/split-plan`, { params: { company_id: x.company.id, amount: amt } })
+        .then(r => set(k, { plan: r.data })).catch(() => set(k, { plan: { error: true } }))
+    })
+  }, [rows])   // eslint-disable-line
+  const total = Math.round(rows.reduce((t, x) => t + (parseFloat(x.amount) || 0), 0) * 100) / 100
+  const rest = Math.round((tx.amount - total) * 100) / 100
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      {rows.map((x, k) => (
+        <div key={k} style={{ border: '1px solid var(--c-border)', borderRadius: 8, padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div style={{ flex: 1, minWidth: 0 }}><Autocomplete items={companies} value={x.company} onSelect={c => set(k, { company: c })} openOnFocus placeholder="Client..." /></div>
+            <input type="number" step="0.01" min="0" placeholder="Montant" value={x.amount} onChange={e => set(k, { amount: e.target.value })} style={{ width: 110, textAlign: 'right' }} />
+            {rows.length > 1 && <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: '3px 8px' }} onClick={() => setRows(rs => rs.filter((_, i) => i !== k))}>✕</button>}
+          </div>
+          {x.plan && <div style={{ fontSize: 12, color: C.muted }}>
+            {x.plan.error ? 'Proposition impossible' : x.plan.ambiguous ? 'Plusieurs combinaisons de factures possibles : à faire seul pour ce client'
+              : <>→ {(x.plan.allocations || []).map(a => `${a.number} (${fmtMoney(a.amount)})`).join(' + ') || 'aucune facture ouverte'}{x.plan.credit > 0 ? ` · ${fmtMoney(x.plan.credit)} en crédit du client` : ''}</>}
+          </div>}
+        </div>
+      ))}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+        <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => setRows(rs => [...rs, { company: null, amount: rest > 0 ? rest.toFixed(2) : '' }])}>+ Ajouter un client</button>
+        <span style={{ color: rest === 0 ? C.green : C.red }}>Réparti {fmtMoney(total)} sur {fmtMoney(tx.amount)}{rest !== 0 ? ` · ${rest > 0 ? 'reste' : 'trop'} ${fmtMoney(Math.abs(rest))}` : ' · montant exact'}</span>
+      </div>
+    </div>
+  )
+}
+
+// 2026-11-13 (Philippe : « proposer les factures à associer, mais jamais les associer automatiquement quand je clique
+// pour la portion manuelle ») : choisir la compagnie montre ses factures libres et coche une proposition (plus vieilles
+// d'abord) ; rien n'est enregistré avant OK. Intégré à la fiche (embedded) : OK de la fiche fait l'association (onState).
+function MatchModal({ tx, onClose, onDone, embedded, initialCompany, onState }) {
   const companies = useCompanies()
   const [sugg, setSugg] = useState(null)
   const [methods, setMethods] = useState([])
   const [method, setMethod] = useState('')
-  const [company, setCompany] = useState(tx.company_id ? { id: tx.company_id, label: tx.company_name } : null)
+  const startCompany = initialCompany || (tx.company_id ? { id: tx.company_id, label: tx.company_name } : null)
+  const [company, setCompanyRaw] = useState(startCompany)
+  const [touched, setTouched] = useState(!!initialCompany && initialCompany.id !== tx.company_id)   // la personne a changé quelque chose
+  const setCompany = c => { setCompanyRaw(c); setTouched(true) }
   const [invoices, setInvoices] = useState([])
   const [alloc, setAlloc] = useState({})          // invoice_id -> montant (texte)
   const [remember, setRemember] = useState(true)
@@ -178,16 +224,55 @@ function MatchModal({ tx, onClose, onDone, embedded }) {
     api.get(`/v1/bank/transactions/${tx.id}/suggestions`).then(r => { setSugg(r.data); setMethod(r.data.method_code) })
     api.get('/v1/payments/methods').then(r => setMethods(r.data.filter(m => m.is_active && m.code !== 'troc')))   // un troc n'entre pas a la banque
   }, [tx.id])
+  const proposedFor = useRef(null)
+  const preset = useRef(false)          // « Choisir » une suggestion coche ses propres factures
   useEffect(() => {
     setAlloc({})
     if (!company) { setInvoices([]); return }
-    api.get(`/v1/bank/companies/${company.id}/invoices`).then(r => setInvoices(r.data))
+    api.get(`/v1/bank/companies/${company.id}/invoices`).then(r => {
+      setInvoices(r.data)
+      if (proposedFor.current !== company.id && !preset.current) { proposedFor.current = company.id; propose(company.id) }   // proposition, pas une association
+      preset.current = false
+    })
   }, [company?.id])
+  // TASK-042.21 : proposition = règle de la période (la même que l'association automatique, calculée au serveur)
+  const [planNote, setPlanNote] = useState('')
+  async function propose(cid) {
+    setPlanNote('')
+    try {
+      const p = (await api.get(`/v1/bank/transactions/${tx.id}/period-plan`, { params: { company_id: cid } })).data
+      if (p.ambiguous) { setAlloc({}); setPlanNote('Plusieurs combinaisons exactes possibles : coche les factures payées.'); return }
+      setAlloc(Object.fromEntries((p.allocations || []).map(a => [a.invoice_id, a.amount.toFixed(2)])))
+      if (p.credit > 0) setPlanNote(`${fmtMoney(p.credit)} iront en crédit du client.`)
+    } catch { setAlloc({}) }
+  }
 
   const allocated = Object.values(alloc).reduce((s, v) => s + (parseFloat(v) || 0), 0)
   const remaining = Math.round((tx.amount - allocated) * 100) / 100
+  // TASK-042.22 : répartition entre plusieurs clients
+  const [splitMode, setSplitMode] = useState(false)
+  const [rows, setRows] = useState([{ company: null, amount: '' }, { company: null, amount: '' }])
+  const splitTotal = Math.round(rows.reduce((t, x) => t + (parseFloat(x.amount) || 0), 0) * 100) / 100
+  const splitReady = splitMode && rows.length > 0 && rows.every(x => x.company && parseFloat(x.amount) > 0 && x.plan && !x.plan.ambiguous && !x.plan.error)
+    && splitTotal === Math.round(tx.amount * 100) / 100
+  async function submitSplit() {
+    setSaving(true); setError(null)
+    try {
+      await api.post(`/v1/bank/transactions/${tx.id}/match-split`, { method_code: method,
+        parts: rows.map(x => ({ company_id: x.company.id, amount: parseFloat(x.amount), proof: 'à la main' })) })
+      await onDone()
+      return true
+    } catch (e) { setError(errText(e)); return false } finally { setSaving(false) }
+  }
+  // Fiche de la transaction : son OK associe ce qui est coché ici ; son Fermer avertit si quelque chose a été changé
+  useEffect(() => {
+    onState?.(splitMode
+      ? { dirty: true, split: true, splitReady, submit: submitSplit }
+      : { dirty: touched, company, allocated, remaining, submit: () => submit(mainBody()) })
+  }, [touched, company?.id, alloc, method, remember, splitMode, rows])   // eslint-disable-line
 
   function toggleInvoice(inv) {
+    setTouched(true)
     setAlloc(a => {
       const n = { ...a }
       if (n[inv.id] !== undefined) { delete n[inv.id]; return n }
@@ -199,6 +284,7 @@ function MatchModal({ tx, onClose, onDone, embedded }) {
 
   function pickInvoices(list) {
     const c = { id: list[0].company_id, label: list[0].company_name }
+    preset.current = c.id !== company?.id
     setCompany(c)
     // les factures de la compagnie se chargent, puis on coche celles proposees
     api.get(`/v1/bank/companies/${c.id}/invoices`).then(r => {
@@ -209,38 +295,17 @@ function MatchModal({ tx, onClose, onDone, embedded }) {
     })
   }
 
-  // Regle de Philippe : le depot paie les plus vieilles factures ouvertes du client, dans l'ordre
-  // (la derniere peut etre payee en partie). 2026-10-08 : d'abord les factures qui n'ont encore rien recu, puis
-  // les plus vieux restes des factures deja payees en partie (« sa facture et 3 retards »), troc compris ; un depot
-  // egal au reste d'une seule facture va sur ce reste. Meme ordre que l'association automatique (bank_matching.best_exact) :
-  // les plus vieilles factures qui n'ont rien recu au complet, puis les restes, puis une partie de la facture suivante ;
-  // ce qui depasse tout ce que le client doit reste en credit dans son dossier.
-  function oldestFirst() {
-    const cents = v => Math.round(v * 100)
-    const byDate = (a, b) => a.issue_date.localeCompare(b.issue_date) || a.number.localeCompare(b.number)
-    const fresh = invoices.filter(i => i.balance > 0 && !(i.paid > 0)).sort(byDate)
-    const rests = invoices.filter(i => i.balance > 0 && i.paid > 0).sort(byDate)
-    const exact = rests.filter(i => cents(i.balance) === cents(tx.amount))
-    if (exact.length === 1 && !fresh.some(i => cents(i.balance) === cents(tx.amount))) { setAlloc({ [exact[0].id]: exact[0].balance.toFixed(2) }); return }
-    const n = {}; let left = tx.amount
-    const take = (i, v) => { n[i.id] = v.toFixed(2); left = Math.round((left - v) * 100) / 100 }
-    const full = []
-    for (const i of fresh) { if (cents(i.balance) > cents(left)) break; full.push(i) }
-    if (!full.length && fresh.length) { take(fresh[0], left); setAlloc(n); return }   // ne couvre aucune facture au complet
-    full.forEach(i => take(i, i.balance))
-    rests.forEach(i => { if (left > 0.004) take(i, Math.min(i.balance, left)) })
-    const next = fresh[full.length]
-    if (left > 0.004 && next) take(next, Math.min(next.balance, left))
-    setAlloc(n)
-  }
-
+  // TASK-042.21 (2026-11-13) : la proposition suit la règle de la période (bank_matching.period_plan), plus « plus vieilles d'abord ».
+  function oldestFirst() { setTouched(true); propose(company.id) }
   async function submit(body) {
     setSaving(true); setError(null)
     try {
       await api.post(`/v1/bank/transactions/${tx.id}/match`, { remember_payee: remember, ...body })
       await onDone()
-    } catch (e) { setError(errText(e)) } finally { setSaving(false) }
+      return true
+    } catch (e) { setError(errText(e)); return false } finally { setSaving(false) }
   }
+  const mainBody = () => ({ method_code: method, company_id: company.id, allocations: Object.entries(alloc).map(([invoice_id, v]) => ({ invoice_id, amount: parseFloat(v) || 0 })).filter(a => a.amount > 0) })
 
   // TASK-005.24 : le depot paie une facture de l'ancien logiciel dont le document est perdu (pas de credit)
   async function submitLost() {
@@ -291,15 +356,20 @@ function MatchModal({ tx, onClose, onDone, embedded }) {
         ))}
 
         {/* Mode 2 : compagnie puis factures */}
-        <div style={{ fontWeight: 600, fontSize: 14, marginTop: 6 }}>Ou choisir la compagnie</div>
-        <Autocomplete items={companies} value={company} onSelect={setCompany} openOnFocus placeholder="Rechercher une compagnie..." />
-        {company && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6, gap: 8 }}>
+          <div style={{ fontWeight: 600, fontSize: 14 }}>{splitMode ? 'Répartir entre plusieurs clients' : 'Ou choisir la compagnie'}</div>
+          <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => setSplitMode(m => !m)}
+            title="Lot de cartes de crédit ou dépôt qui regroupe les paiements de plusieurs clients">{splitMode ? 'Un seul client' : 'Plusieurs clients'}</button>
+        </div>
+        {splitMode && <SplitRows tx={tx} rows={rows} setRows={setRows} companies={companies} />}
+        {!splitMode && <Autocomplete items={companies} value={company} onSelect={setCompany} openOnFocus placeholder="Rechercher une compagnie..." />}
+        {!splitMode && company && (
           <div style={box}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
               <label style={{ fontSize: 12, color: C.muted, display: 'flex', gap: 6, alignItems: 'center' }}>
                 <input type="checkbox" checked={showPaid} onChange={e => setShowPaid(e.target.checked)} /> Afficher aussi les factures payées
               </label>
-              <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }} disabled={!invoices.some(i => i.balance > 0)} onClick={oldestFirst}>Appliquer aux plus vieilles factures d'abord</button>
+              <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }} disabled={!invoices.some(i => i.balance > 0)} onClick={oldestFirst} title="La facture de la période du dépôt (14 jours de retard acceptés), plusieurs mois payés d'un coup, le surplus aux plus vieilles">Appliquer la règle de la période</button>
             </div>
             <div style={{ maxHeight: 260, overflowY: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
@@ -313,7 +383,7 @@ function MatchModal({ tx, onClose, onDone, embedded }) {
                       <td style={{ padding: 4, textAlign: 'right', whiteSpace: 'nowrap' }}>{fmtMoney(i.total)}</td>
                       <td style={{ padding: 4, textAlign: 'right', whiteSpace: 'nowrap' }}>solde {fmtMoney(i.balance)}</td>
                       <td style={{ padding: 4, width: 100 }}>
-                        {alloc[i.id] !== undefined && <input type="number" step="0.01" value={alloc[i.id]} onChange={e => setAlloc(a => ({ ...a, [i.id]: e.target.value }))} style={{ width: 90, textAlign: 'right' }} />}
+                        {alloc[i.id] !== undefined && <input type="number" step="0.01" value={alloc[i.id]} onChange={e => { setTouched(true); setAlloc(a => ({ ...a, [i.id]: e.target.value })) }} style={{ width: 90, textAlign: 'right' }} />}
                       </td>
                     </tr>
                   ))}
@@ -322,7 +392,7 @@ function MatchModal({ tx, onClose, onDone, embedded }) {
               </table>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginTop: 8 }}>
-              <span>Réparti : <strong>{fmtMoney(allocated)}</strong> sur {fmtMoney(tx.amount)}</span>
+              <span>Réparti : <strong>{fmtMoney(allocated)}</strong> sur {fmtMoney(tx.amount)}{planNote && <span style={{ color: C.muted }}> · {planNote}</span>}</span>
               <span style={{ color: remaining < 0 ? C.red : remaining > 0 ? '#D97706' : C.green }}>
                 {remaining < 0 ? 'Dépasse le dépôt' : remaining > 0 ? `Reste ${fmtMoney(remaining)} non réparti (crédit du client)` : 'Montant exact'}
               </span>
@@ -330,7 +400,7 @@ function MatchModal({ tx, onClose, onDone, embedded }) {
           </div>
         )}
 
-        {company && allocated === 0 && (
+        {!splitMode && company && allocated === 0 && (
           <div style={{ ...box, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ fontSize: 13, flex: '1 1 300px' }}>
               <strong>Facture perdue (ancien logiciel)</strong>
@@ -353,13 +423,14 @@ function MatchModal({ tx, onClose, onDone, embedded }) {
           )}
         </div>
         {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
-        <div className="modal-actions">
-          {!embedded && <button className="btn-secondary" onClick={onClose}>Annuler</button>}
-          <button className="btn-primary" disabled={saving || !company || remaining < 0}
-            onClick={() => submit({ method_code: method, company_id: company.id, allocations: Object.entries(alloc).map(([invoice_id, v]) => ({ invoice_id, amount: parseFloat(v) || 0 })).filter(a => a.amount > 0) })}>
-            {saving ? '...' : allocated > 0 ? 'Associer' : 'Mettre en crédit du client'}
-          </button>
-        </div>
+        {!embedded && <div className="modal-actions">
+          <button className="btn-secondary" onClick={onClose}>Annuler</button>
+          {splitMode
+            ? <button className="btn-primary" disabled={saving || !splitReady} onClick={submitSplit}>{saving ? '...' : 'Répartir'}</button>
+            : <button className="btn-primary" disabled={saving || !company || remaining < 0} onClick={() => submit(mainBody())}>
+              {saving ? '...' : allocated > 0 ? 'Associer' : 'Mettre en crédit du client'}
+            </button>}
+        </div>}
     </Wrap>
   )
 }
@@ -553,6 +624,10 @@ function GovernmentLines({ tx, initialKind, onDone }) {
   const [part, setPart] = useState('both')
   const [error, setError] = useState(null)
   const [saving, setSaving] = useState(false)
+  // TASK-043.8 : part gardee en credit au dossier par le gouvernement (depot : credit rembourse)
+  const [dossiers, setDossiers] = useState([])
+  const [credits, setCredits] = useState({})        // { 'kind|part': montant }
+  useEffect(() => { api.get('/v1/taxes/government/credits').then(r => setDossiers(r.data)).catch(() => setDossiers([])) }, [])
   useEffect(() => {
     if (periods[kind]) return
     api.get('/v1/taxes/government/periods', { params: { kind } }).then(r => setPeriods(ps => ({ ...ps, [kind]: r.data }))).catch(e => setError(errText(e)))
@@ -569,7 +644,8 @@ function GovernmentLines({ tx, initialKind, onDone }) {
   }
   const cols = tpsTvq ? (part === 'tps' ? ['tps'] : part === 'tvq' ? ['tvq'] : ['tps', 'tvq']) : ['amount']
   const lineSum = v => r2(v.tps) + r2(v.tvq) + r2(v.amount) + r2(v.penalty)
-  const total = r2(Object.values(vals).reduce((s, v) => s + lineSum(v), 0))
+  const creditSum = r2(Object.values(credits).reduce((s, v) => s + r2(v), 0))
+  const total = r2(Object.values(vals).reduce((s, v) => s + lineSum(v), 0) + creditSum)
   const gap = r2(amount - total)
   const kindLabel = k => (GOV_KINDS.find(([v]) => v === k) || [k, k])[1]
   const others = Object.values(vals).filter(v => v.kind !== kind && lineSum(v))
@@ -594,7 +670,8 @@ function GovernmentLines({ tx, initialKind, onDone }) {
     setSaving(true); setError(null)
     const lines = Object.values(vals).filter(v => lineSum(v)).map(v => ({ kind: v.kind, period_start: v.start, period_end: v.end,
       tps: r2(v.tps), tvq: r2(v.tvq), amount: r2(v.amount), penalty: r2(v.penalty) }))
-    try { await api.post(`/v1/bank/transactions/${tx.id}/match-government`, { kind: lines[0]?.kind || kind, period_start: lines[0]?.period_start, period_end: lines[0]?.period_end, lines }); await onDone() }
+    const cr = Object.entries(credits).filter(([, v]) => r2(v)).map(([k, v]) => { const [ck, cp] = k.split('|'); return { kind: ck, part: cp || null, amount: r2(v) } })
+    try { await api.post(`/v1/bank/transactions/${tx.id}/match-government`, { kind: lines[0]?.kind || kind, period_start: lines[0]?.period_start, period_end: lines[0]?.period_end, lines, credits: cr }); await onDone() }
     catch (e) { setError(errText(e)); setSaving(false) }
   }
   const label = { tps: 'TPS', tvq: 'TVQ', amount: 'Montant' }
@@ -624,11 +701,54 @@ function GovernmentLines({ tx, initialKind, onDone }) {
             </tr>))}</tbody>
         </table>
       </div>
-      <div style={{ fontSize: 13 }}>{refund ? 'Dépôt' : 'Retrait'} <strong>{fmtMoney(amount)}</strong> · lignes {fmtMoney(total)} · {gap === 0
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
+        <span style={{ color: C.muted }}>{refund ? 'Crédit au dossier remboursé :' : 'Gardé en crédit au dossier :'}</span>
+        {dossiers.map(d => { const k = `${d.kind}|${d.part || ''}`; return (
+          <label key={k} style={{ display: 'flex', gap: 4, alignItems: 'center' }} title={`Solde actuel ${fmtMoney(d.balance)}`}>
+            {d.label}{refund && ` (${fmtMoney(d.balance)})`}
+            <input type="number" step="0.01" min="0" value={credits[k] ?? ''} style={{ width: 80 }} onChange={e => setCredits({ ...credits, [k]: e.target.value })} />
+          </label>) })}
+      </div>
+      <div style={{ fontSize: 13 }}>{refund ? 'Dépôt' : 'Retrait'} <strong>{fmtMoney(amount)}</strong> · lignes {fmtMoney(total)}{creditSum ? ` (dont crédit ${fmtMoney(creditSum)})` : ''} · {gap === 0
         ? <strong style={{ color: C.green }}>tout est réparti</strong>
         : <strong style={{ color: C.red }}>{gap > 0 ? `reste ${fmtMoney(gap)} à répartir` : `${fmtMoney(-gap)} de trop`}</strong>}</div>
       {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
       <div style={{ textAlign: 'right' }}><button className="btn-primary" disabled={gap !== 0 || total === 0 || saving} onClick={link}>{refund ? 'Rattacher le remboursement' : 'Rattacher le versement'}</button></div>
+    </div>
+  )
+}
+
+// TASK-042.23 (2026-11-14) : un retrait qui rembourse un client -- ses avoirs non appliqués, puis son crédit (argent reçu en trop)
+function ClientRefundBox({ tx, onDone }) {
+  const companies = useCompanies()
+  const [company, setCompany] = useState(null)
+  const [info, setInfo] = useState(null)
+  const [error, setError] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const amount = r2(-tx.amount)
+  useEffect(() => {
+    setInfo(null)
+    if (company) api.get(`/v1/bank/companies/${company.id}/refundable`).then(r => setInfo(r.data)).catch(e => setError(errText(e)))
+  }, [company?.id])
+  async function save() {
+    setSaving(true); setError(null)
+    try { await api.post(`/v1/bank/transactions/${tx.id}/client-refund`, { company_id: company.id }); await onDone() }
+    catch (e) { setError(errText(e)); setSaving(false) }
+  }
+  const ok = info && info.total + 0.004 >= amount
+  return (
+    <div style={{ border: '1px solid var(--c-border)', borderRadius: 8, padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div style={{ fontWeight: 600, fontSize: 14 }}>Remboursement à un client</div>
+      <div style={{ fontSize: 12, color: C.muted }}>Le retrait rembourse un client : ses avoirs non appliqués d'abord, puis son crédit (argent reçu en trop).</div>
+      <Autocomplete items={companies} value={company} onSelect={setCompany} openOnFocus placeholder="Client remboursé..." />
+      {info && <div style={{ fontSize: 13 }}>
+        Remboursable : <strong>{fmtMoney(info.total)}</strong>
+        {info.avoirs.length > 0 && <> · avoirs {info.avoirs.map(a => `${a.number} (${fmtMoney(a.remaining)})`).join(', ')}</>}
+        {info.credit > 0 && <> · crédit {fmtMoney(info.credit)}</>}
+        {!ok && <span style={{ color: C.red }}> — moins que le retrait ({fmtMoney(amount)})</span>}
+      </div>}
+      {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
+      <div style={{ textAlign: 'right' }}><button className="btn-primary" disabled={!ok || saving} onClick={save}>{saving ? '...' : 'Rembourser'}</button></div>
     </div>
   )
 }
@@ -789,6 +909,7 @@ function WithdrawalModal({ tx, onClose, onDone, embedded }) {
             <input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} /> Retenir ce bénéficiaire pour ce fournisseur (prochains relevés)
           </label>}
         {error && <div style={{ color: C.red, fontSize: 13 }}>{error}</div>}
+        <ClientRefundBox tx={tx} onDone={onDone} />
         {!embedded && <div className="modal-actions"><button className="btn-secondary" onClick={onClose}>Fermer</button></div>}
     </Wrap>
   )
@@ -819,7 +940,18 @@ function TransactionModal({ txId, onClose, onChanged }) {
   const [govRefund, setGovRefund] = useState(null)   // depot : paiement d'un client ou remboursement du gouvernement
   const [error, setError] = useState(null)
   const [pay, setPay] = useState(null)          // TASK-005.24 : fiche du paiement lie (cheques)
-  const load = async () => setD((await api.get(`/v1/bank/transactions/${txId}/detail`)).data)
+  // 2026-11-13 (Philippe : « fermer ce n'est pas un OK, ce n'est pas un sauvegarder ») : rien de ce qui est choisi dans la
+  // fenêtre ne s'enregistre ni ne s'associe tout seul. OK confirme (associe ce qui est coché) ; Fermer annule, avec un
+  // avertissement s'il y a quelque chose à perdre ; les boutons nommés (Lier, Exclure, Annuler l'association…) agissent tout de suite.
+  const matchRef = useRef(null)                 // état du formulaire « Paiement d'un client » (MatchModal)
+  const origRef = useRef(null)                  // fournisseur à l'ouverture (remis si on ferme sans OK)
+  const [vendorTouched, setVendorTouched] = useState(false)
+  const [pendingCompany, setPendingCompany] = useState(null)   // proposition de Zéko acceptée : remplit le formulaire, n'associe pas
+  const load = async () => {
+    const x = (await api.get(`/v1/bank/transactions/${txId}/detail`)).data
+    if (!origRef.current) origRef.current = { vendor_id: x.vendor_id, vendor_source: x.vendor_source }
+    setD(x)
+  }
   useEffect(() => { load() }, [txId])
   async function run(fn) {
     setError(null)
@@ -828,6 +960,40 @@ function TransactionModal({ txId, onClose, onChanged }) {
   if (!d) return <div className="modal-overlay"><div className="modal-box"><div className="loading">Chargement...</div></div></div>
   const deposit = d.amount > 0
   const refundMode = govRefund ?? /REVENU QUEBEC|ARC -|RECEIVER GENERAL|RECEVEUR/i.test(`${d.payee || ''} ${d.description || ''}`)
+  const open = d.status === 'unclassified'
+  const formState = () => (open && deposit && !refundMode ? matchRef.current : null)   // lu au clic (le formulaire le met à jour)
+  async function ok() {
+    const ms = formState()
+    setError(null)
+    try {
+      if (ms?.split) {                                    // TASK-042.22 : dépôt de plusieurs clients
+        if (!ms.splitReady) { setError('Chaque client doit avoir un montant et une proposition, et le total doit faire le dépôt'); return }
+        if (!await ms.submit()) return
+      } else if (ms?.company) {                           // associe ce qui est affiché (factures cochées)
+        if (ms.remaining < 0) { setError('Plus réparti que le dépôt : corrige les montants'); return }
+        if (ms.allocated === 0 && await askChoice('Aucune facture cochée : mettre tout le dépôt en crédit du client ?',
+          [['back', 'Revenir'], ['credit', 'Mettre en crédit du client']]) !== 'credit') return
+        if (!await ms.submit()) return
+      } else if (open && vendorTouched) {                 // fournisseur choisi : retenu pour ce bénéficiaire
+        await api.put(`/v1/bank/transactions/${d.id}/vendor`, { vendor_id: d.vendor_id, remember: true, auto_match: false })
+        await onChanged()
+      }
+      onClose()
+    } catch (e) { setError(errText(e)) }
+  }
+  async function close() {
+    const ms = formState()
+    const dirty = open && (vendorTouched || ms?.dirty || pendingCompany)
+    if (dirty && await askChoice('Attention : ce que tu as fait dans cette fenêtre va être annulé.', [['back', 'Revenir'], ['ok', 'Annuler et fermer']]) !== 'ok') return
+    try {
+      if (open && vendorTouched) {                        // remet le fournisseur comme à l'ouverture
+        const o = origRef.current
+        await api.put(`/v1/bank/transactions/${d.id}/vendor`, { vendor_id: o.vendor_id, remember: false, auto_match: false, restore_source: o.vendor_source || '' })
+        await onChanged()
+      }
+    } catch (e) { setError(errText(e)); return }
+    onClose()
+  }
   const row = (label, value) => value ? <div style={{ display: 'flex', gap: 12, fontSize: 13, padding: '3px 0' }}><span style={{ color: C.muted, minWidth: 150 }}>{label}</span><span>{value}</span></div> : null
   const statusLabel = d.status === 'matched' ? `Associée${d.auto_matched ? ' automatiquement (correspondance sûre)' : ''}` : d.status === 'excluded' ? 'Exclue' : 'Non classée'
   const box = { border: `1px solid ${C.border}`, borderRadius: 8, padding: 12 }
@@ -855,20 +1021,22 @@ function TransactionModal({ txId, onClose, onChanged }) {
               </div>}
               {!d.company_id && d.ai_status === 'done' && d.ai_company_id && (
                 <div style={{ fontSize: 13, color: '#6D28D9', marginBottom: 6 }}>IA propose : <strong><EntityLink kind="company" id={d.ai_company_id}>{d.ai_company_name}</EntityLink></strong> ({d.ai_confidence} %){d.ai_note ? ` — ${d.ai_note}` : ''}
-                  <button className="btn-primary" style={{ padding: '2px 10px', fontSize: 12, marginLeft: 8 }} onClick={() => run(() => api.put(`/v1/bank/transactions/${d.id}/company`, { company_id: d.ai_company_id, remember: true }))}>Accepter</button></div>
+                  <button className="btn-primary" style={{ padding: '2px 10px', fontSize: 12, marginLeft: 8 }} title="Remplit le client ci-dessous avec ses factures proposées ; OK pour associer"
+                    onClick={() => setPendingCompany({ id: d.ai_company_id, label: d.ai_company_name })}>Accepter</button></div>
               )}
-              {d.status !== 'matched' && <Autocomplete items={companies} value={d.company_id ? { id: d.company_id, label: d.company_name } : null}
-                onSelect={c => c && run(() => api.put(`/v1/bank/transactions/${d.id}/company`, { company_id: c.id, remember: true }))} openOnFocus placeholder="Changer le client (retenu pour ce bénéficiaire)..." />}
+              {d.status === 'excluded' && <Autocomplete items={companies} value={d.company_id ? { id: d.company_id, label: d.company_name } : null}
+                onSelect={c => c && run(() => api.put(`/v1/bank/transactions/${d.id}/company`, { company_id: c.id, remember: true, auto_match: false }))} openOnFocus placeholder="Changer le client (retenu pour ce bénéficiaire)..." />}
+              {d.status === 'unclassified' && <div style={{ fontSize: 12, color: C.muted }}>Choisis le client plus bas : ses factures libres s'affichent, cochées selon la proposition ; OK pour associer.</div>}
             </>
           ) : (
             <>
               {d.vendor_name && <div style={{ fontSize: 13, marginBottom: 6 }}>→ <strong>{d.vendor_name}</strong>{d.vendor_source === 'rule' ? ' (reconnu par une règle)' : d.vendor_source === 'name' ? ' (probable, d\'après le nom)' : ''}
                 {d.status === 'unclassified' && d.vendor_source === 'name' && (
                   <button className="btn-primary" style={{ padding: '2px 10px', fontSize: 12, marginLeft: 8 }} title="Crée la règle « bénéficiaire → fournisseur » pour les prochains relevés et associe si c'est sûr"
-                    onClick={() => run(() => api.put(`/v1/bank/transactions/${d.id}/vendor`, { vendor_id: d.vendor_id, remember: true }))}>Accepter</button>
+                    onClick={() => run(async () => { await api.put(`/v1/bank/transactions/${d.id}/vendor`, { vendor_id: d.vendor_id, remember: false, auto_match: false }); setVendorTouched(true) })}>Accepter</button>
                 )}</div>}
               {d.status !== 'matched' && <VendorPicker label="Changer le fournisseur (retenu pour ce bénéficiaire)" vendors={refs.vendors} value={d.vendor_source === 'name' ? null : d.vendor_id} onCreated={refs.reload}
-                onChange={vid => vid && run(() => api.put(`/v1/bank/transactions/${d.id}/vendor`, { vendor_id: vid, remember: true }))} />}
+                onChange={vid => vid && run(async () => { await api.put(`/v1/bank/transactions/${d.id}/vendor`, { vendor_id: vid, remember: false, auto_match: false }); setVendorTouched(true) })} />}
             </>
           )}
         </div>
@@ -880,13 +1048,20 @@ function TransactionModal({ txId, onClose, onChanged }) {
               <button className="btn-secondary" style={{ fontSize: 12, padding: '3px 10px', color: C.red }} onClick={async () => await askConfirm("Annuler cette association ?") && run(() => api.post(`/v1/bank/transactions/${d.id}/unmatch`))}>Annuler l'association</button>
             </div>
             <div style={{ fontSize: 13, marginTop: 6 }}>
+              {d.linked.kind === 'split' && <>Dépôt réparti entre {d.linked.parts.length} clients{d.linked.parts.map(p => (
+                <div key={p.payment_id} style={{ marginTop: 4 }}>• <EntityLink kind="company" id={p.company_id}>{p.company}</EntityLink> : {fmtMoney(p.amount)}{p.proof ? <span style={{ color: C.muted }}> (preuve : {p.proof})</span> : ''}
+                  {p.items.map(i => <div key={i.id} style={{ color: C.muted, marginLeft: 14 }}>{i.number} du {fmtD(i.date)} : {fmtMoney(i.amount)}</div>)}
+                  {p.credit > 0.004 && <div style={{ color: C.muted, marginLeft: 14 }}>{fmtMoney(p.credit)} en crédit du client</div>}</div>))}</>}
               {d.linked.kind === 'client_payment' && <>Encaissement {d.linked.method} du {fmtD(d.linked.received_at)} · {fmtMoney(d.linked.amount)}{d.linked.created_by_link ? ' (créé par l\'association)' : ''}
                 {d.linked.lost_invoice && <> · <strong>Facture perdue (ancien logiciel){d.linked.lost_invoice_number ? ` #${d.linked.lost_invoice_number}` : ''}</strong></>}
                 <button className="btn-secondary" style={{ fontSize: 12, padding: '2px 10px', marginLeft: 8 }} onClick={() => setPay(d.linked.payment_id)}>Paiement et chèques</button></>}
               {d.linked.kind === 'expense' && <>Dépense du {fmtD(d.linked.date)} · {d.linked.category || 'sans compte'}{d.linked.vendor ? ` · ${d.linked.vendor}` : ''} · {fmtMoney(d.linked.amount)} (TPS {fmtMoney(d.linked.tps)}, TVQ {fmtMoney(d.linked.tvq)}){d.linked.created_by_link ? ' — créée par l\'association' : ''}</>}
+              {d.linked.kind === 'client_refund' && <>Remboursement au client <EntityLink kind="company" id={d.linked.company_id}>{d.linked.company}</EntityLink> · {fmtMoney(d.linked.amount)}
+                {d.linked.items.map((i, k) => <div key={k} style={{ color: C.muted }}>• {i.what} : {fmtMoney(i.amount)}</div>)}</>}
               {d.linked.kind === 'vendor_payment' && <>Paiement fournisseur du {fmtD(d.linked.date)} · {d.linked.payee} · {fmtMoney(d.linked.amount)}</>}
               {d.linked.kind === 'government' && <>{deposit ? 'Remboursement' : 'Versement'} — {d.linked.type}, période du {fmtD(d.linked.period_start)} au {fmtD(d.linked.period_end)} · {deposit ? 'montant' : 'paie le dû'} {fmtMoney(deposit ? -d.linked.applied : d.linked.applied)}{d.linked.tps || d.linked.tvq ? ` (TPS ${fmtMoney(d.linked.tps)}, TVQ ${fmtMoney(d.linked.tvq)})` : ''}{d.linked.penalty > 0 && <strong style={{ color: C.red }}> · pénalités et intérêts {fmtMoney(d.linked.penalty)}</strong>}
-                {(d.linked.lines || []).map(l => <div key={`${l.kind}${l.period_start}${l.period_end}`} style={{ color: C.muted }}>• {l.kind} — {fmtD(l.period_start)} au {fmtD(l.period_end)} : {l.tps ? `TPS ${fmtMoney(l.tps)} ` : ''}{l.tvq ? `TVQ ${fmtMoney(l.tvq)} ` : ''}{l.amount ? `${fmtMoney(l.amount)} ` : ''}{l.penalty ? `· pénalités et intérêts ${fmtMoney(l.penalty)}` : ''}</div>)}</>}
+                {(d.linked.lines || []).map(l => <div key={`${l.kind}${l.period_start}${l.period_end}`} style={{ color: C.muted }}>• {l.kind} — {fmtD(l.period_start)} au {fmtD(l.period_end)} : {l.tps ? `TPS ${fmtMoney(l.tps)} ` : ''}{l.tvq ? `TVQ ${fmtMoney(l.tvq)} ` : ''}{l.amount ? `${fmtMoney(l.amount)} ` : ''}{l.penalty ? `· pénalités et intérêts ${fmtMoney(l.penalty)}` : ''}</div>)}
+                {(d.linked.credits || []).map(c => <div key={c.dossier} style={{ color: C.muted }}>• {deposit ? 'Crédit remboursé' : 'Crédit au dossier'} {c.dossier} : {fmtMoney(c.amount)}</div>)}</>}
               {(d.linked.items || []).map(i => <div key={i.id} style={{ color: C.muted }}>• {i.number || 'facture'} du {fmtD(i.date)}{i.vendor ? ` · ${i.vendor}` : ''} : {fmtMoney(i.amount)}{i.total != null && Math.abs(i.total - i.amount) > 0.004 ? ` payés ici, sur une facture de ${fmtMoney(i.total)}` : ''}</div>)}
             </div>
           </div>
@@ -902,7 +1077,8 @@ function TransactionModal({ txId, onClose, onChanged }) {
             {deposit && refundMode
               ? <GovernmentForm tx={d} onDone={async () => { await load(); await onChanged() }} />
               : deposit
-              ? <MatchModal key={d.company_id || 'none'} tx={d} embedded onClose={onClose} onDone={async () => { await load(); await onChanged() }} />
+              ? <MatchModal key={pendingCompany?.id || d.company_id || 'none'} tx={d} embedded initialCompany={pendingCompany} onState={st => { matchRef.current = st }}
+                  onClose={onClose} onDone={async () => { await load(); await onChanged() }} />
               : <WithdrawalModal key={d.vendor_id || 'none'} tx={d} embedded onClose={onClose} onDone={async () => { await load(); await onChanged() }} />}
           </div>
         )}
@@ -912,7 +1088,8 @@ function TransactionModal({ txId, onClose, onChanged }) {
         <div className="modal-actions">
           {d.status === 'unclassified' && <button className="btn-secondary" onClick={() => run(() => api.post('/v1/bank/transactions/bulk', { ids: [d.id], action: 'exclude' }))}>Exclure (pas une transaction d'affaires)</button>}
           {d.status === 'excluded' && <button className="btn-secondary" onClick={() => run(() => api.post('/v1/bank/transactions/bulk', { ids: [d.id], action: 'restore' }))}>Restaurer</button>}
-          <button className="btn-primary" onClick={onClose}>Fermer</button>
+          <button className="btn-secondary" onClick={close}>Fermer</button>
+          <button className="btn-primary" onClick={ok}>OK</button>
         </div>
       </div>
     </div>
@@ -1216,6 +1393,7 @@ export default function BankAccountDetail() {
     setLoading(false)
   }
   useEffect(() => { load() }, [id])
+  useLiveRefresh(BANK_TABLES, load)          // TASK-058 : transactions importees ou associees par le serveur
   // Tant que l'IA locale a des depots en file, la page se met a jour toute seule (decompte)
   const aiPending = transactions.some(t => t.ai_status === 'pending')
   useEffect(() => {
@@ -1227,7 +1405,7 @@ export default function BankAccountDetail() {
   if (loading) return <div className="page"><div className="loading">Chargement...</div></div>
   const account = accounts.find(a => a.id === id)
   if (!account) return <div className="page"><div className="loading">Compte introuvable.</div></div>
-  if (account.account_type === 'credit_card') return <>      {/* TASK-044.10 : compte de la carte de credit */}
+  if (['credit_card', 'reimbursement'].includes(account.account_type)) return <>      {/* TASK-044.10 : compte de la carte de credit */}
     <CardAccount account={account} accounts={accounts.filter(a => a.is_active || a.id === id)} onEdit={() => setEditing(true)} />
     {editing && <AccountModal initial={account} isNew={false} onClose={() => setEditing(false)} onSaved={async () => { setEditing(false); await load() }} />}
   </>

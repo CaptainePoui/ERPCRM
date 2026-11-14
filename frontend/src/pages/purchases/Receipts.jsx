@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../../services/api'
+import { useLiveRefresh } from '../../services/live'
 import { C, EMPTY, fmtMoney, fmtD, th, thR, td, tdR, headRow, Card, Modal, Field, VendorPicker, CategorySelect, useRefs, errText } from './common'
 import { askConfirm, showAlert } from '../../components/Dialog'
 
@@ -193,6 +194,7 @@ export function ReceiptDrop({ onExpenseCreated }) {
   const inputRef = useRef()
   const load = () => api.get('/v1/purchases/receipts').then(r => setDocs(r.data))
   useEffect(() => { load() }, [])
+  useLiveRefresh(['receipt_documents', 'expenses'], load)   // TASK-058 : reçu lu, déposé par Zéko ou par courriel
   const working = docs.some(d => ['pending', 'reading', 'analyzing'].includes(d.status))
   useEffect(() => {
     if (!working) return

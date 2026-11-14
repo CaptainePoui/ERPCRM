@@ -3,6 +3,7 @@ import { useBack } from '../components/navTrail'
 import MailBrowser from '../components/MailBrowser'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
 import { createChecked } from '../utils/duplicates'
 import NewTicketModal from '../components/NewTicketModal'
 import NewInvoiceModal from '../components/NewInvoiceModal'
@@ -408,6 +409,9 @@ export default function ContactDetail({ isNew }) {
     api.get('/v1/ref/statuses', { params: { for: 'contacts' } }).then(r => setStatuses(r.data))   // TASK-002.14
     if (!isNew) load()
   }, [id, isNew])
+  // TASK-058 : fiche changee sur le serveur (carte d'affaires lue par Zeko, courriel, autre poste) -> relue sans « Chargement… »
+  useLiveRefresh(isNew ? [] : ['contacts', 'entities', 'contact_companies', 'contact_company_functions', 'addresses', 'communication_channels', 'entity_statuses'],
+    () => { load(true); loadTabs() })
 
   // Statut en direct (registered/call_state) pousse toutes les 5s -- pas de vrai
   // push serveur (WebSocket) en place, mais un poll cible sur ce seul endpoint
@@ -422,8 +426,8 @@ export default function ContactDetail({ isNew }) {
   // Relire la fiche sans l'écran de chargement (spécialisations changées, TASK-002.18)
   async function reloadQuiet() { const r = await api.get(`/v1/contacts/${id}`); setContact(r.data) }
 
-  async function load() {
-    setLoading(true)
+  async function load(silent) {
+    if (!silent) setLoading(true)
     const r = await api.get(`/v1/contacts/${id}`)
     setContact(r.data)
     setLoading(false)

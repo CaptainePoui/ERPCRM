@@ -3,6 +3,7 @@ import { useBack } from '../components/navTrail'
 import EntityLink from '../components/EntityLink'
 import { useParams, useNavigate } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
 import NewTaskModal from '../components/NewTaskModal'
 import './Tickets.css'
 import { parseDay } from '../utils/date'
@@ -130,6 +131,8 @@ export default function TicketDetail() {
     const iv = setInterval(() => api.get(`/v1/tickets/${id}`).then(r => applyTicket(r.data)).catch(() => {}), 15000)
     return () => clearInterval(iv)
   }, [id])
+  useLiveRefresh(['tickets', 'ticket_messages', 'ticket_attachments', 'ticket_time_periods', 'ticket_time_adjustments'],   // TASK-058
+    () => api.get(`/v1/tickets/${id}`).then(r => applyTicket(r.data)).catch(() => {}))
 
   useEffect(() => {
     if (!ticket?.open_periods) return

@@ -11,6 +11,8 @@ from app.core import privileges   # verrou des privileges sur toutes les routes 
 from app.core.audit import ActorMiddleware   # journal des actions (TASK-049) : les evenements s'inscrivent a l'import
 from app.api.v1.endpoints import auth, companies, contacts, ref_data, logs, search, catalogue, invoices, payments, tickets, maintenance, equipment, telephony, purchase_orders, admin, portal, ecom, settings as settings_router, employees, tasks, tracking, devis, appointments, google_oauth, server as server_router, knowledge_graph, mailboxes as mailboxes_router, mail as mail_router, migration as migration_router, zeko as zeko_router, zeko_drops as zeko_drops_router, zeko_public as zeko_public_router, sales_reps as sales_reps_router, former_infos as former_infos_router, speech as speech_router, conversations as conversations_router
 from app.api.v1.endpoints import sipv_events
+from app.api.v1.endpoints import live as live_router                 # TASK-058
+from app.core import live_events                                    # TASK-058 : annonce des changements
 from app.api.v1.endpoints import recurring_billing
 from app.api.v1.endpoints import backup as backup_router
 from app.api.v1.endpoints import bank
@@ -50,6 +52,7 @@ async def lifespan(app: FastAPI):
     from app.core import clock
     await clock.load()                      # fuseau horaire de l'entreprise avant tout poller
     clock_task = asyncio.create_task(clock.run_refresher())   # etat local : dans chaque processus
+    live_task = asyncio.create_task(live_events.run_listener())  # TASK-058 : chaque processus relaie a ses ecrans
     # Taches de fond : un seul des deux services (8010 / 8011) les fait tourner -- voir background_leader
     leader_task = asyncio.create_task(run_as_leader([
         run_poller, run_reminder_poller, run_backup_poller, run_cdr_report_poller, run_recurring_poller,
@@ -61,7 +64,8 @@ async def lifespan(app: FastAPI):
     finally:
         clock_task.cancel()
         leader_task.cancel()
-        for t in (clock_task, leader_task):
+        live_task.cancel()
+        for t in (clock_task, leader_task, live_task):
             try:
                 await t
             except asyncio.CancelledError:
@@ -88,6 +92,7 @@ app.add_middleware(ActorMiddleware)
 
 
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["auth"])
+app.include_router(live_router.router, prefix="/api/v1/events", tags=["live"])   # TASK-058 : mise a jour en direct
 app.include_router(companies.router, prefix="/api/v1/companies", tags=["companies"])
 app.include_router(contacts.router, prefix="/api/v1/contacts", tags=["contacts"])
 app.include_router(ref_data.router, prefix="/api/v1/ref", tags=["ref"])

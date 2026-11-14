@@ -91,3 +91,37 @@ def period_options(kind: str, fiscal_start_month: int, today: date | None = None
             out.append({"start": s, "end": _add_months(s, 1) - timedelta(days=1)})
             s = _add_months(s, -1)
     return out
+
+
+# ── Credit au dossier (TASK-043.8, 2026-11-13) ────────────────────────────────────────────────────────────────────
+# Un trop-paye que Revenu Quebec garde au dossier : il entre (+) avec le retrait qui l'a cree, il sort (-) quand il paie
+# une periode (RQ peut l'envoyer vers un autre dossier : ex. credit d'impot affecte a la TVQ) ou quand il est rembourse.
+CREDIT_DOSSIERS = [          # (type, partie, libelle) -- suffixes des dossiers de Revenu Quebec
+    ("tps_tvq", "tvq", "TVQ (TQ0001)"),
+    ("tps_tvq", "tps", "TPS (FP0001)"),
+    ("autre", None, "Taxe 911 (TQ0002)"),
+    ("das", None, "Retenues à la source (RS0001)"),
+    ("impot_societe", None, "Impôt des sociétés (IC0001)"),
+]
+
+
+def credit_dossier(kind: str, part: str | None) -> tuple:
+    """(type, partie) valide, sinon ValueError."""
+    part = part or None
+    for k, p, _l in CREDIT_DOSSIERS:
+        if k == kind and p == part:
+            return k, p
+    raise ValueError("Dossier de crédit inconnu")
+
+
+def credit_label(kind: str, part: str | None) -> str:
+    return next((l for k, p, l in CREDIT_DOSSIERS if k == kind and p == (part or None)), kind)
+
+
+async def credit_balance(db: AsyncSession, kind: str, part: str | None, exclude_ids=()) -> Decimal:
+    from app.models.tax import GovCredit
+    q = select(func.coalesce(func.sum(GovCredit.amount), 0)).where(GovCredit.kind == kind,
+                                                                   GovCredit.part.is_(None) if not part else GovCredit.part == part)
+    if exclude_ids:
+        q = q.where(GovCredit.id.not_in(list(exclude_ids)))
+    return Decimal((await db.execute(q)).scalar()).quantize(C)

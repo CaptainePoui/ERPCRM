@@ -370,6 +370,62 @@ async def create_invoice(payload: InvoiceCreate, db: AsyncSession = Depends(get_
     return await _build_out(inv, db)
 
 
+@router.get("/dashboard")
+async def invoices_dashboard(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-059 (Philippe 2026-11-14) : tableau de bord des factures -- ce que les clients doivent (en retard par age, a
+    venir), paye ce mois-ci, qui doit le plus, ce mois-ci. Factures emises seulement (pas les brouillons, annulees, avoirs).
+    Le troc (Physotech, dette identifiee) est compte a part."""
+    from app.api.v1.endpoints.payments import settled_amounts
+    from app.models.client_payment import ClientPayment
+    today = clock.today()
+    invs = (await db.execute(select(Invoice, Company.name).join(Company, Company.id == Invoice.company_id).where(
+        Invoice.credit_of_id.is_(None), Invoice.status.in_(["envoyee", "en_retard", "partiellement_payee"])))).all()
+    paid = await settled_amounts(db, [i.id for i, _n in invs])
+    D0 = Decimal("0")
+    out = {"owed": D0, "owed_n": 0, "troc": D0, "overdue": D0, "overdue_n": 0, "upcoming": D0, "upcoming_n": 0, "due_7": D0, "due_7_n": 0,
+           "aging": {"1_30": [D0, 0], "31_60": [D0, 0], "61_90": [D0, 0], "90p": [D0, 0]}}
+    by_co: dict = {}
+    for inv, name in invs:
+        bal = Decimal(inv.total) - (paid.get(inv.id) or D0)
+        if bal <= Decimal("0.004"):
+            continue
+        out["owed"] += bal; out["owed_n"] += 1
+        if inv.barter_settlement:
+            out["troc"] += bal
+        co = by_co.setdefault(inv.company_id, {"company_id": str(inv.company_id), "name": name, "owed": D0, "overdue": D0, "n": 0})
+        co["owed"] += bal; co["n"] += 1
+        if inv.due_date and inv.due_date < today:
+            out["overdue"] += bal; out["overdue_n"] += 1; co["overdue"] += bal
+            days = (today - inv.due_date).days
+            k = "1_30" if days <= 30 else "31_60" if days <= 60 else "61_90" if days <= 90 else "90p"
+            out["aging"][k][0] += bal; out["aging"][k][1] += 1
+        else:
+            out["upcoming"] += bal; out["upcoming_n"] += 1
+            if inv.due_date and (inv.due_date - today).days <= 7:
+                out["due_7"] += bal; out["due_7_n"] += 1
+    m0 = today.replace(day=1)
+    p0 = (m0 - timedelta(days=1)).replace(day=1)
+    def pay_sum(a, b):
+        return select(func.coalesce(func.sum(ClientPayment.amount), 0)).where(
+            ClientPayment.status == "confirmed", ClientPayment.method_code != "troc", ClientPayment.received_at >= a, ClientPayment.received_at < b)
+    paid_month = Decimal((await db.execute(pay_sum(m0, today + timedelta(days=1)))).scalar())
+    paid_prev = Decimal((await db.execute(pay_sum(p0, m0))).scalar())
+    issued_month = Decimal((await db.execute(select(func.coalesce(func.sum(Invoice.total), 0)).where(
+        Invoice.credit_of_id.is_(None), Invoice.status.not_in(["brouillon", "annulee"]), Invoice.issue_date >= m0, Invoice.issue_date <= today))).scalar())
+    drafts = (await db.execute(select(func.count()).select_from(Invoice).where(Invoice.status == "brouillon", Invoice.credit_of_id.is_(None)))).scalar()
+    not_sent = (await db.execute(select(func.count()).select_from(Invoice).where(
+        Invoice.transmission_status == "non_transmise", Invoice.status.not_in(["brouillon", "annulee"]), Invoice.credit_of_id.is_(None)))).scalar()
+    f = lambda v: float(round(v, 2))
+    top = sorted(by_co.values(), key=lambda c: -c["owed"])[:5]
+    return {"today": today, "owed": f(out["owed"]), "owed_n": out["owed_n"], "troc": f(out["troc"]),
+            "overdue": f(out["overdue"]), "overdue_n": out["overdue_n"], "upcoming": f(out["upcoming"]), "upcoming_n": out["upcoming_n"],
+            "due_7": f(out["due_7"]), "due_7_n": out["due_7_n"],
+            "aging": {k: {"amount": f(v[0]), "n": v[1]} for k, v in out["aging"].items()},
+            "paid_month": f(paid_month), "paid_prev": f(paid_prev), "issued_month": f(issued_month), "drafts": drafts, "not_sent": not_sent,
+            "clients_owing": len(by_co),
+            "top": [{**c, "owed": f(c["owed"]), "overdue": f(c["overdue"])} for c in top]}
+
+
 @router.get("/{invoice_id}", response_model=InvoiceOut)
 async def get_invoice(invoice_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     return await _build_out(await _get_inv(invoice_id, db), db)

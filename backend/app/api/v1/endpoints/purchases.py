@@ -319,7 +319,8 @@ async def list_expenses(limit: int | None = None, offset: int | None = None, db:
     counts = dict((await db.execute(select(ReceiptDocument.expense_id, func.count()).where(ReceiptDocument.expense_id.is_not(None))
                                     .group_by(ReceiptDocument.expense_id))).all())     # TASK-044.8 : trombone + nombre
     from app.models.bank_account import CardRepaymentAllocation, BankAccount
-    cards = set((await db.execute(select(BankAccount.id).where(BankAccount.account_type == "credit_card"))).scalars().all())
+    from app.core.card_account import OWED_TYPES     # carte et compte de remboursement
+    cards = set((await db.execute(select(BankAccount.id).where(BankAccount.account_type.in_(OWED_TYPES)))).scalars().all())
     repaid = dict((await db.execute(select(CardRepaymentAllocation.expense_id, func.sum(CardRepaymentAllocation.amount))
                                     .where(CardRepaymentAllocation.expense_id.is_not(None)).group_by(CardRepaymentAllocation.expense_id))).all())
     out = []
@@ -617,7 +618,7 @@ async def get_bill(bid: uuid.UUID, db: AsyncSession = Depends(get_db), _: User =
         o = {"id": str(p.id), "date": p.payment_date, "amount": float(a), "method": p.method, "reference": p.reference,
              "payee": p.vendor.name if p.vendor else p.payee_label}
         acc = await db.get(BankAccount, p.bank_account_id) if p.bank_account_id else None
-        if acc and acc.account_type == "credit_card":     # TASK-044.10 : payee par la carte, remboursee (ou pas) ensuite
+        if acc and acc.account_type in ("credit_card", "reimbursement"):     # TASK-044.10 : payee par la carte (ou un compte de remboursement), remboursee (ou pas) ensuite
             o["card_name"] = acc.name
             o["card_reimbursed"] = await card_account.reimbursements_of(db, vendor_payment_id=p.id)
             o["card_to_repay"] = float(Decimal(p.amount) - sum((Decimal(str(x["amount"])) for x in o["card_reimbursed"]), ZERO))

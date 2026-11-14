@@ -51,6 +51,7 @@ _ROUTES = [
     (r"employees/me(/|$)", None),
     (r"google-calendar/callback", None),
     (r"zeko/status$", None),
+    (r"events$", None),                                # TASK-058 : noms de tables changees seulement, aucune donnee
     (r"notifications$", None),                         # la cloche : chaque categorie filtree par ses privileges (TASK-047.6)
     (r"tickets/timers/(heartbeat|active)$", None),     # presence de l'ecran ouvert et ses propres chronos
     (r"(admin/statuses|admin/payment-methods|settings)(/|$)", "lecture_libre"),

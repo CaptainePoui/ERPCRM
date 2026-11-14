@@ -17,13 +17,17 @@ CENT = Decimal("0.01")
 async def credits(db, company_id) -> list[tuple]:
     """[(encaissement, montant non reparti)] du client, le plus vieux d'abord."""
     from app.models.client_payment import ClientPayment, PaymentAllocation
+    from app.models.bank_account import ClientRefund          # TASK-042.23 : credit rembourse au client
     alloc = (select(PaymentAllocation.payment_id, func.sum(PaymentAllocation.amount_allocated).label("s"))
              .group_by(PaymentAllocation.payment_id).subquery())
+    refd = (select(ClientRefund.client_payment_id, func.sum(ClientRefund.amount).label("r"))
+            .where(ClientRefund.client_payment_id.is_not(None)).group_by(ClientRefund.client_payment_id).subquery())
+    used = func.coalesce(alloc.c.s, 0) + func.coalesce(refd.c.r, 0)
     rows = (await db.execute(
-        select(ClientPayment, func.coalesce(alloc.c.s, 0)).outerjoin(alloc, alloc.c.payment_id == ClientPayment.id)
+        select(ClientPayment, used).outerjoin(alloc, alloc.c.payment_id == ClientPayment.id).outerjoin(refd, refd.c.client_payment_id == ClientPayment.id)
         .where(ClientPayment.company_id == company_id, ClientPayment.status == "confirmed",
                ClientPayment.method_code != "troc", ClientPayment.lost_invoice.is_(False),
-               ClientPayment.amount - func.coalesce(alloc.c.s, 0) > 0)
+               ClientPayment.amount - used > 0)
         .order_by(ClientPayment.received_at, ClientPayment.created_at))).all()
     return [(cp, (Decimal(cp.amount) - Decimal(s)).quantize(CENT)) for cp, s in rows]
 

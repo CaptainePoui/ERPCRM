@@ -246,9 +246,14 @@ export default function ZekoPanel({ ticketId, ticketLabel, onClose, standalone, 
               </div>
               {newProject !== null && (
                 <div style={{ padding: '2px 10px 6px' }}>
-                  <input autoFocus value={newProject} placeholder="Nom du projet" onChange={e => setNewProject(e.target.value)}
-                    onKeyDown={e => { if (e.key === 'Enter') saveProject(); if (e.key === 'Escape') setNewProject(null) }} onBlur={saveProject}
-                    style={{ width: '100%', boxSizing: 'border-box', fontSize: 13, padding: '4px 6px' }} />
+                  {/* 2026-11-13 : plus d'enregistrement en quittant le champ (cliquer Fermer créait le projet) : Entrée ou Créer */}
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <input autoFocus value={newProject} placeholder="Nom du projet" onChange={e => setNewProject(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Enter') saveProject(); if (e.key === 'Escape') setNewProject(null) }}
+                      style={{ flex: 1, minWidth: 0, boxSizing: 'border-box', fontSize: 13, padding: '4px 6px' }} />
+                    <button type="button" className="btn-primary" style={{ fontSize: 12, padding: '2px 8px' }} disabled={!newProject.trim()} onClick={saveProject}>Créer</button>
+                    <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => setNewProject(null)}>✕</button>
+                  </div>
                 </div>
               )}
               {projects.length === 0 && newProject === null && <div style={{ padding: '0 12px 6px', fontSize: 12, color: 'var(--c-faint)' }}>Aucun projet : + pour en créer un.</div>}

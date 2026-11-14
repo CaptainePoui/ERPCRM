@@ -26,6 +26,16 @@ OPEN_STATUSES = ("envoyee", "en_retard", "partiellement_payee")
 _STOP = {"inc", "ltee", "ltd", "enr", "senc", "senccrl", "corp", "cie", "les", "le", "la", "de", "du", "des", "et", "the"}
 
 
+# 2026-11-13 : un processeur de cartes verse en lot les paiements de TOUS les clients qui paient par carte : jamais de
+# regle « beneficiaire -> client » (la regle Elavon basculait entre HB Architectes et KIKO a chaque association).
+CARD_PROCESSORS = ("elavon", "gbl ", "stripe", "moneris", "paypal", "global payments")
+
+
+def card_processor(payee: str | None) -> bool:
+    k = " " + payee_key(payee) + " "
+    return any(" " + c.strip() + " " in k or k.strip().startswith(c.strip()) for c in CARD_PROCESSORS)
+
+
 def payee_key(s: str | None) -> str:
     s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
@@ -86,9 +96,10 @@ def invoice_dict(inv: Invoice, paid: Decimal, company_name: str) -> dict:
 
 
 async def linked_payment_ids(db: AsyncSession) -> set:
+    from app.models.bank_account import BankDepositSplit       # TASK-042.22 : parts d'un depot de plusieurs clients
     return set((await db.execute(
         select(BankTransaction.client_payment_id).where(BankTransaction.client_payment_id.is_not(None))
-    )).scalars().all())
+    )).scalars().all()) | set((await db.execute(select(BankDepositSplit.client_payment_id))).scalars().all())
 
 
 async def payment_dict(db: AsyncSession, cp: ClientPayment, company_name: str) -> dict:
@@ -275,59 +286,107 @@ async def best_exact(db: AsyncSession, tx: BankTransaction) -> dict | None:
         if gap(second) > gap(best) or second["received_at"] == best["received_at"]:
             return {"kind": "payment", **best}
         return None
-    # Regle de Philippe (2026-10-06) : un depot paie la plus vieille facture ouverte du client, ou les
-    # plus vieilles dans l'ordre. Sur seulement si le montant egale exactement la plus vieille, ou la
-    # somme des 2, 3... plus vieilles -- sinon (paiement partiel, autre facture) : suggestion, pas automatique.
-    # 2026-10-08 (Philippe : « si la facture a eu un paiement elle ne compte plus pour la plus ancienne, sinon je
-    # perds les differences de paiement » ; « si le client paie sa facture et 3 retards, il prend les 3 retards les
-    # plus vieux ») : deux files -- les factures qui n'ont encore rien recu (les plus vieilles d'abord) et les restes
-    # des factures deja payees en partie, les plus vieux d'abord -- restes « a regler en troc » compris (Philippe :
-    # « la mention troc c'est juste pour ne pas recevoir de facture de retard et identifier une dette »). Sur si le depot egale exactement : les j plus vieilles factures + les k plus vieux restes, ou le
-    # reste d'une seule facture ; une seule possibilite -> associe, plusieurs -> suggestion seulement.
-    amount = Decimal(tx.amount)
-    options, fresh, rests = await exact_options(db, fam_ids, amount, tx.posted_date)
-    if len(options) == 1:
-        return _invoice_plan(tx, amount, next(iter(options.values())), Decimal("0"))
-    if options:
-        return None                         # plusieurs facons exactes : a Philippe de choisir
-    # Sans compte exact, seulement ses propres factures (jamais celles d'une succursale sans preuve -- TASK-002.4)
-    fresh = [(i, b) for i, b in fresh if i.company_id == tx.company_id]
-    rests = [(i, b) for i, b in rests if i.company_id == tx.company_id]
-    # 2026-10-08 (Philippe) : pas de compte exact -> le depot du client reconnu s'associe quand meme tout seul : ses plus
-    # vieilles factures qui n'ont rien recu au complet, puis le surplus aux plus vieux restes (troc compris), puis, s'il
-    # reste de l'argent, en partie a la plus vieille facture suivante ; un depot qui ne couvre aucune facture au complet
-    # va en partie sur la plus vieille (« si c'est le nom qu'il connait, oui il l'associe automatique ») ; ce qui depasse
-    # tout ce qu'il doit va en credit dans son dossier, meme sans aucune facture ouverte (« il va en credit tout seul »).
-    left, combo = amount, []
-    nxt = None
-    for inv, bal in fresh:
-        if bal > left:
-            nxt = (inv, bal)
-            break
-        combo.append((inv, bal))
-        left -= bal
-    if not combo and nxt:                   # ne couvre aucune facture au complet : en partie sur la plus vieille
-        return _invoice_plan(tx, amount, [(nxt[0], amount)], Decimal("0"))   # (Physotech 49,33 $ sur 53,93 $)
-    for inv, bal in rests:
+    plan = await period_plan(db, tx, tx.company_id, fam_ids)
+    if plan is None:
+        return None
+    if plan["credit"] > 0 and await _unlinked_payment_near(db, fam_ids, tx.posted_date):
+        return None                         # un paiement deja enregistre peut etre ce depot : a Philippe de relier (TASK-042.6)
+    return plan
+
+
+# ── Regle de la periode (TASK-042.21, Philippe 2026-11-13) ────────────────────────────────────────────────────────
+# « Je ne veux pas avoir la plus vieille facture associee, parce que la facture qui a ete sautee, je dois etre capable de
+# la retrouver quand le client me dit : c'est quelle facture que je n'ai pas payee. » Remplace « plus vieilles d'abord »
+# (2026-10-06/08) pour le paiement lui-meme ; seul un SURPLUS va encore aux plus vieilles.
+#   Facture visee : la plus recente emise au plus tard le jour du depot ; si le depot arrive dans ses 14 premiers jours et
+#   que la facture d'avant est ouverte, celle d'avant (paye quelques jours en retard). Facture la plus recente deja payee :
+#   la plus recente encore ouverte.
+#   1. montant exact de la visee -> elle ;  2. exact des plus recentes ouvertes a la suite (deux mois d'un coup) -> elles ;
+#   3. exact de la visee + 1 ou 2 autres ouvertes, ou d'une seule autre (mois saute paye plus tard) : une seule
+#      combinaison -> elle, plusieurs -> proposition (None) ;
+#   4. moins que la visee -> une partie de la visee, le reste en souffrance ;
+#   5. plus, sans compte exact -> la visee, le surplus aux plus vieilles ouvertes, le reste en credit du client.
+LATE_DAYS = 14
+
+
+async def _client_invoices(db: AsyncSession, company_ids, day: date) -> tuple[list, dict]:
+    """Factures (emises, payees ou non, hors brouillons/annulees/avoirs) emises au plus tard `day`, plus recentes
+    d'abord, et le solde a payer par un depot de chacune."""
+    invs = (await db.execute(select(Invoice).where(
+        Invoice.company_id.in_(list(company_ids)), Invoice.credit_of_id.is_(None), Invoice.issue_date <= day,
+        Invoice.status.not_in(["brouillon", "annulee"]), Invoice.total > 0)
+        .order_by(Invoice.issue_date.desc(), Invoice.number.desc()))).scalars().all()
+    open_ids = set((await db.execute(select(Invoice.id).where(Invoice.id.in_([i.id for i in invs]), _open_for_deposit()))).scalars().all()) if invs else set()
+    paid = await deposit_balances(db, [i.id for i in invs if i.id in open_ids])
+    bal = {}
+    for i in invs:
+        if i.id in open_ids:
+            b = i.total - (paid.get(i.id) or Decimal("0"))
+            if b > 0:
+                bal[i.id] = b
+    return invs, bal
+
+
+def _target(invs: list, bal: dict, day: date):
+    if not invs or not bal:
+        return None
+    latest = invs[0]
+    if latest.id in bal:
+        prev = invs[1] if len(invs) > 1 else None
+        if prev is not None and prev.id in bal and (day - latest.issue_date).days <= LATE_DAYS:
+            return prev
+        return latest
+    return next(i for i in invs if i.id in bal)
+
+
+async def period_plan(db: AsyncSession, tx: BankTransaction, company_id, fam_ids=None) -> dict | None:
+    """Repartition d'un depot d'un client selon la regle de la periode ; None si plusieurs comptes exacts (a Philippe)."""
+    from itertools import combinations
+    from app.core.company_tree import family_ids
+    fam_ids = fam_ids or await family_ids(db, company_id)
+    amount, day = Decimal(tx.amount), tx.posted_date
+    # Comptes exacts : factures de la famille (succursales comprises)
+    invs, bal = await _client_invoices(db, fam_ids, day)
+    opened = [i for i in invs if i.id in bal]                       # plus recentes d'abord
+    target = _target(invs, bal, day)
+    if target is not None:
+        if bal[target.id] == amount:
+            return _invoice_plan(tx, amount, [(target, amount)], Decimal("0"), company_id)
+        run = Decimal("0")
+        for k, inv in enumerate(opened[:12]):                       # les plus recentes ouvertes, a la suite
+            run += bal[inv.id]
+            if run == amount and k > 0:
+                return _invoice_plan(tx, amount, [(i, bal[i.id]) for i in opened[:k + 1]], Decimal("0"), company_id)
+            if run > amount:
+                break
+        others = [i for i in opened if i.id != target.id][:24]
+        found = {}
+        for i in others:                                            # une seule autre facture (mois saute)
+            if bal[i.id] == amount:
+                found[(i.id,)] = [i]
+        for r in (1, 2):                                            # la visee + 1 ou 2 autres
+            for combo in combinations(others, r):
+                if bal[target.id] + sum(bal[i.id] for i in combo) == amount:
+                    found[tuple(sorted([target.id] + [i.id for i in combo]))] = [target, *combo]
+        if len(found) == 1:
+            return _invoice_plan(tx, amount, [(i, bal[i.id]) for i in next(iter(found.values()))], Decimal("0"), company_id)
+        if found:
+            return None
+    # Sans compte exact : seulement ses propres factures (jamais une succursale sans preuve -- TASK-002.4)
+    invs, bal = await _client_invoices(db, [company_id], day)
+    target = _target(invs, bal, day)
+    if target is None:
+        return _invoice_plan(tx, amount, [], amount, company_id)    # rien a payer : credit du client
+    if amount <= bal[target.id]:
+        return _invoice_plan(tx, amount, [(target, amount)], Decimal("0"), company_id)
+    combo, left = [(target, bal[target.id])], amount - bal[target.id]
+    for inv in sorted((i for i in invs if i.id in bal and i.id != target.id), key=lambda i: (i.issue_date, i.number)):
         if left <= 0:
             break
-        take = min(bal, left)
+        take = min(bal[inv.id], left)
         combo.append((inv, take))
         left -= take
-    if left > 0 and nxt:
-        combo.append((nxt[0], left))
-        left = Decimal("0")
-    # 2026-10-14 (TASK-042.2, 40 faux credits du 2026-10-08) : un paiement deja enregistre du client, pas encore relie
-    # a la banque, peut etre ce depot (« Paiement anterieur » importe, plusieurs factures payees par un seul depot,
-    # paiement date a plus de 10 jours) -- jamais de credit automatique dans ce cas : a Philippe de relier.
-    # Ni pour un depot de la periode de l'historique importe : les dates des « Paiement anterieur » ne suivent pas
-    # les depots (LS : depot du 2026-03-04, paiement importe date du 2026-07-06), le depot se relie, il ne cree rien.
-    # 2026-11-06 (Philippe : « une fois qu'on a des clients bien identifiés c'est tout de suite classé… même sans facture
-    # c'est du 100 %, hop on met le surplus en crédit ») : la garde « dépôt daté avant le dernier Paiement antérieur
-    # importé » est retirée -- les « Paiements antérieurs » Zoho sans dépôt (sa raison d'être) ont été retirés le même jour.
-    if left > 0 and await _unlinked_payment_near(db, fam_ids, tx.posted_date):
-        return None
-    return _invoice_plan(tx, amount, combo, left)
+    return _invoice_plan(tx, amount, combo, left, company_id)
 
 
 async def _last_imported_payment(db: AsyncSession) -> date:
@@ -343,11 +402,11 @@ async def _unlinked_payment_near(db: AsyncSession, company_ids, day: date, days:
         ClientPayment.received_at.between(day - timedelta(days=days), day + timedelta(days=days))))).scalar_one() > 0
 
 
-def _invoice_plan(tx: BankTransaction, amount: Decimal, combo: list, credit: Decimal) -> dict:
-    """Association sure d'un depot : repartition sur des factures (les plus vieilles d'abord) + credit au dossier."""
+def _invoice_plan(tx: BankTransaction, amount: Decimal, combo: list, credit: Decimal, company_id=None) -> dict:
+    """Association d'un depot : repartition sur des factures + credit au dossier (regle de la periode, TASK-042.21)."""
     combo = sorted(combo, key=lambda x: (x[0].issue_date, x[0].number))
     return {"kind": "invoice" if combo else "credit", "id": str(combo[0][0].id) if combo else None,
-            "number": ", ".join(i.number for i, _ in combo), "balance": float(amount), "company_id": str(tx.company_id),
+            "number": ", ".join(i.number for i, _ in combo), "balance": float(amount), "company_id": str(company_id or tx.company_id),
             "oldest_first": True, "credit": float(credit),
             "allocations": [{"invoice_id": str(i.id), "number": i.number, "amount": float(b)} for i, b in combo]}
 
@@ -356,7 +415,8 @@ async def apply_rules(db: AsyncSession, account_id=None, only_key: str | None = 
     """Attribue la compagnie des regles aux lignes non classees sans compagnie (company_source=rule).
     Retourne le nombre de lignes reconnues."""
     rules = (await db.execute(select(BankPayeeRule))).scalars().all()
-    by_key = {r.payee_key: r.company_id for r in rules if r.company_id and (not only_key or r.payee_key == only_key)}
+    by_key = {r.payee_key: r.company_id for r in rules if r.company_id and (not only_key or r.payee_key == only_key)
+              and not card_processor(r.payee_key)}
     if not by_key:
         return 0
     q = select(BankTransaction).where(   # regles client : depots seulement (les retraits -> propose_vendors)

@@ -104,11 +104,16 @@ async def guess_invoices(db, r, text: str) -> tuple[list[str], str | None]:
             (func.lower(Contact.email) == mail) | (func.lower(ContactCompany.email) == mail)))).scalars().all())
     if len(ids) != 1:
         return [], ("Reçu sans n° de facture : client introuvable" if not ids else "Reçu sans n° de facture : plusieurs clients possibles")
-    options, _f, _r = await exact_options(db, await family_ids(db, next(iter(ids))), Decimal(r.amount), r.paid_at)
-    if len(options) != 1:
-        return [], ("Reçu sans n° de facture : aucune facture ou combinaison de factures ne fait ce montant" if not options
-                    else "Reçu sans n° de facture : plusieurs combinaisons de factures font ce montant")
-    return [i.number for i, _b in next(iter(options.values()))], None
+    # TASK-042.21/042.22 (2026-11-13) : le recu dit qui a paye et combien ; la regle normale (periode) choisit les factures
+    from types import SimpleNamespace
+    from app.core.bank_matching import period_plan
+    cid = next(iter(ids))
+    plan = await period_plan(db, SimpleNamespace(amount=Decimal(r.amount), posted_date=r.paid_at, company_id=cid), cid)
+    if plan is None:
+        return [], "Reçu sans n° de facture : plusieurs combinaisons de factures font ce montant"
+    if plan["credit"] > 0 or not plan["allocations"]:
+        return [], "Reçu sans n° de facture : le montant ne couvre pas de factures ouvertes au complet (surplus)"
+    return [a["number"] for a in plan["allocations"]], None
 
 
 def _subsets(items: list, target: Decimal, limit: int = 16) -> list[tuple]:
@@ -187,6 +192,20 @@ async def _settle(db, tx, group: list, nums: list[str]) -> tuple[str, str | None
                                   f"{sum((max(balance[by_num[n].id], Decimal(0)) for n in rnums), Decimal(0)):.2f} $ à payer "
                                   f"(paiement par carte de {r.amount:.2f} $)")
     await db.flush()
+    by_id = {i.id: i for i in invs}
+    from app.core.company_tree import payer_for
+    if await payer_for(db, {by_id[i].company_id for i in out}) is None:
+        # TASK-042.22 (Philippe 2026-11-13 : « quand on reçoit un paiement de carte de crédit, on va regarder le courriel ») :
+        # lot de cartes de plusieurs clients -> une part par client, avec la preuve du recu
+        per = {}
+        for i, a in out.items():
+            per.setdefault(by_id[i].company_id, []).append((i, a))
+        parts = [bank.SplitPartIn(company_id=c, amount=float(sum(a for _, a in al)),
+                                  allocations=[bank.AllocIn(invoice_id=i, amount=float(a)) for i, a in al],
+                                  proof="reçu de paiement par carte " + ", ".join(sorted(n for n, inv in by_num.items() if inv.company_id == c)))
+                 for c, al in per.items()]
+        await bank.create_split(db, tx, parts, "authorizenet")
+        return "matched", None
     await bank.match_transaction(tx.id, bank.MatchIn(
         allocations=[bank.AllocIn(invoice_id=i, amount=float(a)) for i, a in out.items()],
         method_code="authorizenet", remember_payee=False), db, None)
@@ -222,8 +241,11 @@ async def match(db) -> int:
     for r in recs:
         for t in deposits:
             if t.status == "matched" and t.client_payment_id and r.paid_at <= t.posted_date <= r.paid_at + timedelta(days=5):
+                from app.models.bank_account import BankDepositSplit       # TASK-042.22 : toutes les parts du depot
+                pids = {t.client_payment_id} | set((await db.execute(select(BankDepositSplit.client_payment_id)
+                                                                     .where(BankDepositSplit.bank_transaction_id == t.id))).scalars().all())
                 on = set((await db.execute(select(Invoice.number).join(PaymentAllocation, PaymentAllocation.invoice_id == Invoice.id)
-                                           .where(PaymentAllocation.payment_id == t.client_payment_id))).scalars().all())
+                                           .where(PaymentAllocation.payment_id.in_(pids)))).scalars().all())
                 if on and set(nums[r.id]) <= on and Decimal(t.amount) >= Decimal(r.amount):
                     r.status, r.note, r.bank_transaction_id = "linked", None, t.id
                     break

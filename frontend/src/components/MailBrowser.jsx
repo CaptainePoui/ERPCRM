@@ -5,6 +5,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
 import Autocomplete from './Autocomplete'
 import { MailRuleEditor } from './MailRules'
 import { openInMain } from '../utils/zekoBridge'
@@ -623,6 +624,18 @@ export default function MailBrowser({ filter = {}, onCounts, height = 'calc(100v
   }, [key, search])   // eslint-disable-line
 
   useEffect(() => { setOpen(null); load(0) }, [load])
+
+  // TASK-058 : courriel recu, classe ou place par Zeko -> liste relue sans « chargement », meme nombre de lignes
+  const countRef = useRef(0)
+  countRef.current = items.length
+  useLiveRefresh(['mail_messages'], useCallback(async () => {
+    const params = { limit: Math.max(PAGE, countRef.current), offset: 0, ...Object.fromEntries(Object.entries(filter).filter(([, v]) => v)), ...(search ? { q: search } : {}) }
+    try {
+      const r = await api.get('/v1/mail', { params })
+      setItems(r.data.items)
+      setTotal(r.data.total)
+    } catch { /* hors ligne : prochain changement */ }
+  }, [key, search]))   // eslint-disable-line
 
   // TASK-047.11 : ce qui est fait dans la fenêtre à part (lu, classé, à jeter, réponse) se voit ici aussi
   useEffect(() => {

@@ -378,8 +378,30 @@ def _validate_pay(p: TaxPaymentIn) -> None:
 
 @router.get("/payments")
 async def list_tax_payments(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
-    rows = (await db.execute(select(TaxPayment).order_by(TaxPayment.payment_date.desc()))).scalars().all()
-    return [_pay_out(p) for p in rows]
+    from app.models.tax import GovCredit
+    from app.core.government import KINDS, credit_label
+    rows = (await db.execute(select(TaxPayment).order_by(TaxPayment.payment_date.desc(), TaxPayment.period_start.desc()))).scalars().all()
+    uses = {c.tax_payment_id: c for c in (await db.execute(select(GovCredit).where(GovCredit.tax_payment_id.is_not(None)))).scalars().all()}
+    from app.models.bank_account import BankTransaction
+    accts = dict((await db.execute(select(BankTransaction.id, BankTransaction.account_id).where(
+        BankTransaction.id.in_([p.bank_transaction_id for p in rows if p.bank_transaction_id])))).all())
+    out = []
+    for p in rows:          # TASK-043.8 : type, total reel (TPS + TVQ + montant + penalites) et provenance (retrait, credit, a la main)
+        o = _pay_out(p)
+        c = uses.get(p.id)
+        o.update(kind_label=KINDS.get(p.kind, p.kind), total=float(p.tps_amount + p.tvq_amount + p.amount + p.penalty_amount),
+                 from_credit=credit_label(c.kind, c.part) if c else None,
+                 bank_account_id=str(accts[p.bank_transaction_id]) if p.bank_transaction_id in accts else None)
+        out.append(o)
+    return out
+
+
+async def _refuse_bank_line(db: AsyncSession, p: TaxPayment) -> None:
+    """TASK-043.8 : une ligne venue d'un retrait ne se modifie/supprime pas seule ici (le retrait ne balancerait plus) :
+    on annule ou on refait l'association dans Banque."""
+    if p.bank_transaction_id:
+        raise HTTPException(status_code=400, detail="Ce paiement vient d'un retrait de la banque : annule ou refais l'association dans Banque, "
+                                                    "sinon le retrait ne balance plus")
 
 
 @router.post("/payments", status_code=status.HTTP_201_CREATED)
@@ -398,9 +420,11 @@ async def update_tax_payment(pay_id: uuid.UUID, payload: TaxPaymentIn, db: Async
     p = await db.get(TaxPayment, pay_id)
     if not p:
         raise HTTPException(status_code=404, detail="Paiement introuvable")
+    await _refuse_bank_line(db, p)
     _validate_pay(payload)
     for k, v in payload.model_dump().items():
         setattr(p, k, Decimal(str(v)) if k in ("tps_amount", "tvq_amount") else v)
+    await _sync_credit_use(db, p)               # TASK-043.8 : paiement fait avec un credit au dossier -> le credit suit
     await db.commit()
     return _pay_out(p)
 
@@ -410,6 +434,7 @@ async def delete_tax_payment(pay_id: uuid.UUID, db: AsyncSession = Depends(get_d
     p = await db.get(TaxPayment, pay_id)
     if not p:
         raise HTTPException(status_code=404, detail="Paiement introuvable")
+    await _refuse_bank_line(db, p)
     await db.delete(p)
     await db.commit()
     await undeclare_from_payment(db, pay_id)
@@ -436,6 +461,97 @@ async def government_periods(kind: str, db: AsyncSession = Depends(get_db), _: U
     fiscal = int(await get_setting(db, "fiscal_year_start_month") or 1)
     return [{"start": p["start"], "end": p["end"], **await obligation_status(db, kind, p["start"], p["end"])}
             for p in period_options(kind, fiscal)]
+
+
+# ── Credit au dossier (TASK-043.8, Philippe 2026-11-13 : « il me faut un credit pour que la balance marche, il faut
+# debit et credit ») ── un trop-paye garde par Revenu Quebec entre avec son retrait (Banque) ; il sort quand il paie une
+# periode (« Utiliser » : un paiement « Credit au dossier », supprimable = credit rendu) ou quand il est rembourse.
+
+async def _sync_credit_use(db: AsyncSession, p: TaxPayment) -> None:
+    from app.models.tax import GovCredit
+    from app.core.government import credit_balance, credit_label
+    use = (await db.execute(select(GovCredit).where(GovCredit.tax_payment_id == p.id))).scalar_one_or_none()
+    if not use:
+        return
+    use.amount = -(p.tps_amount + p.tvq_amount + p.amount + p.penalty_amount)
+    use.entry_date = p.payment_date
+    await db.flush()
+    if await credit_balance(db, use.kind, use.part) < 0:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=f"Le crédit {credit_label(use.kind, use.part)} ne suffit pas pour ce montant")
+
+
+@router.get("/government/credits")
+async def government_credits(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Solde et mouvements de chaque dossier (plus recent d'abord)."""
+    from app.models.tax import GovCredit
+    from app.models.bank_account import BankTransaction
+    from app.core.government import CREDIT_DOSSIERS, KINDS
+    rows = (await db.execute(select(GovCredit).order_by(GovCredit.entry_date.desc(), GovCredit.created_at.desc()))).scalars().all()
+    txs = {t.id: t for t in (await db.execute(select(BankTransaction).where(
+        BankTransaction.id.in_([r.bank_transaction_id for r in rows if r.bank_transaction_id])))).scalars().all()} if rows else {}
+    pays = {t.id: t for t in (await db.execute(select(TaxPayment).where(
+        TaxPayment.id.in_([r.tax_payment_id for r in rows if r.tax_payment_id])))).scalars().all()} if rows else {}
+    out = []
+    for kind, part, label in CREDIT_DOSSIERS:
+        mine = [r for r in rows if r.kind == kind and (r.part or None) == part]
+        entries = []
+        for r in mine:
+            e = {"id": str(r.id), "date": r.entry_date, "amount": float(r.amount), "note": r.note}
+            t = txs.get(r.bank_transaction_id)
+            if t:
+                e["bank"] = {"id": str(t.id), "account_id": str(t.account_id), "date": t.posted_date, "amount": float(t.amount), "reference": t.reference}
+            tp = pays.get(r.tax_payment_id)
+            if tp:
+                e["used"] = {"tax_payment_id": str(tp.id), "kind": KINDS.get(tp.kind, tp.kind), "period_start": tp.period_start, "period_end": tp.period_end,
+                             "what": "pénalités et intérêts" if tp.penalty_amount else ("TPS" if tp.tps_amount else "TVQ" if tp.tvq_amount else "montant dû")}
+            entries.append(e)
+        out.append({"kind": kind, "part": part, "label": label, "balance": float(sum((r.amount for r in mine), Decimal("0"))), "entries": entries})
+    return out
+
+
+class CreditUseIn(BaseModel):
+    kind: str                     # dossier dont le credit sert
+    part: str | None = None
+    use_date: date
+    target_kind: str              # ce qu'il paie : type et periode (RQ peut envoyer un credit vers un autre dossier)
+    period_start: date
+    period_end: date
+    column: str                   # tps | tvq | amount | penalty
+    amount: float
+    note: str | None = None
+
+
+@router.post("/government/credits/use", status_code=status.HTTP_201_CREATED)
+async def use_government_credit(p: CreditUseIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    from app.models.tax import GovCredit
+    from app.core.government import KINDS, credit_dossier, credit_balance, credit_label
+    try:
+        kind, part = credit_dossier(p.kind, p.part)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    amt = Decimal(str(p.amount)).quantize(Decimal("0.01"))
+    if p.target_kind not in KINDS or p.period_end < p.period_start:
+        raise HTTPException(status_code=400, detail="Type ou période invalide")
+    if p.column not in ("tps", "tvq", "amount", "penalty") or (p.column in ("tps", "tvq")) != (p.target_kind == "tps_tvq") and p.column != "penalty":
+        raise HTTPException(status_code=400, detail="TPS et TVQ : seulement pour une période de TPS/TVQ ; sinon « montant » ou « pénalités »")
+    if amt <= 0:
+        raise HTTPException(status_code=400, detail="Montant requis")
+    bal = await credit_balance(db, kind, part)
+    if amt > bal:
+        raise HTTPException(status_code=400, detail=f"Crédit {credit_label(kind, part)} : il reste {bal} $, pas {amt} $")
+    tp = TaxPayment(kind=p.target_kind, payment_date=p.use_date, period_start=p.period_start, period_end=p.period_end,
+                    tps_amount=amt if p.column == "tps" else 0, tvq_amount=amt if p.column == "tvq" else 0,
+                    amount=amt if p.column == "amount" else 0, penalty_amount=amt if p.column == "penalty" else 0,
+                    method="Crédit au dossier", notes=f"Payé par le crédit au dossier {credit_label(kind, part)}" + (f" — {p.note}" if p.note else ""),
+                    created_by=user.id)
+    db.add(tp)
+    await db.flush()
+    db.add(GovCredit(kind=kind, part=part, entry_date=p.use_date, amount=-amt, tax_payment_id=tp.id,
+                     note=f"Utilisé : {KINDS[p.target_kind]} {p.period_start} au {p.period_end}" + (f" — {p.note}" if p.note else ""), created_by=user.id))
+    await db.commit()
+    await declare_from_payment(db, tp)
+    return _pay_out(tp)
 
 
 @router.put("/government/obligations")

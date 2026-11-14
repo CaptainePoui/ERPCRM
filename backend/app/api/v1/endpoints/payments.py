@@ -177,6 +177,8 @@ async def recalc_credit_status(credit_id: uuid.UUID, db: AsyncSession) -> None:
     if not c or c.status in ("brouillon", "annulee"):
         return
     applied = (await db.execute(select(func.sum(CreditAllocation.amount)).where(CreditAllocation.credit_invoice_id == credit_id))).scalar() or 0
+    from app.models.bank_account import ClientRefund           # TASK-042.23 : avoir rembourse au client
+    applied = Decimal(applied) + Decimal((await db.execute(select(func.sum(ClientRefund.amount)).where(ClientRefund.credit_invoice_id == credit_id))).scalar() or 0)
     c.status = "payee" if Decimal(applied) >= abs(c.total) else "envoyee"
 
 
@@ -573,8 +575,10 @@ async def _credit_summary(db: AsyncSession, credit: Invoice) -> dict:
         .where(CreditAllocation.credit_invoice_id == credit.id).order_by(Invoice.issue_date)
     )).all()
     applied = sum((ca.amount for ca, _ in rows), Decimal("0.00"))
+    from app.models.bank_account import ClientRefund           # TASK-042.23
+    refunded = Decimal((await db.execute(select(func.sum(ClientRefund.amount)).where(ClientRefund.credit_invoice_id == credit.id))).scalar() or 0)
     return {"credit_id": str(credit.id), "number": credit.number, "total": float(abs(credit.total)),
-            "applied": float(applied), "remaining": float(abs(credit.total) - applied),
+            "applied": float(applied), "refunded": float(refunded), "remaining": float(abs(credit.total) - applied - refunded),
             "allocations": [{"id": str(ca.id), "invoice_id": str(i.id), "invoice_number": i.number, "issue_date": i.issue_date,
                              "amount": float(ca.amount), "applied_at": ca.applied_at} for ca, i in rows]}
 

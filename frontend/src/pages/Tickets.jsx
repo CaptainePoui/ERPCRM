@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import EntityLink from '../components/EntityLink'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../services/api'
+import { useLiveRefresh } from '../services/live'
 import NewTicketModal from '../components/NewTicketModal'
 import './Tickets.css'
 import useTableSort from '../hooks/useTableSort'
@@ -80,13 +81,14 @@ export default function Tickets() {
   const navigate = useNavigate()
 
   useEffect(() => { load() }, [])
+  useLiveRefresh(['tickets', 'ticket_messages', 'ticket_time_periods'], () => load(true))   // TASK-058
 
   useEffect(() => {
     localStorage.setItem(FILTERS_STORAGE_KEY, JSON.stringify([...statusFilters]))
   }, [statusFilters])
 
-  async function load() {
-    setLoading(true)
+  async function load(silent) {
+    if (!silent) setLoading(true)
     const r = await api.get('/v1/tickets')
     setTickets(r.data)
     setLoading(false)

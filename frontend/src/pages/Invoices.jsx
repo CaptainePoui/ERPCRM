@@ -7,6 +7,7 @@ import { SortTh } from '../components/SortableTable'
 import BulkInvoiceBar from '../components/BulkInvoiceBar'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../services/api'
+import InvoicesDashboard from '../components/InvoicesDashboard'
 import NewInvoiceModal from '../components/NewInvoiceModal'
 import './Invoices.css'
 
@@ -65,6 +66,7 @@ export default function Invoices({ creditsOnly = false }) {
   const [filter, setFilter] = useState(params.get('status') || '')
   useEffect(() => { if (params.get('status')) setFilter(params.get('status')) }, [params])   // la cloche : ?status=en_retard (TASK-047.6)
   const [search, setSearch] = useState('')
+  const [dash, setDash] = useState(null)        // TASK-059 : carte du tableau de bord choisie (filtre de la liste)
   const [showNew, setShowNew] = useState(false)
   const [marking, setMarking] = useState(false)
   const navigate = useNavigate()
@@ -85,14 +87,33 @@ export default function Invoices({ creditsOnly = false }) {
     } finally { setMarking(false) }
   }
 
-  const filtered = invoices.filter(i => creditsOnly ? !!i.credit_of_id : true).filter(i =>
+  // TASK-059 : filtre d'une carte du tableau de bord (factures dues, en retard, à venir, âge du retard, client)
+  const todayIso = new Date().toLocaleDateString('fr-CA')
+  const daysLate = i => Math.round((new Date(todayIso) - new Date(i.due_date)) / 86400000)
+  const isOpen = i => !i.credit_of_id && ['envoyee', 'en_retard', 'partiellement_payee'].includes(i.status) && i.total - (i.paid || 0) > 0.004
+  const AGE = { '1_30': [1, 30], '31_60': [31, 60], '61_90': [61, 90], '90p': [91, 1e9] }
+  const dashMatch = i => {
+    if (!dash) return true
+    if (!isOpen(i)) return false
+    if (dash.key === 'retard') return daysLate(i) > 0
+    if (dash.key === 'avenir') return daysLate(i) <= 0
+    if (dash.age) { const [a, b] = AGE[dash.age]; const n = daysLate(i); return n >= a && n <= b }
+    if (dash.companyId) return i.company_id === dash.companyId
+    return true
+  }
+  function pickDash(p) {
+    if (p?.status) { setDash(null); setFilter(filter === p.status ? '' : p.status); return }
+    setDash(p); if (p) setFilter('')
+  }
+  const dashActive = dash || (filter === 'brouillon' ? { key: 'brouillon' } : filter === 'non_transmise' ? { key: 'non_transmise' } : null)
+  const filtered = invoices.filter(i => creditsOnly ? !!i.credit_of_id : true).filter(dashMatch).filter(i =>
     i.company_name.toLowerCase().includes(search.toLowerCase()) ||
     i.number.toLowerCase().includes(search.toLowerCase())
   )
   const table = useTableSort(filtered, COLUMNS, creditsOnly ? 'credits' : 'invoices')
   // Selection multiple (TASK-046) : case, Ctrl+clic, Maj+clic -> barre d'actions en bas
   const sel = useRowSelection(table.rows)
-  const { shown, more, sentinelRef } = useReveal(table.rows, 100, `${filter}|${search}|${table.resetKey}`)
+  const { shown, more, sentinelRef } = useReveal(table.rows, 100, `${filter}|${search}|${dash?.key || ""}|${table.resetKey}`)
   const picked = sel.visible.map(i => ({ ...i, paid: i.paid || 0, is_credit: !!i.credit_of_id, late_fee: !!i.late_fee_for_id,
     remaining: i.credit_of_id || ['brouillon', 'annulee'].includes(i.status) ? 0 : Math.max(0, Math.round((i.total - (i.paid || 0)) * 100) / 100) }))
 
@@ -123,11 +144,18 @@ export default function Invoices({ creditsOnly = false }) {
         </div>
       </div>
 
+      {!creditsOnly && <InvoicesDashboard active={dashActive} onPick={pickDash} />}
+      {dash && <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 8 }}>
+        <span style={{ padding: '2px 10px', borderRadius: 12, background: 'var(--c-tint-blue, rgba(37,99,235,.12))', color: 'var(--c-text)' }}>
+          Tableau de bord : <strong>{dash.label}</strong> · {filtered.length} facture{filtered.length > 1 ? 's' : ''}{complete ? '' : '…'}</span>
+        <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: '2px 10px' }} onClick={() => setDash(null)}>✕ Retirer le filtre</button>
+      </div>}
+
       <div className="page-toolbar" style={{ gap: 10 }}>
         <input className="search-input" placeholder="Rechercher..." value={search} onChange={e => setSearch(e.target.value)} />
         <div className="filter-tabs">
           {(creditsOnly ? CREDIT_FILTERS : FILTERS).map(([val, label]) => (
-            <button key={val} className={`filter-tab${filter === val ? ' active' : ''}`} onClick={() => setFilter(val)}>{label}</button>
+            <button key={val} className={`filter-tab${filter === val ? ' active' : ''}`} onClick={() => { setDash(null); setFilter(val) }}>{label}</button>
           ))}
         </div>
       </div>
