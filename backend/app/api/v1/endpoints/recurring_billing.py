@@ -99,6 +99,7 @@ class RecurringBillingOut(BaseModel):
     unpaused_next: date | None = None     # prochain cycle sans la pause (debut propose d'une pause)
     next_total: float = 0                 # montant de la prochaine facture, taxes comprises
     terms_days: int | None = None         # conditions : jours entre la facture et son echeance (fin du cycle)
+    barter_settlement: bool = False       # TASK-005.33 : chaque facture creee est « a regler en troc »
 
 
 class RecurringBillingCreate(BaseModel):
@@ -113,6 +114,7 @@ class RecurringBillingUpdate(BaseModel):
     name: str | None = None
     end_date: date | None = None
     clear_end_date: bool = False  # distingue « absent » de « retirer la date de fin »
+    barter_settlement: bool | None = None   # TASK-005.33
 
 
 class LineCreate(BaseModel):
@@ -136,7 +138,7 @@ def _out(rb: CompanyRecurringBilling) -> RecurringBillingOut:
         lines=[LineOut.model_validate(l) for l in rb.lines],
         subtotal=round(sum(l.qty * l.unit_price for l in rb.lines), 2),
         pause_start=rb.pause_start, pause_end=rb.pause_end, unpaused_next=_unpaused_next(rb),
-        next_total=_next_total(rb),
+        next_total=_next_total(rb), barter_settlement=rb.barter_settlement,
     )
 
 
@@ -236,6 +238,12 @@ async def update_recurring_billing(rb_id: uuid.UUID, payload: RecurringBillingUp
         data.pop("end_date", None)
     if data.get("end_date") and data["end_date"] < data.get("start_date", rb.start_date):
         raise HTTPException(status_code=400, detail="La date de fin doit suivre la date de début")
+    if "barter_settlement" in data:                     # TASK-005.33
+        if data["barter_settlement"] is None:
+            data.pop("barter_settlement")
+        elif data["barter_settlement"]:
+            from app.api.v1.endpoints.settings import require_barter
+            await require_barter(db)
     for k, v in data.items():
         setattr(rb, k, v)
     await db.commit()
@@ -294,6 +302,7 @@ class LineUpdate(BaseModel):
     description: str | None = None
     qty: float | None = None
     unit_price: float | None = None
+    catalogue_item_id: uuid.UUID | None = None     # TASK-006.44 : article du catalogue de la ligne (null = aucun)
 
 
 @router.put("/recurring-billing/lines/{line_id}", response_model=LineOut)
@@ -302,7 +311,7 @@ async def update_line(line_id: uuid.UUID, payload: LineUpdate, db: AsyncSession 
     if not line:
         raise HTTPException(status_code=404, detail="Ligne introuvable")
     for k, v in payload.model_dump(exclude_unset=True).items():
-        if v is not None:
+        if v is not None or k == "catalogue_item_id":
             setattr(line, k, v)
     await db.commit()
     return line
@@ -446,11 +455,14 @@ async def create_recurring_invoice(db: AsyncSession, rb: CompanyRecurringBilling
         recurrence_frequency=rb.frequency,
         recurrence_next_date=cycle_end,
         recurring_billing_id=rb.id,
+        barter_settlement=rb.barter_settlement,   # TASK-005.33 : marque troc de la facture periodique
     )
     if issue:
         inv.status, inv.transmission_status = "envoyee", "non_transmise"
     db.add(inv)
     await db.flush()
+    from app.core.client_status import ensure_client_status
+    await ensure_client_status(db, inv.company_id)      # TASK-002.21
     sort_order = 0
     for line in rb.lines:
         db.add(InvoiceLine(

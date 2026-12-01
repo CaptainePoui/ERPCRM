@@ -134,6 +134,13 @@ export default function CatalogueDetail() {
             <InlineField label="Type" value={item.type} onSave={v => save('type', v)}
               options={[{ value: 'service', label: 'Service' }, { value: 'materiel', label: 'Matériel' }, { value: 'connaissance', label: 'Connaissance' }]} />
             <InlineField label="Prix (CAD)" value={String(item.price)} onSave={v => save('price', parseFloat(v) || 0)} type="number" />
+            {item.type === 'service' && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, padding: '8px 0', cursor: 'pointer' }}
+                title="Sur la facture récurrente d'un client, chaque unité de ce service donne des minutes de support chaque mois (Admin › Configuration › Tickets) ; les tickets facturables les prennent en premier">
+                <input type="checkbox" checked={!!item.gives_support_minutes} onChange={e => save('gives_support_minutes', e.target.checked)} />
+                Donne des minutes de support par mois (facture récurrente)
+              </label>
+            )}
             {item.type === 'connaissance' && (
               <>
                 <InlineField label="Multiplicateur taux horaire" value={item.rate_multiplier != null ? String(item.rate_multiplier) : ''}

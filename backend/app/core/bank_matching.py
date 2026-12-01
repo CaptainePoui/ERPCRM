@@ -426,11 +426,55 @@ async def apply_rules(db: AsyncSession, account_id=None, only_key: str | None = 
     if account_id:
         q = q.where(BankTransaction.account_id == account_id)
     n = 0
+    rest = []
     for tx in (await db.execute(q)).scalars().all():
         cid = by_key.get(payee_key(tx.payee))
         if cid:
             tx.company_id, tx.company_source = cid, "rule"
             n += 1
+        else:
+            rest.append(tx)
+    if rest and not only_key:
+        n += await _rules_from_history(db, rest, {r.payee_key: r for r in rules})
+    return n
+
+
+async def _rules_from_history(db: AsyncSession, txs: list, rules: dict) -> int:
+    """TASK-042.18 (Philippe 2026-11-13 : « je trouve assez con que je sois en train de créer un système
+    d'automatisation où l'automatisation ne marche pas ») : un payeur dont les dépôts déjà associés (à la main ou par
+    la reprise de l'historique, qui n'avait créé aucune règle) vont TOUS au même client, au moins 2 fois, est reconnu :
+    la règle bénéficiaire -> client est créée, comme « Accepter » à l'écran. Jamais un virement générique ni un
+    processeur de cartes (ils versent pour plusieurs clients)."""
+    keys = {payee_key(t.payee) for t in txs if not generic_transfer(t) and not card_processor(t.payee)}
+    keys.discard("")
+    if not keys:
+        return 0
+    hist: dict = {}
+    for p, cid in (await db.execute(select(BankTransaction.payee, BankTransaction.company_id).where(
+            BankTransaction.status == "matched", BankTransaction.amount > 0, BankTransaction.company_id.is_not(None),
+            BankTransaction.payee.is_not(None)))).all():
+        k = payee_key(p)
+        if k in keys:
+            hist.setdefault(k, []).append(cid)
+    n, learned = 0, {}
+    for tx in txs:
+        k = payee_key(tx.payee)
+        if k not in learned:
+            h = hist.get(k) or []
+            if len(h) < 2 or len(set(h)) != 1 or (rules.get(k) and rules[k].company_id):
+                learned[k] = None
+                continue
+            learned[k] = h[0]
+            if rules.get(k):                   # bénéficiaire déjà connu comme fournisseur (retraits)
+                rules[k].company_id = h[0]
+            else:
+                rules[k] = BankPayeeRule(payee_key=k, payee_label=tx.payee.strip()[:255], company_id=h[0])
+                db.add(rules[k])
+        if learned[k]:
+            tx.company_id, tx.company_source = learned[k], "rule"
+            n += 1
+    if n:
+        await db.flush()
     return n
 
 

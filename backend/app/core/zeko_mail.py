@@ -159,18 +159,21 @@ async def upcoming_rdv(db, msg) -> list[dict]:
     """RDV a venir (et ceux d'aujourd'hui) relies a ce client par leur ticket -- compagnie ou contact du courriel."""
     from app.core import google_calendar
     from app.models.ticket import Ticket
+    from app.models.appointment import Appointment
     conds = []
     if msg.company_id:
-        conds.append(Ticket.company_id == msg.company_id)
+        conds += [Ticket.company_id == msg.company_id, Appointment.company_id == msg.company_id]
     if msg.contact_id:
-        conds.append(Ticket.contact_id == msg.contact_id)
+        conds += [Ticket.contact_id == msg.contact_id, Appointment.contact_id == msg.contact_id]
     if not conds:
         return []
     from sqlalchemy import or_
-    tickets = (await db.execute(select(Ticket).where(Ticket.google_calendar_event_id.is_not(None), or_(*conds)))).scalars().all()
-    if not tickets:
+    # TASK-015.21 : les RDV vivent dans appointments, plusieurs par ticket, chacun avec son contact
+    rows = (await db.execute(select(Appointment, Ticket).join(Ticket, Ticket.id == Appointment.ticket_id).where(
+        Appointment.google_event_id.is_not(None), Appointment.status == "confirme", or_(*conds)))).all()
+    if not rows:
         return []
-    by_event = {t.google_calendar_event_id: t for t in tickets}
+    by_event = {a.google_event_id: t for a, t in rows}
     now = datetime.now(timezone.utc)
     events = await google_calendar.list_events(db, now - timedelta(hours=12), now + timedelta(days=_lookahead()))
     out = []

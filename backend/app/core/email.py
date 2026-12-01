@@ -125,59 +125,60 @@ _TICKET_OPEN_TMPL = """\
 </html>
 """
 
-_TICKET_CLOSE_TMPL = """\
+_TICKET_SUMMARY_TMPL = """\
 <!DOCTYPE html>
 <html>
-<head><meta charset="utf-8">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
+  /* TASK-006.32 : s'adapte à la fenêtre (étroit sur un cellulaire, large sur un grand écran) */
   body { font-family: Arial, sans-serif; color: #333; margin: 0; padding: 0; background: #f5f7fa; }
-  .wrap { max-width: 620px; margin: 20px auto; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px #0001; }
-  .header { background: #1e8449; color: #fff; padding: 20px 28px; }
-  .header h2 { margin: 0; font-size: 18px; }
-  .header .sub { font-size: 13px; opacity: .8; margin-top: 4px; }
-  .body { padding: 24px 28px; }
-  .label { font-size: 11px; text-transform: uppercase; color: #888; letter-spacing: .05em; margin-bottom: 4px; }
-  .value { font-size: 15px; margin-bottom: 16px; }
-  .summary-table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
-  .summary-table th { text-align: left; padding: 6px 10px; background: #f0f4f8; font-size: 12px; text-transform: uppercase; color: #555; }
-  .summary-table td { padding: 8px 10px; border-top: 1px solid #f0f4f8; font-size: 13px; vertical-align: top; }
-  .total-box { background: #d5f5e3; border-radius: 6px; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-  .total-box .lbl { font-size: 13px; color: #1e8449; }
-  .total-box .val { font-size: 20px; font-weight: bold; color: #1e8449; }
-  .footer { background: #f0f4f8; padding: 14px 28px; font-size: 12px; color: #888; }
+  .wrap { width: 94%; max-width: 1000px; margin: 20px auto; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px #0001; }
+  .header { background: {{ color }}; color: #fff; padding: 22px 32px; }
+  .header h2 { margin: 0; font-size: 22px; }
+  .header .sub { font-size: 15px; opacity: .85; margin-top: 6px; }
+  .body { padding: 26px 32px; font-size: 16px; line-height: 1.55; }
+  .intro { font-size: 17px; margin-bottom: 18px; }
+  .meta { color: #555; margin-bottom: 18px; }
+  .total { display: inline-block; background: #f0f4f8; border-radius: 6px; padding: 10px 16px; margin-bottom: 22px; color: {{ color }}; }
+  .total b { font-size: 20px; }
+  .h { font-size: 13px; text-transform: uppercase; color: #888; letter-spacing: .05em; margin: 8px 0 12px; }
+  .e { border-left: 4px solid #cbd5e1; background: #f8fafc; border-radius: 0 6px 6px 0; padding: 12px 16px; margin-bottom: 12px; }
+  .e.tech { border-left-color: {{ color }}; }
+  .e .who { font-size: 14px; color: #555; margin-bottom: 6px; }
+  .e .who b { color: #222; }
+  .e .txt { white-space: pre-wrap; word-break: break-word; }
+  .footer { background: #f0f4f8; padding: 16px 32px; font-size: 13px; color: #888; }
+  @media (max-width: 600px) {
+    .wrap { width: 100%; margin: 0; border-radius: 0; }
+    .header, .body, .footer { padding-left: 16px; padding-right: 16px; }
+    .body { font-size: 15px; }
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="header">
-    <h2>Ticket fermé — #{{ ticket_id_short }}</h2>
-    <div class="sub">{{ ticket_title }}</div>
+    <h2>{{ heading }} — #{{ ticket_id_short }}</h2>
+    <div class="sub">{{ ticket_title|e }}</div>
   </div>
   <div class="body">
-    <div class="label">Compagnie</div>
-    <div class="value">{{ company_name }}{% if contact_name %} · {{ contact_name }}{% endif %}</div>
+    <div class="intro">{{ intro }}</div>
+    <div class="meta">{{ company_name|e }}{% if contact_name %} · {{ contact_name|e }}{% endif %}</div>
+    <div class="total">Temps total travaillé : <b>{{ total_hours }} h {{ "%02d"|format(total_mins) }}</b></div>
+    {% for g in gifts %}
+    <div class="total" style="color:#047857">🎁 Temps offert par {{ g.who|e }} : <b>{{ g.label }}</b>{% if g.reason %} — {{ g.reason|e }}{% endif %}</div>
+    {% endfor %}
 
-    <div class="total-box">
-      <div class="lbl">Temps total travaillé</div>
-      <div class="val">{{ total_hours }}h {{ total_mins }}min</div>
+    <div class="h">Toute l'histoire du ticket</div>
+    {% for e in entries %}
+    <div class="e {{ e.kind }}">
+      <div class="who"><b>{{ e.who|e }}</b> · {{ e.when }}</div>
+      <div class="txt">{% if e.parts %}{% for p in e.parts %}{% if not loop.first %}<br><br>{% endif %}<span data-msg="{{ p.id|e }}">{{ p.text|e }}</span>{% endfor %}{% else %}{{ e.text|e }}{% endif %}</div>
     </div>
-
-    <div class="label">Détail des interventions</div>
-    <table class="summary-table">
-      <thead><tr><th>Date</th><th>Technicien</th><th>Description</th></tr></thead>
-      <tbody>
-        {% for e in entries %}
-        <tr>
-          <td>{{ e.worked_at }}</td>
-          <td>{{ e.tech }}</td>
-          <td style="white-space: pre-wrap">{{ e.description }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    {% endfor %}
   </div>
   <div class="footer">
-    Merci de nous avoir fait confiance · Simple IP · support@simpleip.tel
+    Pour nous répondre, répondez simplement à ce courriel. · Merci de nous avoir fait confiance · Simple IP · support@simpleip.tel
   </div>
 </div>
 </body>
@@ -361,22 +362,39 @@ _RDV_CONFIRM_TMPL = """\
   .label { font-size: 11px; text-transform: uppercase; color: #888; letter-spacing: .05em; margin-bottom: 4px; }
   .value { font-size: 15px; margin-bottom: 16px; }
   .footer { background: #f0f4f8; padding: 14px 28px; font-size: 12px; color: #888; }
+  a.cal { display: inline-block; margin: 0 6px 8px 0; padding: 7px 12px; border: 1px solid #1F5AA6; border-radius: 6px;
+          color: #1F5AA6; text-decoration: none; font-size: 13px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="header">
-    <h2>Rendez-vous confirmé — {{ label }}</h2>
+    <h2>{% if moved %}Rendez-vous déplacé{% else %}Rendez-vous confirmé{% endif %} — {{ label }}</h2>
   </div>
   <div class="body">
-    <div class="label">Date et heure</div>
+    {% if moved %}
+    <div class="value">Votre rendez-vous a été déplacé. Si votre agenda ne s'est pas mis à jour tout seul, ajoutez la nouvelle date
+      avec un des boutons ci-dessous et supprimez l'ancienne.</div>
+    {% endif %}
+    <div class="label">{% if moved %}Nouvelle date et heure{% else %}Date et heure{% endif %}</div>
     <div class="value">{{ date_label }} à {{ time }} ({{ duration_label }})</div>
+    {% if moved and old_label %}
+    <div class="label">Ancienne date</div>
+    <div class="value" style="color:#888;text-decoration:line-through">{{ old_label }}</div>
+    {% endif %}
     {% if address %}
     <div class="label">Adresse de la visite</div>
     <div class="value">{{ address }}</div>
     {% endif %}
+    {% if description %}
     <div class="label">Description</div>
     <div class="value">{{ description }}</div>
+    {% endif %}
+    <div class="label">Ajouter à mon agenda</div>
+    <div class="value">
+      <a class="cal" href="{{ links.google }}">Google Agenda</a>
+      <a class="cal" href="{{ links.ics }}">Outlook / autre agenda</a>
+    </div>
   </div>
   <div class="footer">
     Simple IP · support@simpleip.tel
@@ -405,8 +423,10 @@ def build_ics_invite(
     summary: str,
     description: str,
     location: str | None,
-    attendee_email: str,
+    attendee_email: str | None,
     attendee_name: str,
+    sequence: int = 0,
+    method: str = "REQUEST",
 ) -> str:
     """Invitation calendrier standard (RFC 5545) -- comme Zoho/Google Calendar,
     fonctionne avec n'importe quel client courriel (Gmail, Outlook, Apple Mail),
@@ -418,7 +438,7 @@ def build_ics_invite(
         "VERSION:2.0",
         "PRODID:-//Simple IP//RDV//FR",
         "CALSCALE:GREGORIAN",
-        "METHOD:REQUEST",
+        f"METHOD:{method}",
         "BEGIN:VEVENT",
         f"UID:{uid}@simpleip.tel",
         f"DTSTAMP:{fmt(datetime.now(timezone.utc))}",
@@ -431,9 +451,12 @@ def build_ics_invite(
         lines.append(f"LOCATION:{_ics_escape(location)}")
     lines += [
         f"ORGANIZER;CN=Simple IP:mailto:{settings.SMTP_FROM}",
-        f"ATTENDEE;CN={_ics_escape(attendee_name)};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{attendee_email}",
+    ]
+    if attendee_email:
+        lines.append(f"ATTENDEE;CN={_ics_escape(attendee_name)};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{attendee_email}")
+    lines += [
         "STATUS:CONFIRMED",
-        "SEQUENCE:0",
+        f"SEQUENCE:{sequence}",
         "END:VEVENT",
         "END:VCALENDAR",
     ]
@@ -456,7 +479,7 @@ def _html_part(html_body: str, images: list[tuple[str, bytes, str]]):
     return rel
 
 
-async def _send(to_email: str, subject: str, html_body: str, tracking_entity_type: str | None = None, tracking_entity_id=None, ics_content: str | None = None, attachment: tuple[str, bytes, str] | None = None, signature: str | None = None, function: str | None = None) -> bool:
+async def _send(to_email: str, subject: str, html_body: str, tracking_entity_type: str | None = None, tracking_entity_id=None, ics_content: str | None = None, attachment: tuple[str, bytes, str] | None = None, signature: str | None = None, function: str | None = None, cc: list[str] | None = None) -> bool:
     """Send email. Returns True on success, False if SMTP not configured or on error.
     attachment: (filename, content_bytes, mime_subtype) -- ex: ("rapport.csv", b"...", "csv").
     signature: HTML de la signature de l'employe (courriels de communication seulement, core/signature.py).
@@ -500,6 +523,8 @@ async def _send(to_email: str, subject: str, html_body: str, tracking_entity_typ
     else:
         msg["From"] = f"{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM}>"
     msg["To"] = to_email
+    if cc:                      # TASK-015.21 : les autres contacts du ticket (aiosmtplib envoie aussi aux adresses du Cc)
+        msg["Cc"] = ", ".join(cc)
     try:
         port = box["port"] if box else settings.SMTP_PORT
         use_tls = port == 465
@@ -533,6 +558,7 @@ async def send_ticket_open_email(
     portal_url: str,
     signature: str | None = None,
     ticket_number: str | None = None,
+    cc: list[str] | None = None,
 ) -> bool:
     ctx = dict(
         ticket_id_short=ticket_number or ticket_id[:8].upper(),
@@ -545,7 +571,7 @@ async def send_ticket_open_email(
     )
     html = _render(_TICKET_OPEN_TMPL, ctx)
     subject = f"[Ticket #{ticket_number or ticket_id[:8].upper()}] Ticket ouvert — {ticket_title}"
-    return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, signature=signature, function="tickets")
+    return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, signature=signature, function="tickets", cc=cc)
 
 
 async def send_ticket_entry_email(
@@ -585,7 +611,24 @@ async def send_ticket_entry_email(
     return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, function="tickets")
 
 
-async def send_ticket_close_email(
+# TASK-006.30 : un modèle par bouton du ticket (même gabarit, titre/sujet/couleur/phrase propres à chacun).
+# Le sujet garde EXACTEMENT « [Ticket #XXX] » au début : services/imap_poller.py s'en sert pour rattacher la
+# réponse du client au ticket (« [Ticket fermé #...] » ne matchait jamais, ancien bug).
+# Philippe 2026-11-17 : une seule couleur pour les courriels du ticket, le bleu du logo Simple IP (mesuré sur
+# storage/branding/invoice_logo.png, médiane des pixels bleus) -- pas une couleur par type de courriel.
+TICKET_BLUE = "#194FA5"
+TICKET_SUMMARY_KINDS = {
+    "attente": {"heading": "Ticket en attente de votre réponse", "subject": "En attente de votre réponse", "color": TICKET_BLUE,
+                "intro": "Nous avons besoin de votre réponse pour continuer. Répondez simplement à ce courriel."},
+    "suivi":   {"heading": "Suivi de votre ticket", "subject": "Suivi", "color": TICKET_BLUE,
+                "intro": "Voici où nous en sommes dans votre ticket."},
+    "ferme":   {"heading": "Ticket fermé", "subject": "Ticket fermé", "color": TICKET_BLUE,
+                "intro": "Votre ticket est maintenant fermé. Si le problème revient, répondez simplement à ce courriel."},
+}
+
+
+async def send_ticket_summary_email(
+    kind: str,
     to_email: str,
     ticket_id: str,
     ticket_title: str,
@@ -595,7 +638,18 @@ async def send_ticket_close_email(
     entries: list[dict],
     signature: str | None = None,
     ticket_number: str | None = None,
+    cc: list[str] | None = None,
+    gifts: list[dict] | None = None,
 ) -> bool:
+    subject, html = render_ticket_summary(kind, ticket_id, ticket_title, company_name, contact_name, total_minutes, entries, ticket_number, gifts)
+    return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, signature=signature, function="tickets", cc=cc)
+
+
+def render_ticket_summary(kind: str, ticket_id: str, ticket_title: str, company_name: str, contact_name: str | None,
+                          total_minutes: int, entries: list[dict], ticket_number: str | None = None,
+                          gifts: list[dict] | None = None) -> tuple[str, str]:
+    """Sujet et HTML du courriel du ticket au client -- le même pour l'envoi et pour l'aperçu (TASK-006.37)."""
+    k = TICKET_SUMMARY_KINDS[kind]
     ctx = dict(
         ticket_id_short=ticket_number or ticket_id[:8].upper(),
         ticket_title=ticket_title,
@@ -604,15 +658,13 @@ async def send_ticket_close_email(
         total_minutes=total_minutes,
         total_hours=total_minutes // 60,
         total_mins=total_minutes % 60,
-        entries=entries,       # messages du technicien (TASK-006.5 : plus de duree par ligne, un seul temps total)
+        entries=entries,       # TASK-006.32 : toute l'histoire {kind: tech|client, who, when, text}, sans les messages de Zéko
+        heading=k["heading"], intro=k["intro"], color=k["color"],
+        gifts=gifts or [],     # TASK-006.53 : temps offert et par qui (courriel « Ticket fermé »)
     )
-    html = _render(_TICKET_CLOSE_TMPL, ctx)
-    # ⚠️ Bug corrige : le tag devait rester EXACTEMENT "[Ticket #XXXXXXXX]" pour que
-    # imap_poller.py (regex \[Ticket #([A-F0-9]{8})\]) puisse reconnaitre une reponse
-    # du client -- "[Ticket fermé #...]" ne matchait jamais, brisant la reouverture
-    # automatique par reponse courriel sur un ticket ferme/facture.
-    subject = f"[Ticket #{ticket_number or ticket_id[:8].upper()}] {ticket_title} — Résumé"
-    return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, signature=signature, function="tickets")
+    html = _render(_TICKET_SUMMARY_TMPL, ctx)
+    subject = f"[Ticket #{ticket_number or ticket_id[:8].upper()}] {ticket_title} — {k['subject']}"
+    return subject, html
 
 
 async def send_invoice_email(
@@ -700,6 +752,52 @@ async def send_task_reminder_email(
     return await _send(to_email, subject, html, tracking_entity_type="task", tracking_entity_id=task_id)
 
 
+_ICS_KEY_SUFFIX = "|rdv-ics"     # cle distincte : ce lien ne peut jamais servir de jeton de connexion
+
+
+def rdv_sequence() -> int:
+    """Numero de version de l'invitation (RFC 5545 SEQUENCE) : toujours plus grand a chaque changement, sans rien
+    garder en base -- minutes depuis 2026-01-01. La 1re invitation est 0, chaque deplacement la remplace."""
+    return int((datetime.now(timezone.utc) - datetime(2026, 1, 1, tzinfo=timezone.utc)).total_seconds() // 60)
+
+
+def rdv_ics_token(uid: str, start_utc: datetime, end_utc: datetime, summary: str, description: str,
+                  location: str | None, sequence: int) -> str:
+    from datetime import timedelta
+    from jose import jwt
+    return jwt.encode({"u": uid, "s": start_utc.isoformat(), "e": end_utc.isoformat(), "t": summary,
+                       "d": description or "", "l": location or "", "q": sequence,
+                       "exp": end_utc + timedelta(days=60)},
+                      settings.SECRET_KEY + _ICS_KEY_SUFFIX, algorithm=settings.ALGORITHM)
+
+
+def rdv_ics_from_token(token: str) -> str | None:
+    """Invitation a ouvrir dans Outlook de bureau / Apple Calendar (lien public du courriel). Meme UID que la piece
+    jointe : ouvrir celle d'un deplacement remplace l'ancien RDV au lieu d'en creer un 2e."""
+    from jose import JWTError, jwt
+    try:
+        d = jwt.decode(token, settings.SECRET_KEY + _ICS_KEY_SUFFIX, algorithms=[settings.ALGORITHM])
+    except JWTError:
+        return None
+    return build_ics_invite(uid=d["u"], start_utc=datetime.fromisoformat(d["s"]), end_utc=datetime.fromisoformat(d["e"]),
+                            summary=d["t"], description=d["d"], location=d["l"] or None, attendee_email=None,
+                            attendee_name="", sequence=d["q"], method="PUBLISH")
+
+
+def rdv_calendar_links(uid: str, start_utc: datetime, end_utc: datetime, summary: str, description: str,
+                       location: str | None, sequence: int) -> dict:
+    """Liens « Ajouter a mon agenda » du courriel (Philippe 2026-11-18 / 19 : Google Agenda, Outlook / autre agenda)."""
+    from urllib.parse import urlencode
+    g = lambda dt: dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    google = "https://calendar.google.com/calendar/render?" + urlencode({
+        "action": "TEMPLATE", "text": summary, "dates": f"{g(start_utc)}/{g(end_utc)}",
+        "details": description or "", "location": location or ""})
+    token = rdv_ics_token(uid, start_utc, end_utc, summary, description, location, sequence)
+    # « Outlook / autre agenda » : le fichier s'ouvre dans tout agenda (Outlook Windows / en ligne, Apple…) ;
+    # 2 boutons seulement (Philippe 2026-11-19 : « ça fait beaucoup de boutons »)
+    return {"google": google, "ics": f"{settings.PUBLIC_BASE_URL}/api/v1/track/rdv/{token}.ics"}
+
+
 async def send_rdv_confirmation_email(
     to_email: str,
     appointment_id: str,
@@ -712,7 +810,13 @@ async def send_rdv_confirmation_email(
     attendee_name: str,
     start_utc: datetime,
     end_utc: datetime,
+    moved: bool = False,
+    old_label: str | None = None,
 ) -> bool:
+    """Confirmation, ou « Rendez-vous déplacé » (moved) : meme UID (appointment_id) et SEQUENCE plus grande, donc
+    Gmail / Outlook deplacent le RDV deja dans l'agenda au lieu d'en ajouter un 2e."""
+    summary = f"{label} — Simple IP"
+    sequence = rdv_sequence() if moved else 0
     ctx = dict(
         label=label,
         date_label=date_label,
@@ -720,18 +824,22 @@ async def send_rdv_confirmation_email(
         duration_label=duration_label,
         address=address,
         description=description,
+        moved=moved,
+        old_label=old_label,
+        links=rdv_calendar_links(appointment_id, start_utc, end_utc, summary, description, address, sequence),
     )
     html = _render(_RDV_CONFIRM_TMPL, ctx)
-    subject = f"Rendez-vous confirmé — {label}"
+    subject = f"Rendez-vous {'déplacé' if moved else 'confirmé'} — {label}"
     ics = build_ics_invite(
         uid=appointment_id,
         start_utc=start_utc,
         end_utc=end_utc,
-        summary=f"{label} — Simple IP",
+        summary=summary,
         description=description,
         location=address,
         attendee_email=to_email,
         attendee_name=attendee_name,
+        sequence=sequence,
     )
     return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=appointment_id, ics_content=ics)
 

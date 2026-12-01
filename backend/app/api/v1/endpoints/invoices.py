@@ -215,6 +215,18 @@ async def _check_can_delete_issued(inv: Invoice, db: AsyncSession) -> None:
         raise HTTPException(status_code=400, detail=f"{inv.number} est réglée en partie par un échange : retirez-la d'abord de l'échange")
 
 
+async def _check_can_delete_issued_credit(inv: Invoice, db: AsyncSession) -> None:
+    from app.models.client_payment import CreditAllocation
+    from app.models.bank_account import ClientRefund
+    lock = await _tax_lock_date(db)
+    if lock and inv.issue_date <= lock:
+        raise HTTPException(status_code=400, detail=f"{inv.number} est daté dans une période de taxes déjà déclarée (jusqu'au {lock}) : il ne se supprime pas")
+    if (await db.execute(select(func.count()).select_from(CreditAllocation).where(CreditAllocation.credit_invoice_id == inv.id))).scalar():
+        raise HTTPException(status_code=400, detail=f"{inv.number} est appliqué à une facture : retirez d'abord son application")
+    if (await db.execute(select(func.count()).select_from(ClientRefund).where(ClientRefund.credit_invoice_id == inv.id))).scalar():
+        raise HTTPException(status_code=400, detail=f"{inv.number} a été remboursé au client : retirez d'abord le remboursement")
+
+
 async def _build_out(inv: Invoice, db: AsyncSession) -> InvoiceOut:
     from app.api.v1.endpoints.payments import credited_amounts
     stats = await get_open_stats(db, "invoice", [inv.id])
@@ -360,6 +372,8 @@ async def create_invoice(payload: InvoiceCreate, db: AsyncSession = Depends(get_
     )
     db.add(inv)
     await db.flush()
+    from app.core.client_status import ensure_client_status
+    await ensure_client_status(db, inv.company_id)      # TASK-002.21 : une facture = la pastille « client »
     await db.refresh(inv)
     # reload with relations
     inv = await _get_inv(inv.id, db)
@@ -394,6 +408,8 @@ async def invoices_dashboard(db: AsyncSession = Depends(get_db), _: User = Depen
             out["troc"] += bal
         co = by_co.setdefault(inv.company_id, {"company_id": str(inv.company_id), "name": name, "owed": D0, "overdue": D0, "n": 0})
         co["owed"] += bal; co["n"] += 1
+        if inv.barter_settlement:
+            continue      # TASK-059.1 (Philippe 2026-11-16) : une dette en troc n'est ni en retard ni a venir, elle est comptee a part
         if inv.due_date and inv.due_date < today:
             out["overdue"] += bal; out["overdue_n"] += 1; co["overdue"] += bal
             days = (today - inv.due_date).days
@@ -426,6 +442,29 @@ async def invoices_dashboard(db: AsyncSession = Depends(get_db), _: User = Depen
             "top": [{**c, "owed": f(c["owed"]), "overdue": f(c["overdue"])} for c in top]}
 
 
+@router.get("/credits-dashboard")
+async def credits_dashboard(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-059 : tableau de bord des factures d'avoir -- ce mois-ci / mois passe / cette annee (montants positifs),
+    pas encore appliques, brouillons, clients qui en ont recu le plus cette annee."""
+    today = clock.today()
+    m0 = today.replace(day=1); p0 = (m0 - timedelta(days=1)).replace(day=1); y0 = today.replace(month=1, day=1)
+    issued = (Invoice.credit_of_id.is_not(None), Invoice.status.not_in(["brouillon", "annulee"]))
+    async def agg(*where):
+        n, t = (await db.execute(select(func.count(), func.coalesce(func.sum(-Invoice.total), 0)).where(*where))).one()
+        return {"n": n, "amount": float(t)}
+    top = (await db.execute(select(Company.id, Company.name, func.count(), func.sum(-Invoice.total)).join(Company, Company.id == Invoice.company_id)
+           .where(*issued, Invoice.issue_date >= y0, Invoice.issue_date <= today).group_by(Company.id, Company.name)
+           .order_by(func.sum(-Invoice.total).desc()).limit(3))).all()
+    return {
+        "month": await agg(*issued, Invoice.issue_date >= m0, Invoice.issue_date <= today),
+        "prev": await agg(*issued, Invoice.issue_date >= p0, Invoice.issue_date < m0),
+        "year": await agg(*issued, Invoice.issue_date >= y0, Invoice.issue_date <= today),
+        "open": await agg(*issued, Invoice.status != "payee"),
+        "drafts": await agg(Invoice.credit_of_id.is_not(None), Invoice.status == "brouillon"),
+        "top": [{"company_id": str(i), "name": n, "n": c, "amount": float(a)} for i, n, c, a in top],
+    }
+
+
 @router.get("/{invoice_id}", response_model=InvoiceOut)
 async def get_invoice(invoice_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     return await _build_out(await _get_inv(invoice_id, db), db)
@@ -435,26 +474,38 @@ class SendInvoicePayload(BaseModel):
     to_email: str
 
 
-@router.post("/{invoice_id}/send", response_model=InvoiceOut)
-async def send_invoice(invoice_id: uuid.UUID, payload: SendInvoicePayload, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
-    """Envoie la facture par courriel (pixel de suivi integre -- TASK envoi facture)."""
-    inv = await _get_inv(invoice_id, db)
-    await send_invoice_email(
-        to_email=payload.to_email,
+async def email_invoice(db: AsyncSession, inv: Invoice, to_email: str) -> None:
+    """Envoie la facture par courriel et la marque transmise (brouillon -> envoyée). Partagé par le bouton « Envoyer » et
+    la fermeture d'un ticket avec « ✓ Fermer » (TASK-006.48). Ne fait pas le commit. Courriel pas parti -> RuntimeError."""
+    ok = await send_invoice_email(
+        to_email=to_email,
         invoice_id=str(inv.id),
         invoice_number=inv.number,
         company_name=inv.company.name,
         due_date=inv.due_date.strftime('%Y-%m-%d'),
-        lines=[{"description": l.description, "qty": l.qty, "unit_price": l.unit_price, "line_total": l.line_total} for l in inv.lines],
+        lines=[{"description": l.description, "qty": l.qty, "unit_price": l.unit_price, "line_total": l.line_total}
+               for l in sorted(inv.lines, key=lambda l: l.sort_order or 0)],
         total=inv.total,
     )
+    if ok is False:
+        raise RuntimeError("Le courriel de la facture n'a pas pu partir")
     inv.transmission_status = "courriel"
-    inv.transmitted_at, inv.transmitted_to = datetime.now(timezone.utc), payload.to_email[:500]   # TASK-005.32
+    inv.transmitted_at, inv.transmitted_to = datetime.now(timezone.utc), to_email[:500]   # TASK-005.32
     if inv.status == "brouillon":
         inv.status = "envoyee"
         await db.flush()
         from app.core.client_credit import on_issued
         await on_issued(db, inv)     # TASK-005.13 / 042.2 : l'echange (troc), puis le credit du client, paient la facture emise
+
+
+@router.post("/{invoice_id}/send", response_model=InvoiceOut)
+async def send_invoice(invoice_id: uuid.UUID, payload: SendInvoicePayload, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Envoie la facture par courriel (pixel de suivi integre -- TASK envoi facture)."""
+    inv = await _get_inv(invoice_id, db)
+    try:
+        await email_invoice(db, inv, payload.to_email)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
     await db.commit()
     inv = await _get_inv(invoice_id, db)
     return await _build_out(inv, db)
@@ -539,9 +590,12 @@ async def delete_invoice(invoice_id: uuid.UUID, db: AsyncSession = Depends(get_d
         # Facture emise (2026-10-26, Philippe : « le refus de supprimer les factures, c'est seulement si elles ont ete
         # entrees dans un rapport de taxes complete ») : supprimable si elle n'est pas datee dans une periode declaree
         # (tax_lock_date) et que rien ne s'y rattache (paiement, avoir, troc : a retirer d'abord). Un avoir emis : non.
+        # Avoir emis (2026-11-19, Philippe : « on supprime, je comprends pas que j'aie pas cette option ») : meme regle
+        # qu'une facture emise -- hors periode declaree, applique nulle part et pas rembourse.
         if inv.credit_of_id is not None:
-            raise HTTPException(status_code=400, detail="Un avoir émis ne se supprime pas : retirez son application ou annulez-le")
-        await _check_can_delete_issued(inv, db)
+            await _check_can_delete_issued_credit(inv, db)
+        else:
+            await _check_can_delete_issued(inv, db)
     # Pas de verrou de periode declaree ici (2026-10-07, Philippe : « s'ils sont en brouillon, ils ne faisaient pas
     # partie des taxes ou impots ») : un brouillon n'entre jamais dans les rapports de taxes ; une facture emise d'une
     # periode declaree ne peut toujours pas revenir en brouillon (_check_can_revert_to_draft), donc jamais etre supprimee.
@@ -796,6 +850,31 @@ async def mark_overdue(db: AsyncSession = Depends(get_db), _: User = Depends(get
 
 class CreditIn(BaseModel):
     gift: bool = False          # « Donner la facture » (Philippe 2026-11-05)
+
+
+@router.post("/{invoice_id}/credit-remainder", response_model=InvoiceOut, status_code=status.HTTP_201_CREATED)
+async def credit_invoice_remainder(invoice_id: uuid.UUID, payload: CreditIn | None = None, db: AsyncSession = Depends(get_db),
+                                   _: User = Depends(get_current_user)):
+    """TASK-005.33 (Philippe 2026-11-16) : créditer -- ou donner -- ce qui reste à payer sur une facture émise
+    (partiellement payée, en retard ou envoyée) : avoir du solde, émis et appliqué aussitôt. « Donner » : l'avoir
+    n'est pas envoyé au client. Renvoie l'avoir créé."""
+    from app.api.v1.endpoints.payments import settled_amounts
+    inv = await _get_inv(invoice_id, db)
+    if inv.credit_of_id is not None:
+        raise HTTPException(status_code=400, detail="Un avoir ne peut pas être crédité")
+    if inv.status in ("brouillon", "annulee"):
+        raise HTTPException(status_code=400, detail="Seule une facture émise peut être créditée")
+    paid = (await settled_amounts(db, [inv.id])).get(inv.id) or Decimal("0")
+    remainder = _money(Decimal(inv.total) - paid)
+    if remainder <= 0:
+        raise HTTPException(status_code=400, detail="Cette facture n'a plus de solde à créditer")
+    credit = await credit_remainder(db, inv, remainder)
+    if payload and payload.gift:
+        credit.transmission_status = "donnee"
+        credit.notes = f"Facture {inv.number} donnée : solde de {remainder} $ crédité"
+    await db.commit()
+    credit = await _get_inv(credit.id, db)
+    return await _build_out(credit, db)
 
 
 @router.post("/{invoice_id}/credit", response_model=InvoiceOut, status_code=status.HTTP_201_CREATED)

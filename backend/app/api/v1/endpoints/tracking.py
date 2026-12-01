@@ -52,3 +52,16 @@ async def list_opens(entity_type: str, entity_id: uuid.UUID, db: AsyncSession = 
         .order_by(EmailOpen.opened_at.desc())
     )
     return [EmailOpenOut(opened_at=o.opened_at) for o in result.scalars().all()]
+
+
+@router.get("/rdv/{token}.ics")
+async def rdv_ics(token: str):
+    """Endpoint PUBLIC : bouton « Outlook / autre agenda » du courriel de RDV (Philippe 2026-11-18/19). Le lien est signe
+    (core/email.rdv_ics_token) et porte tout le RDV : rien a lire en base, aucun identifiant devinable."""
+    from fastapi import HTTPException
+    from app.core.email import rdv_ics_from_token
+    ics = rdv_ics_from_token(token)
+    if not ics:
+        raise HTTPException(status_code=404, detail="Lien expiré")
+    return Response(content=ics, media_type="text/calendar; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="rendez-vous.ics"'})

@@ -9,13 +9,13 @@ import uuid
 from sqlalchemy import exists, select
 
 ALWAYS = ["general"]
-OPTIONAL = {"telephonie": "Téléphonie", "courriels": "Courriels", "provisionnement": "Provisionnement",
+OPTIONAL = {"telephonie": "Téléphonie", "courriels": "Courriels", "textos": "Textos", "provisionnement": "Provisionnement",
             "conversations": "Conversations"}
-ORDER = ["general", "telephonie", "courriels", "provisionnement", "conversations"]     # ordre de ContactDetail.jsx CONTACT_TABS
+ORDER = ["general", "telephonie", "courriels", "textos", "provisionnement", "conversations"]     # ordre de ContactDetail.jsx CONTACT_TABS
 # Philippe 2026-11-04 : « pourquoi Yoann a provisioning, il doit apparaître quand tu es hébergé (nouvelle pastille) » ->
 # Provisionnement seulement si le contact a un poste, ou si une pastille (la sienne, ou celle d'une de ses compagnies,
 # p. ex. « Hébergé ») l'apporte ; jamais par défaut.
-ON_DEMAND = {"provisionnement"}
+ON_DEMAND = {"provisionnement", "textos"}     # textos : seulement avec un cellulaire ou des textos (TASK-047.21)
 
 
 def clean(tabs) -> list[str]:
@@ -35,6 +35,10 @@ async def tabs_with_data(db, contact) -> set[str]:
         found.add("courriels")
     if (await db.execute(select(exists().where(Conversation.contact_id == contact.id)))).scalar():
         found.add("conversations")
+    # Textos (TASK-047.21) : un cellulaire à texter, ou des textos déjà reliés à lui
+    from app.models.sms import SmsMessage
+    if contact.mobile or (await db.execute(select(exists().where(SmsMessage.contact_id == contact.id)))).scalar():
+        found.add("textos")
     return found
 
 

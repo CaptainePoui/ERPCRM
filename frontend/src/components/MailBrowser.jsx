@@ -10,6 +10,7 @@ import Autocomplete from './Autocomplete'
 import { MailRuleEditor } from './MailRules'
 import { openInMain } from '../utils/zekoBridge'
 import NewTicketModal from './NewTicketModal'
+import QuickNewCompany from './QuickNewCompany'
 import NewTaskModal from './NewTaskModal'
 import MailCompose from './MailCompose'
 import { downloadFile } from '../utils/download'
@@ -47,13 +48,25 @@ function ClassifyModal({ mail, onClose, onSaved }) {
   const [contact, setContact] = useState(mail.contact_id ? { id: mail.contact_id, label: mail.contact_name } : null)
   const [remember, setRemember] = useState(true)
   const [create, setCreate] = useState(true)
+  const [rememberCompany, setRememberCompany] = useState(true)
+  const [guess, setGuess] = useState('')              // TASK-047.23 : nom lu dans la signature (programme), sinon le domaine
+  const [newCompany, setNewCompany] = useState(null)  // nom de départ de « Nouvelle compagnie » (null = fermée)
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
+  const incoming = mail.direction !== 'out'
 
   useEffect(() => {
     api.get('/v1/companies').then(r => setCompanies(r.data))
     api.get('/v1/contacts').then(r => setContacts(r.data))
+    if (incoming && !mail.company_id) api.get(`/v1/mail/${mail.id}/sender`).then(r => setGuess(r.data?.suggestion?.new_company || '')).catch(() => {})
   }, [])
+
+  function afterCompanyCreated(c) {
+    setCompanies(prev => prev.some(x => x.id === c.id) ? prev : [...prev, c])
+    setCompany({ id: c.id, label: c.name })
+    setContact(null)
+    setNewCompany(null)
+  }
 
   const companyItems = companies.map(c => ({ id: c.id, label: c.name, sub: c.account_number, search: [c.legal_name, c.account_number] }))
   const contactItems = contacts
@@ -69,17 +82,25 @@ function ClassifyModal({ mail, onClose, onSaved }) {
     setSaving(true); setErr('')
     try {
       const r = await api.put(`/v1/mail/${mail.id}/classify`, clear ? { company_id: null, contact_id: null, remember: false }
-        : { company_id: company?.id || null, contact_id: contact?.id || null, remember: remember && mail.direction !== 'out', create_contact: !contact && create && mail.direction !== 'out' })
+        : { company_id: company?.id || null, contact_id: contact?.id || null, remember: remember && incoming, create_contact: !contact && create && incoming,
+            remember_company: !contact && !create && rememberCompany && incoming })
       onSaved(r.data)
     } catch (e) { setErr(e.response?.data?.detail || 'Erreur') } finally { setSaving(false) }
   }
 
   return (
+    <>
     <div className="modal-overlay" style={{ zIndex: 300 }}>
       <div className="modal-box" style={{ maxWidth: 480 }} onClick={e => e.stopPropagation()}>
         <h3 className="modal-title">Classer le courriel</h3>
         <p style={{ fontSize: 13, color: 'var(--c-muted)', marginTop: -6 }}>{mail.direction === 'out' ? `Envoyé à : ${mail.to_addrs}` : `De : ${mail.from_name ? `${mail.from_name} <${mail.from_email}>` : mail.from_email}`}</p>
-        <Autocomplete label="Compagnie" items={companyItems} value={company} onSelect={setCompany} placeholder="Rechercher une compagnie..." autoFocus />
+        <Autocomplete label="Compagnie" items={companyItems} value={company} onSelect={setCompany} placeholder="Rechercher une compagnie..." autoFocus
+          onCreate={incoming ? name => setNewCompany(name) : undefined} />
+        {!company && incoming && (
+          <button type="button" className="btn-secondary" style={{ margin: '-4px 0 8px', fontSize: 13 }} onClick={() => setNewCompany(guess)}>
+            + Créer la compagnie{guess ? ` « ${guess} »` : ''}
+          </button>
+        )}
         <Autocomplete label="Contact" items={contactItems} value={contact} onSelect={pickContact} placeholder="Rechercher un contact..." openOnFocus={!!company} />
         {contact && mail.direction !== 'out' && (
           <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 13, margin: '6px 0 4px' }}>
@@ -93,6 +114,12 @@ function ClassifyModal({ mail, onClose, onSaved }) {
             <span>Créer le contact « {mail.from_name || mail.from_email} » ({mail.from_email}) dans cette compagnie : ses prochains courriels iront directement dans sa fiche (téléphone et titre lus dans sa signature)</span>
           </label>
         )}
+        {company && !contact && !create && incoming && (
+          <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 13, margin: '6px 0 4px' }}>
+            <input type="checkbox" checked={rememberCompany} onChange={e => setRememberCompany(e.target.checked)} style={{ marginTop: 2 }} />
+            <span>Retenir {mail.from_email} pour cette compagnie : ses prochains courriels iront directement dans sa fiche</span>
+          </label>
+        )}
         {err && <div style={{ color: '#DC2626', fontSize: 13, marginTop: 8 }}>{err}</div>}
         <div className="modal-actions">
           {(mail.company_id || mail.contact_id) && <button className="btn-secondary" style={{ marginRight: 'auto' }} onClick={() => save(true)} disabled={saving}>Remettre « À classer »</button>}
@@ -101,6 +128,8 @@ function ClassifyModal({ mail, onClose, onSaved }) {
         </div>
       </div>
     </div>
+    {newCompany !== null && <QuickNewCompany initialName={newCompany} onCreated={afterCompanyCreated} onClose={() => setNewCompany(null)} />}
+    </>
   )
 }
 
@@ -366,9 +395,11 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
   const [askCompany, setAskCompany] = useState(false)   // TASK-047.4 : seulement a l'ouverture du courriel
   const [blocking, setBlocking] = useState(false)       // TASK-047.7
   const [junkMsg, setJunkMsg] = useState('')
+  const [zekoMsg, setZekoMsg] = useState('')          // TASK-006.33 : « Zéko, règle ce courriel »
+  const [zekoBusy, setZekoBusy] = useState(false)
 
   useEffect(() => {
-    setM(null); setErr(''); setAskCompany(false); setJunkMsg('')
+    setM(null); setErr(''); setAskCompany(false); setJunkMsg(''); setZekoMsg('')
     api.get(`/v1/mail/${id}`).then(r => { setM(r.data); onChanged?.({ ...r.data, is_read: true }); setAskCompany(r.data.company_choices?.length > 1) })
       .catch(e => setErr(e.response?.data?.detail || 'Courriel introuvable'))
   }, [id])   // eslint-disable-line
@@ -377,6 +408,18 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
   if (!m) return <div style={{ padding: 24, color: 'var(--c-muted)' }}>Chargement…</div>
 
   const update = patch => { const next = { ...m, ...patch }; setM(next); onChanged?.(next) }
+  // TASK-006.33 : tout passe par un ticket ; Zéko règle la demande s'il est sûr (ticket fermé, courriel au client
+  // après le changement), sinon il pose sa question dans le ticket
+  async function zekoHandle() {
+    if (!m.company_id) { setZekoMsg('Classe d\'abord ce courriel dans la fiche du client.'); return }
+    setZekoBusy(true); setZekoMsg('')
+    try {
+      const r = await api.post(`/v1/mail/${m.id}/zeko-request`)
+      update({ ticket_id: r.data.ticket_id })
+      navigate(`/tickets/${r.data.ticket_id}`)
+    } catch (e) { setZekoMsg(e.response?.data?.detail || 'Zéko ne peut pas régler ce courriel') }
+    setZekoBusy(false)
+  }
   const company = m.company_id ? { id: m.company_id, label: m.company_name } : null
   const contact = m.contact_id ? { id: m.contact_id, label: m.contact_name } : null
   const out = m.direction === 'out'
@@ -499,7 +542,11 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
           {m.all_to && (m.all_to !== m.reply_to || m.all_cc) && <button className="btn-secondary" onClick={() => setCompose('reply_all')}>↩ Répondre à tous</button>}
           <button className="btn-secondary" onClick={() => setCompose('forward')}>➜ Transférer</button>
           <button className="btn-secondary" onClick={() => setMaking('rdv')}>📅 Créer un RDV</button>
+          {!out && !m.junk_at && <button className="btn-secondary" style={{ color: 'var(--brand)', borderColor: 'var(--brand)' }} disabled={zekoBusy}
+            title="Zéko lit la demande dans un ticket : s'il est sûr, il fait le changement, ferme le ticket et le client reçoit le courriel ; sinon il te pose une question dans le ticket"
+            onClick={zekoHandle}>{zekoBusy ? 'Un instant…' : 'Zéko, règle ce courriel'}</button>}
         </div>
+        {zekoMsg && <div style={{ fontSize: 13, marginTop: 8, color: 'var(--c-on-amber)' }}>{zekoMsg}</div>}
         {m.auto_reply && <AutoReplyBox key={m.id} mail={m} onDone={ar => update({ auto_reply: ar, reviewed_at: new Date().toISOString() })} />}
         {m.zeko_rdv_proposal && <ZekoRdvBox key={m.id} mail={m} onDone={pr => update({ zeko_rdv_proposal: pr, zeko_rdv_pending: false })} />}
         {sentMsg && <div style={{ fontSize: 13, marginTop: 8, color: sentMsg.startsWith('Envoyé de') ? 'var(--c-on-green)' : 'var(--c-on-amber)' }}>✓ {sentMsg}</div>}

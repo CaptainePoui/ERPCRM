@@ -12,6 +12,8 @@ from app.core.audit import ActorMiddleware   # journal des actions (TASK-049) : 
 from app.api.v1.endpoints import auth, companies, contacts, ref_data, logs, search, catalogue, invoices, payments, tickets, maintenance, equipment, telephony, purchase_orders, admin, portal, ecom, settings as settings_router, employees, tasks, tracking, devis, appointments, google_oauth, server as server_router, knowledge_graph, mailboxes as mailboxes_router, mail as mail_router, migration as migration_router, zeko as zeko_router, zeko_drops as zeko_drops_router, zeko_public as zeko_public_router, sales_reps as sales_reps_router, former_infos as former_infos_router, speech as speech_router, conversations as conversations_router
 from app.api.v1.endpoints import sipv_events
 from app.api.v1.endpoints import live as live_router                 # TASK-058
+from app.api.v1.endpoints import assist as assist_router             # TASK-060
+from app.api.v1.endpoints import reports as reports_router           # TASK-006.44
 from app.core import live_events                                    # TASK-058 : annonce des changements
 from app.api.v1.endpoints import recurring_billing
 from app.api.v1.endpoints import backup as backup_router
@@ -23,6 +25,10 @@ from app.api.v1.endpoints import journal
 from app.api.v1.endpoints import privileges as privileges_router
 from app.api.v1.endpoints import notifications as notifications_router
 from app.services.imap_poller import run_poller
+from app.core.ticket_client_text import run_poller as run_ticket_client_text   # TASK-006.25
+from app.core.zeko_request import run_poller as run_zeko_request               # TASK-006.33
+from app.core.sms_sync import run_sms_poller                                    # TASK-047.21
+from app.core.voip_calls import run_voip_poller                                  # TASK-012.2
 from app.services.reminder_poller import run_reminder_poller
 from app.services.backup_poller import run_backup_poller
 from app.services.cdr_report_poller import run_cdr_report_poller
@@ -57,7 +63,7 @@ async def lifespan(app: FastAPI):
     leader_task = asyncio.create_task(run_as_leader([
         run_poller, run_reminder_poller, run_backup_poller, run_cdr_report_poller, run_recurring_poller,
         run_bank_ai_poller, run_receipt_poller, run_interac_poller, run_mail_sync, run_presence_watcher, run_zeko_payments, run_conversation_poller, run_voice_check_poller, run_drop_poller, run_mail_scan_poller, run_vendor_mail_poller,
-        run_ticket_rdv, run_alerts,
+        run_ticket_rdv, run_alerts, run_ticket_client_text, run_zeko_request, run_sms_poller, run_voip_poller,
     ]))
     try:
         yield
@@ -119,6 +125,10 @@ app.include_router(mailboxes_router.router, prefix="/api/v1/mailboxes", tags=["m
 from app.api.v1.endpoints import mail_rules as mail_rules_router
 app.include_router(mail_rules_router.router, prefix="/api/v1/mail/rules", tags=["mail"])   # TASK-006.22, AVANT /mail/{id}
 app.include_router(mail_router.router, prefix="/api/v1/mail", tags=["mail"])
+from app.api.v1.endpoints import sms as sms_router                               # TASK-047.21
+app.include_router(sms_router.router, prefix="/api/v1/sms", tags=["sms"])
+from app.api.v1.endpoints import voip as voip_router                             # TASK-012.2
+app.include_router(voip_router.router, prefix="/api/v1/voip", tags=["voip"])
 app.include_router(employees.router, prefix="/api/v1/employees", tags=["employees"])
 app.include_router(sales_reps_router.router, prefix="/api/v1/sales-reps", tags=["sales-reps"])
 app.include_router(former_infos_router.router, prefix="/api/v1/former-infos", tags=["former-infos"])
@@ -134,12 +144,16 @@ app.include_router(server_router.router, prefix="/api/v1/server", tags=["server"
 app.include_router(migration_router.router, prefix="/api/v1/migration", tags=["migration"])   # TASK-051
 app.include_router(backup_router.router, prefix="/api/v1/backup", tags=["backup"])
 app.include_router(knowledge_graph.router, prefix="/api/v1/knowledge-graph", tags=["knowledge-graph"])
+from app.api.v1.endpoints import cerveau as cerveau_router                       # TASK-039.1 : vue 3D du deuxième cerveau (TASK-062)
+app.include_router(cerveau_router.router, prefix="/api/v1/cerveau", tags=["cerveau"])
 app.include_router(bank.router, prefix="/api/v1/bank", tags=["bank"])
 app.include_router(taxes.router, prefix="/api/v1/taxes", tags=["taxes"])
 app.include_router(purchases.router, prefix="/api/v1/purchases", tags=["purchases"])
 app.include_router(barter.router, prefix="/api/v1/barter", tags=["barter"])
 app.include_router(privileges_router.router, prefix="/api/v1/privileges", tags=["privileges"])
 app.include_router(notifications_router.router, prefix="/api/v1/notifications", tags=["notifications"])
+app.include_router(assist_router.router, prefix="/api/v1/assist", tags=["assist"])   # TASK-060 : assistance a distance
+app.include_router(reports_router.router, prefix="/api/v1/reports", tags=["reports"])   # TASK-006.44 : rapports
 app.mount("/uploads", StaticFiles(directory="/home/simpleip/erpcrm/backend/uploads"), name="uploads")
 # Meme dossier sous /api (2026-10-09) : passe par le meme chemin que l'API (portail.simpleip.tel -> /api), donc les photos
 # du catalogue et des installations s'affichent aussi hors du bureau (avant : adresse interne 192.168.1.9 seulement).

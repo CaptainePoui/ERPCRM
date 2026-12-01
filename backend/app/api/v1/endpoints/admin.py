@@ -34,12 +34,15 @@ class UserOut(BaseModel):
     created_at: datetime
     last_login: datetime | None
     lock: dict = {}            # TASK-001.1 : bloqué, banni, essais ratés
+    voip_extension: str | None = None      # TASK-012.2 : son poste téléphonique
+    voip_server_id: str | None = None
 
 
 def _user_out(u) -> "UserOut":
     from app.core import login_guard
     return UserOut(id=u.id, email=u.email, full_name=u.full_name, role=u.role.value,
-                   is_active=u.is_active, created_at=u.created_at, last_login=u.last_login, lock=login_guard.state(u))
+                   is_active=u.is_active, created_at=u.created_at, last_login=u.last_login, lock=login_guard.state(u),
+                   voip_extension=u.voip_extension, voip_server_id=u.voip_server_id)
 
 class UserCreate(BaseModel):
     email: str
@@ -53,6 +56,8 @@ class UserUpdate(BaseModel):
     role: str | None = None
     is_active: bool | None = None
     password: str | None = None
+    voip_extension: str | None = None
+    voip_server_id: str | None = None
 
 class PaymentMethodOut(BaseModel):
     id: uuid.UUID
@@ -115,6 +120,12 @@ async def update_user(user_id: uuid.UUID, payload: UserUpdate, db: AsyncSession 
             data["role"] = UserRole(data["role"])
         except ValueError:
             raise HTTPException(status_code=400, detail="Rôle invalide")
+    if "voip_extension" in data:
+        data["voip_extension"] = (data["voip_extension"] or "").strip() or None
+        if data["voip_extension"] and not data["voip_extension"].isdigit():
+            raise HTTPException(status_code=400, detail="Le poste doit être un numéro (ex. 221)")
+    if "voip_server_id" in data:
+        data["voip_server_id"] = data["voip_server_id"] or None
     for k, v in data.items():
         setattr(u, k, v)
     from app.core import privileges

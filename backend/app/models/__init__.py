@@ -13,7 +13,7 @@ from app.models.catalogue import CatalogueItem
 from app.models.invoice import Invoice, InvoiceLine
 from app.models.payment import Payment, PaymentMethod
 from app.models.client_payment import ClientPayment, PaymentAllocation, CreditAllocation, PaymentDocument
-from app.models.ticket import Ticket, TicketMessage, TicketAttachment, TicketTimePeriod, TicketTimeAdjustment
+from app.models.ticket import Ticket, TicketContact, TicketMessage, TicketAttachment, TicketTimePeriod, TicketTimeAdjustment
 from app.models.maintenance import ClientAccess
 from app.models.equipment import Equipment
 from app.models.telephony import DID, Extension
@@ -42,3 +42,7 @@ from app.models.former_info import FormerInfo
 from app.models.audio_device import AudioDevice
 from app.models.conversation import Conversation, ConversationSegment, VoicePrint, VoiceCheck
 from app.models.privilege import PrivilegeProfile
+from app.models.assist import AssistGroup, AssistSession, AssistRecording
+from app.models.sms import SmsMessage
+from app.models.voip import VoipRinging  # noqa: F401
+from app.models.support_minutes import TicketSupportMinutes  # noqa: F401  (TASK-006.44)

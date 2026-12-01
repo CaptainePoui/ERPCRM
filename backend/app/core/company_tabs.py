@@ -12,11 +12,11 @@ import uuid
 
 from sqlalchemy import exists, or_, select
 
-ALWAYS = ["general", "contacts", "courriels", "journal"]
+ALWAYS = ["general", "contacts", "courriels", "assistance", "journal"]   # assistance : TASK-060 (2026-11-16)
 OPTIONAL = {"tickets": "Tickets", "conversations": "Conversations", "telephonie": "Téléphonie",
             "transactions": "Transactions", "entente": "Entente", "inventaire": "Inventaire", "photos": "Photos"}
 ORDER = ["general", "tickets", "contacts", "courriels", "telephonie", "transactions", "entente", "inventaire",
-         "conversations", "photos", "journal"]       # ordre des onglets de la fiche (Philippe, 2026-10-14 ; Conversations déplacé le 2026-11-01)
+         "assistance", "conversations", "photos", "journal"]       # ordre des onglets de la fiche (Philippe, 2026-10-14 ; Conversations déplacé le 2026-11-01)
 
 
 def clean(tabs) -> list[str]:

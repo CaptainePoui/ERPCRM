@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import EntityLink from '../components/EntityLink'
 import api from '../services/api'
+import { IconPhone } from '../components/Icons'
 import { useLiveRefresh } from '../services/live'
 import NewTaskModal from '../components/NewTaskModal'
 import Autocomplete from '../components/Autocomplete'
@@ -9,7 +10,7 @@ import QuickNewContact from '../components/QuickNewContact'
 import UnsavedChangesPrompt from '../components/UnsavedChangesPrompt'
 import useUnsavedChangesGuard from '../hooks/useUnsavedChangesGuard'
 import { parseDay } from '../utils/date'
-import { askConfirm, askChoice } from '../components/Dialog'
+import { askConfirm, askChoice, showAlert } from '../components/Dialog'
 import useTableSort from '../hooks/useTableSort'
 import { SortTh } from '../components/SortableTable'
 
@@ -1429,7 +1430,7 @@ function QuickAddChooser({ date, time, onClose, onPickRdv, onPickAppel, onPickPe
         <h3 className="modal-title">Ajouter le {new Date(date + 'T12:00:00').toLocaleDateString('fr-CA', { weekday: 'long', month: 'long', day: 'numeric' })}{time ? ` vers ${Number(time.slice(0, 2))} h${time.slice(3) === '00' ? '' : ` ${time.slice(3)}`}` : ''}</h3>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <button className="btn-secondary" style={{ textAlign: 'left', padding: '10px 14px' }} onClick={() => onPickRdv()}>🧑‍🔧 RDV</button>
-          <button className="btn-secondary" style={{ textAlign: 'left', padding: '10px 14px' }} onClick={() => onPickAppel()}>📞 Appel</button>
+          <button className="btn-secondary" style={{ textAlign: 'left', padding: '10px 14px' }} onClick={() => onPickAppel()}><IconPhone style={{ verticalAlign: '-2px' }} /> Appel</button>
           <button className="btn-secondary" style={{ textAlign: 'left', padding: '10px 14px' }} onClick={() => onPickPerso()}>🗓️ Perso (sans client)</button>
         </div>
         <div className="modal-actions">
@@ -1582,8 +1583,13 @@ export function GoogleEventModal({ data, onClose, onSaved }) {
       const startIso = start.toISOString()
       const endIso = end.toISOString()
       if (isEdit) {
-        await api.put('/v1/google-calendar/events', { calendar_id: data.calendar_id, event_id: data.event_id, title, description, location, start: startIso, end: endIso })
+        const r = await api.put('/v1/google-calendar/events', {
+          calendar_id: data.calendar_id, event_id: data.event_id, title, description, location, start: startIso, end: endIso,
+          send_update: canSendMove && sendMove,
+          old_start: new Date(`${data.date}T${data.startTime}:00`).toISOString(),
+        })
         setDirty(false)
+        if (r.data.sent === false) await showAlert("Le RDV est déplacé, mais le courriel au client n'est pas parti.")
         onSaved()
       } else {
         const r = await api.post('/v1/google-calendar/events', {
@@ -1633,6 +1639,10 @@ export function GoogleEventModal({ data, onClose, onSaved }) {
     }
   }
 
+  // RDV deplace (date ou heure changee) : offrir d'envoyer le changement au client (Philippe 2026-11-18)
+  const moved = isEdit && (date !== data.date || startTime !== data.startTime || endDate !== (data.endDate || data.date) || endTime !== data.endTime)
+  const canSendMove = moved && !!ticket?.contact_has_email
+  const [sendMove, setSendMove] = useState(true)
   const justCreated = !isEdit && !!savedEvent
   const needsClient = !isEdit && !personal && !selectedCompany && !selectedContact
   const locked = justCreated // champs verrouilles -- RDV deja enregistre, plus rien a re-sauvegarder ici
@@ -1688,6 +1698,12 @@ export function GoogleEventModal({ data, onClose, onSaved }) {
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13, color: 'var(--c-text-2)', marginBottom: 12 }}>
             <input type="checkbox" checked={sendConfirmation} onChange={e => setSendConfirmation(e.target.checked)} style={{ width: 15, height: 15, accentColor: 'var(--brand)' }} />
             Envoyer une confirmation de rendez-vous par courriel au client
+          </label>
+        )}
+        {canSendMove && (
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13, color: 'var(--c-text-2)', marginBottom: 12 }}>
+            <input type="checkbox" checked={sendMove} onChange={e => setSendMove(e.target.checked)} style={{ width: 15, height: 15, accentColor: 'var(--brand)' }} />
+            Envoyer le changement à {ticket.contact_name} par courriel (son agenda se met à jour)
           </label>
         )}
 

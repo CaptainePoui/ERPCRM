@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import api from '../services/api'
+import { CallButton } from './Phone'
 import Autocomplete from './Autocomplete'
 import QuickNewCompany from './QuickNewCompany'
 import QuickNewContact from './QuickNewContact'
@@ -79,13 +80,13 @@ function Side({ companyId, def, data, companies, loadCompanies, onSaved }) {
       {!editing && data && (
         <div style={{ fontSize: 14, lineHeight: 1.6 }}>
           <div><Link to={`/companies/${data.company.id}`} style={{ fontWeight: 600 }}>{data.company.name}</Link>
-            {data.company.office_phone && <span style={muted}> · <a href={`tel:${data.company.office_phone}`}>{data.company.office_phone}</a></span>}
+            {data.company.office_phone && <span style={muted}> · <a href={`tel:${data.company.office_phone}`}>{data.company.office_phone}</a><CallButton number={data.company.office_phone} /></span>}
           </div>
           {data.contact ? (
             <div style={{ marginTop: 6 }}>
               <div><span style={muted}>Contact préféré : </span><Link to={`/contacts/${data.contact.id}`}>{data.contact.name}</Link></div>
-              {data.contact.phone && <div style={muted}>☎ <a href={`tel:${data.contact.phone}`}>{data.contact.phone}</a>{data.contact.extension ? ` poste ${data.contact.extension}` : ''}</div>}
-              {data.contact.mobile && <div style={muted}>📱 <a href={`tel:${data.contact.mobile}`}>{data.contact.mobile}</a></div>}
+              {data.contact.phone && <div style={muted}>☎ <a href={`tel:${data.contact.phone}`}>{data.contact.phone}</a><CallButton number={data.contact.phone} />{data.contact.extension ? ` poste ${data.contact.extension}` : ''}</div>}
+              {data.contact.mobile && <div style={muted}>📱 <a href={`tel:${data.contact.mobile}`}>{data.contact.mobile}</a><CallButton number={data.contact.mobile} /></div>}
               {data.contact.email && <div style={muted}>✉ <a href={`mailto:${data.contact.email}`}>{data.contact.email}</a></div>}
             </div>
           ) : <div style={{ ...muted, fontStyle: 'italic', marginTop: 6 }}>Aucun contact préféré.</div>}

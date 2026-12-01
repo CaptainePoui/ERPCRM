@@ -141,6 +141,11 @@ pages/
 - Relire le diff complet (`git diff`) avant de conclure qu'une modification est terminée — en plus de la preuve réelle (HTTP, dialplan, etc.), jamais à la place
 - Déléguer à un sub-agent de recherche (Explore, `erpcrm-researcher`, `sipv-researcher`) SEULEMENT les recherches larges en lecture seule dont seule la conclusion compte — l'écriture, les décisions et la vérification restent dans la session principale, avec le contexte complet (jamais de délégation systématique ni de « contexte minimal »)
 
+## Deuxième cerveau (TASK-062) — s'orienter AVANT de chercher, actualiser APRÈS avoir modifié
+- Avant de lire du code pour une demande ERPCRM : `python3 -I /home/simpleip/cerveau/cerveau/orienter.py "la demande en mots"`. La fiche donne le concept et son domaine (`CARTE : Concept -> Domaine -> Projet`), ses tables, modules, écrans, composants, puis les appelants, routes, écrans touchés, règles, guides, tâches et erreurs passées. Lire ensuite seulement les fichiers indiqués (économie de jetons) et confirmer dans le code avant d'affirmer.
+- Après toute modification du code : `python3 -I /home/simpleip/cerveau/cerveau/actualiser.py`, puis traiter `propositions/intervention_<date>.md` : chaque nouvel élément sans concept est ajouté à `couches:` de la fiche concept existante (`/home/simpleip/cerveau/connaissances/concepts/`), les fiches « à revoir » sont relues contre leur source.
+- La carte décrit l'état PRÉSENT : on met à jour la fiche existante, on n'ajoute jamais une fiche par modification (l'historique reste dans git et PLATFORM_TASKS). Nouveau concept seulement pour une vraie nouvelle notion. Une fiche modifiée reste `à_valider` jusqu'à l'accord de Philippe.
+
 ## Convention PLATFORM_TASKS.md
 - TASK-XXX = création initiale d'un module ERPCRM (ex: TASK-015 = Module Tâches) ; TASK-SXXX = création initiale d'un module SIPV.
 - TASK-XXX.Y = tout ajout ou fix sur ce module (ex: TASK-015.1, TASK-015.2, ...)

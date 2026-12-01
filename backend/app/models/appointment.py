@@ -28,9 +28,15 @@ class Appointment(Base):
     task_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="SET NULL"))
 
     google_event_id: Mapped[str | None] = mapped_column(String(255))
+    google_calendar_id: Mapped[str | None] = mapped_column(String(255))
+    # TASK-015.21 (Philippe 2026-11-20) : un ticket a plusieurs RDV ; chacun a son contact (Victor) sans changer celui
+    # du ticket (Joanne). Tout RDV d'un client a son ticket.
+    ticket_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id", ondelete="SET NULL"), index=True)
+    title: Mapped[str | None] = mapped_column(String(255))
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     contact: Mapped["Contact | None"] = relationship("Contact")
     company: Mapped["Company | None"] = relationship("Company")
     task: Mapped["Task | None"] = relationship("Task")
+    ticket: Mapped["Ticket | None"] = relationship("Ticket")

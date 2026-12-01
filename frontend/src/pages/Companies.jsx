@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../services/api'
 import useProgressiveList, { useReveal } from '../hooks/useProgressiveList'
@@ -16,25 +16,68 @@ const COLUMNS = {
 }
 import './Companies.css'
 
+// TASK-002.21 (Philippe 2026-11-14) : onglets Tout / Clients / Fournisseurs, et « + » pour ajouter en onglet les autres
+// pastilles voulues (choix garde dans ce navigateur). Remplace l'ancien menu « Toutes les pastilles ».
+const DEFAULT_TABS = ['client', 'fournisseur']          // noms des pastilles des onglets de depart
+const LABEL = { client: 'Clients', fournisseur: 'Fournisseurs' }
+const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d } catch { return d } }
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { /* navigation privee */ } }
+
+function TabsMenu({ statuses, tabIds, onChange }) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef(null)
+  useEffect(() => {       // petit menu sans saisie : se ferme au clic a cote
+    if (!open) return
+    const h = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false) }
+    document.addEventListener('mousedown', h); return () => document.removeEventListener('mousedown', h)
+  }, [open])
+  return (
+    <div ref={ref} style={{ position: 'relative' }}>
+      <button type="button" className="filter-tab" title="Choisir les pastilles affichées en onglets" onClick={() => setOpen(!open)}>+ Pastilles ▾</button>
+      {open && <div style={{ position: 'absolute', top: '110%', left: 0, zIndex: 20, minWidth: 220, background: 'var(--c-surface)', border: '1px solid var(--c-border)',
+                             borderRadius: 8, boxShadow: '0 6px 18px rgba(0,0,0,.18)', padding: 6 }}>
+        <div style={{ fontSize: 11, color: 'var(--c-muted)', padding: '2px 6px 6px' }}>Onglets affichés</div>
+        {statuses.map(st => (
+          <label key={st.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px', fontSize: 13, cursor: 'pointer', borderRadius: 4 }}>
+            <input type="checkbox" checked={tabIds.includes(st.id)}
+              onChange={e => onChange(e.target.checked ? [...tabIds, st.id] : tabIds.filter(x => x !== st.id))} />
+            <span style={{ width: 10, height: 10, borderRadius: '50%', background: st.color, flex: 'none' }} />
+            {LABEL[st.name] || st.name}
+          </label>))}
+      </div>}
+    </div>
+  )
+}
+
 export default function Companies() {
   const list = useProgressiveList('/v1/companies')       // TASK-057 : 40 lignes avec la page, le reste en arriere-plan
   const { rows: companies, loading, complete } = list
   const [search, setSearch] = useState('')
-  const [pastille, setPastille] = useState('')
+  const [pastille, setPastille] = useState(() => load('companiesTab', ''))      // '' = Tout, sinon l'id de la pastille
+  const [tabIds, setTabIds] = useState(() => load('companiesTabIds', null))     // null = onglets de depart
   const [statuses, setStatuses] = useState([])
   const navigate = useNavigate()
 
   useEffect(() => {
     api.get('/v1/ref/statuses', { params: { for: 'companies' } }).then(r => setStatuses(r.data))   // TASK-002.14
   }, [])
+  const ids = tabIds ?? statuses.filter(st => DEFAULT_TABS.includes(st.name)).map(st => st.id)
+  const tabs = ids.map(id => statuses.find(st => st.id === id)).filter(Boolean)
+  function pickTab(id) { setPastille(id); save('companiesTab', id) }
+  function changeTabs(next) {
+    setTabIds(next); save('companiesTabIds', next)
+    if (pastille && !next.includes(pastille)) pickTab('')
+  }
+  const count = id => companies.filter(c => c.statuses.some(st => st.id === id)).length
+  const shownTab = tabs.some(st => st.id === pastille) ? pastille : ''      // onglet retire ou pastille desactivee : Tout
 
   const filtered = companies.filter(c =>
     (c.name.toLowerCase().includes(search.toLowerCase()) ||
     (c.city || '').toLowerCase().includes(search.toLowerCase())) &&
-    (!pastille || c.statuses.some(s => s.id === pastille))
+    (!shownTab || c.statuses.some(s => s.id === shownTab))
   )
   const table = useTableSort(filtered, COLUMNS, 'companies')
-  const revealed = useReveal(table.rows, 100, `${search}|${pastille}|${table.resetKey}`)
+  const revealed = useReveal(table.rows, 100, `${search}|${shownTab}|${table.resetKey}`)
 
   return (
     <div className="page">
@@ -55,11 +98,15 @@ export default function Companies() {
           value={search}
           onChange={e => setSearch(e.target.value)}
         />
-        <select value={pastille} onChange={e => setPastille(e.target.value)} title="Filtrer par pastille"
-          style={{ padding: '8px 10px', border: '1.5px solid var(--c-border-strong)', borderRadius: 8, fontSize: 14, background: 'var(--c-surface)' }}>
-          <option value="">Toutes les pastilles</option>
-          {statuses.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-        </select>
+        <div className="filter-tabs" style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button type="button" className={`filter-tab${!shownTab ? ' active' : ''}`} onClick={() => pickTab('')}>Tout ({companies.length})</button>
+          {tabs.map(st => (
+            <button key={st.id} type="button" className={`filter-tab${shownTab === st.id ? ' active' : ''}`} onClick={() => pickTab(st.id)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ width: 8, height: 8, borderRadius: '50%', background: st.color }} />{LABEL[st.name] || st.name} ({count(st.id)})
+            </button>))}
+          <TabsMenu statuses={statuses} tabIds={ids} onChange={changeTabs} />
+        </div>
       </div>
 
       {loading ? (

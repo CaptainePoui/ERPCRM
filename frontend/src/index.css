@@ -149,3 +149,16 @@ code {
   padding: 4px 8px;
   background: var(--code-bg);
 }
+
+/* Pop-up « appel entrant » (TASK-012.2) : halo qui grandit et rapetisse chaque seconde, bleu pâle -> bleu foncé (bleus de
+   Simple IP), version plus lumineuse en mode Nuit. Philippe : « je veux qu'il attire mon attention ». */
+.call-halo { animation: callHalo 1s ease-in-out infinite; }
+@keyframes callHalo {
+  0%, 100% { border-color: #B8D4F2; box-shadow: 0 0 0 2px rgba(184, 212, 242, .9), 0 0 12px 4px rgba(184, 212, 242, .7), 0 10px 30px rgba(0, 0, 0, .3); }
+  50%      { border-color: #004A99; box-shadow: 0 0 0 7px rgba(0, 102, 204, .85), 0 0 38px 18px rgba(0, 74, 153, .6), 0 10px 30px rgba(0, 0, 0, .3); }
+}
+:root[data-theme="dark"] .call-halo { animation-name: callHaloDark; }
+@keyframes callHaloDark {
+  0%, 100% { border-color: #6AAEF0; box-shadow: 0 0 0 2px rgba(106, 174, 240, .8), 0 0 14px 5px rgba(106, 174, 240, .55), 0 10px 30px rgba(0, 0, 0, .5); }
+  50%      { border-color: #3D8FE0; box-shadow: 0 0 0 7px rgba(61, 143, 224, .95), 0 0 44px 20px rgba(106, 174, 240, .65), 0 10px 30px rgba(0, 0, 0, .5); }
+}

@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     # utilisee pour construire les URLs absolues du pixel de suivi d'ouverture,
     # doit etre joignable depuis Internet par le client courriel du destinataire.
     PUBLIC_BASE_URL: str = "https://portail.simpleip.tel"
+    # TASK-060 : assistance a distance (MeshCentral pilote par ERPCRM) -- vides = fonction desactivee
+    MESH_INTERNAL_URL: str = ""
+    MESH_PUBLIC_URL: str = ""
+    MESH_USER: str = ""
+    MESH_PASSWORD: str = ""
+    MESH_LOGIN_KEY: str = ""          # cle des jetons de connexion de la console (node meshcentral --loginTokenKey)
+    MESH_CONSOLE_USER: str = ""       # compte de la console ouvert par « Prendre le controle »
     SIPV_API_URL: str = "https://192.168.1.55:8022"
     SIPV_API_KEY: str = ""  # cle que SIPV doit presenter en X-Api-Key pour appeler ERPCRM
     ERPCRM_API_KEY: str = ""  # cle que ERPCRM doit presenter en X-Api-Key pour appeler SIPV
@@ -59,6 +66,8 @@ class Settings(BaseSettings):
     NEO4J_USER: str = "neo4j"
     NEO4J_PASSWORD: str = ""
     NEO4J_DATABASE: str = "neo4j"
+    # Deuxième cerveau (TASK-062) : carte SQLite publiée par /home/simpleip/cerveau, lue en lecture seule par la vue 3D (TASK-039.1)
+    CERVEAU_DB: str = "/home/simpleip/cerveau/data/cerveau.sqlite"
 
     class Config:
         env_file = ".env"

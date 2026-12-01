@@ -118,6 +118,19 @@ async def collect(db, user) -> dict:
                         "lines": [{"text": f"{m.from_name or m.from_email or '?'} : {m.subject or '(sans objet)'}",
                                    "path": "/mail?view=unread"} for m in rows]})
 
+    if cfg["mail"] and privileges.allows(privs, "courriels"):     # TASK-047.21 : textos reçus pas encore lus
+        from app.models.sms import SmsMessage
+        rows = (await db.execute(select(SmsMessage).where(SmsMessage.direction == "in", SmsMessage.read_at.is_(None))
+                                 .order_by(SmsMessage.sent_at.desc()).limit(50))).scalars().all()
+        if rows:
+            cids = {m.contact_id for m in rows if m.contact_id}
+            from app.models.contact import Contact
+            names = {i: f"{f or ''} {l or ''}".strip() for i, f, l in (await db.execute(
+                select(Contact.id, Contact.first_name, Contact.last_name).where(Contact.id.in_(cids)))).all()} if cids else {}
+            out.append({"kind": "sms", "label": "Textos non lus", "count": len(rows), "path": "/sms",
+                        "lines": [{"text": f"{names.get(m.contact_id) or m.number} : {m.body[:80]}",
+                                   "path": f"/sms?number={m.number.lstrip('+')}"} for m in rows[:5]]})
+
     if privileges.allows(privs, "administration"):       # TASK-047.12 : pannes en cours (alertes)
         from app.core import alerts
         lines = await alerts.bell_lines(db)
@@ -145,6 +158,18 @@ async def collect(db, user) -> dict:
             out.append({"kind": "invoices", "label": "Factures en retard", "count": len(rows), "path": "/invoices?status=en_retard",
                         "lines": [{"text": f"{i.number} · {name or '?'} · échue le {i.due_date:%Y-%m-%d}" if i.due_date
                                    else f"{i.number} · {name or '?'}", "path": f"/invoices/{i.id}"} for i, name in rows[:5]]})
+
+    if privileges.allows(privs, "tickets"):       # TASK-006.30 : le client a répondu au technicien qui attendait
+        rows = (await db.execute(select(Ticket, Company.name).join(Company, Company.id == Ticket.company_id, isouter=True)
+                                 .where(Ticket.waiting_user_id == user.id, Ticket.client_reply_at.is_not(None))
+                                 .order_by(Ticket.client_reply_at.desc()))).all()
+        if rows:
+            from app.core.zeko_tools import ticket_no
+            tz = clock.business_tz()
+            out.append({"kind": "ticket_replies", "label": "Le client a répondu", "count": len(rows),
+                        "path": f"/tickets/{rows[0][0].id}" if len(rows) == 1 else "/tickets",
+                        "lines": [{"text": f"{ticket_no(t)} · {name or '?'} · {t.title or ''} (à {t.client_reply_at.astimezone(tz):%H:%M})",
+                                   "path": f"/tickets/{t.id}"} for t, name in rows[:5]]})
 
     if cfg["tickets"] and cfg["ticket_statuses"] and privileges.allows(privs, "tickets"):
         from datetime import datetime, timezone

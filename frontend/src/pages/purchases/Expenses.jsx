@@ -19,6 +19,8 @@ import {
 import { askConfirm, showAlert } from '../../components/Dialog'
 import useTableSort from '../../hooks/useTableSort'
 import { SortTh } from '../../components/SortableTable'
+import DashStrip, { DashList, DashFilterBar, money, periodStart, inPeriod } from '../../components/DashStrip'
+import { useLiveRefresh } from '../../services/live'
 
 // TASK-057.1 : colonnes triables / filtrables
 const EXPENSE_COLUMNS = {
@@ -62,6 +64,30 @@ function ExpenseFields({ f, set, refs, hidePaidBy }) {
 
 const num = v => parseFloat(v)
 
+// TASK-059 : tableau de bord des depenses (GET /v1/purchases/expenses/dashboard) ; chaque carte filtre la liste
+function ExpensesDashboard({ active, onPick }) {
+  const [d, setD] = useState(null)
+  const load = () => api.get('/v1/purchases/expenses/dashboard').then(r => setD(r.data)).catch(() => {})
+  useEffect(() => { load() }, [])
+  useLiveRefresh(['expenses', 'expense_lines'], load)
+  if (!d) return null
+  const is = key => active?.key === key
+  const pick = (key, label, extra) => onPick(is(key) ? null : { key, label, ...extra })
+  const M = { from: periodStart.month() }
+  return <DashStrip storageKey="expensesDashTab" tabs={[{ key: 'resume', label: 'Résumé', cards: [
+    { key: 'mois', label: 'Dépensé ce mois-ci', value: money(d.month.amount), active: is('mois'), onClick: () => pick('mois', 'Ce mois-ci', M),
+      sub: `${d.month.n} dépenses` },
+    { key: 'prev', label: 'Mois passé', value: money(d.prev.amount), active: is('prev'), onClick: () => pick('prev', 'Mois passé', { from: periodStart.prev(), to: periodStart.month() }),
+      sub: `${d.prev.n} dépenses` },
+    { key: 'annee', label: 'Cette année', value: money(d.year.amount), active: is('annee'), onClick: () => pick('annee', 'Cette année', { from: periodStart.year() }),
+      sub: `${d.year.n} dépenses` },
+    { key: 'taxes', label: 'Taxes payées ce mois-ci', value: money(d.month.taxes), tone: 'green', sub: `TPS + TVQ · mois passé ${money(d.prev.taxes)}` },
+    { key: 'cats', label: 'Comptes ce mois-ci', children: <DashList rows={d.by_category.map(c => ({
+      key: c.category_id || 'x', name: `${c.name} (${c.n})`, value: money(c.amount), active: is(`c:${c.category_id}`),
+      onClick: c.category_id ? () => pick(`c:${c.category_id}`, `${c.name} ce mois-ci`, { ...M, categoryId: c.category_id }) : undefined }))} /> },
+  ] }]} />
+}
+
 export function PurchaseExpenses() {
   const refs = useRefs()
   const list = useProgressiveList('/v1/purchases/expenses')        // TASK-057 : 40 lignes avec la page, le reste en arriere-plan
@@ -70,6 +96,7 @@ export function PurchaseExpenses() {
   const [search, setSearch] = useState('')
   const [cat, setCat] = useState('')
   const [year, setYear] = useState('')
+  const [dash, setDash] = useState(null)        // TASK-059
   const [edit, setEdit] = useState(null)
   const [error, setError] = useState('')
   const [docs, setDocs] = useState([])          // TASK-044.8 : documents de la depense ouverte
@@ -83,6 +110,7 @@ export function PurchaseExpenses() {
   const years = [...new Set((rows || []).map(e => e.expense_date.slice(0, 4)))].sort().reverse()
   const q = search.trim().toLowerCase()
   const shown = (rows || [])
+    .filter(e => !dash || (inPeriod(e.expense_date, dash) && (!dash.categoryId || e.category_id === dash.categoryId)))
     .filter(e => !cat || e.category_id === cat)
     .filter(e => !year || e.expense_date.startsWith(year))
     .filter(e => !q || [e.vendor_name, e.category_name, e.description, e.reference, e.paid_through, String(e.total)].some(x => (x || '').toLowerCase().includes(q)))
@@ -135,6 +163,8 @@ export function PurchaseExpenses() {
         <div><h1 className="page-title">Dépenses</h1><p className="page-sub">{shown.length} dépense{shown.length > 1 ? 's' : ''} · {fmtMoney(total)}</p></div>
         <button className="btn-primary" onClick={() => open(null)}>+ Nouvelle dépense</button>
       </div>
+      <ExpensesDashboard active={dash} onPick={setDash} />
+      <DashFilterBar dash={dash} count={shown.length} noun="dépense" onClear={() => setDash(null)} />
       <ReceiptDrop onExpenseCreated={load} />
       <div className="page-toolbar" style={{ gap: 10, flexWrap: 'wrap' }}>
         <input className="search-input" placeholder="Rechercher (fournisseur, description, montant)..." value={search} onChange={e => setSearch(e.target.value)} />
@@ -272,11 +302,43 @@ export function recurringState(r) {
   return r.can_generate ? ['À enregistrer', '#D97706'] : ['Active', C.green]
 }
 
+// TASK-059 : tableau de bord des achats periodiques (depenses et factures fournisseurs periodiques), calcule sur la liste.
+// Cout mensuel : montant ramene a un mois selon la frequence, actives seulement.
+const PER_MONTH = { hebdomadaire: 52 / 12, mensuel: 1, bimestriel: 1 / 2, trimestriel: 1 / 3, biannuel: 1 / 6, annuel: 1 / 12 }
+const in30 = () => { const d = new Date(); d.setDate(d.getDate() + 30); return d.toLocaleDateString('en-CA') }
+const isLive = r => r.is_active && !(r.end_date && r.current_cycle_start > r.end_date)
+export const RECUR_MATCH = {
+  actives: isLive,
+  dues: r => isLive(r) && r.can_generate,
+  mois: r => isLive(r) && !r.can_generate && (r.next_date || r.current_cycle_start) <= in30(),
+  arretees: r => !isLive(r),
+}
+export function RecurringPurchasesDashboard({ rows, active, onPick, noun, storageKey }) {
+  const is = key => active?.key === key
+  const pick = (key, label) => onPick(is(key) ? null : { key, label })
+  const amt = r => Number(r.total ?? r.amount ?? 0)
+  const of = k => rows.filter(RECUR_MATCH[k])
+  const act = of('actives'), dues = of('dues'), mois = of('mois'), off = of('arretees')
+  const sum = rs => rs.reduce((s, r) => s + amt(r), 0)
+  const perMonth = act.reduce((s, r) => s + amt(r) * (PER_MONTH[r.frequency] || 1), 0)
+  return <DashStrip storageKey={storageKey} tabs={[{ key: 'resume', label: 'Résumé', cards: [
+    { key: 'actives', label: 'Coût par mois', value: money(perMonth), active: is('actives'), onClick: () => pick('actives', 'Actives'),
+      sub: `${act.length} actives · ${money(perMonth * 12)} par année` },
+    { key: 'dues', label: 'À enregistrer maintenant', value: money(sum(dues)), tone: dues.length ? 'red' : undefined, active: is('dues'),
+      onClick: () => pick('dues', 'Cycle dû'), sub: `${dues.length} ${noun} dues` },
+    { key: 'mois', label: 'Dans les 30 prochains jours', value: money(sum(mois)), active: is('mois'), onClick: () => pick('mois', 'Dans les 30 prochains jours'),
+      sub: `${mois.length} ${noun}` },
+    { key: 'arretees', label: 'Inactives ou terminées', value: off.length, active: is('arretees'), onClick: () => pick('arretees', 'Inactives ou terminées'), sub: 'ne reviennent plus' },
+  ] }]} />
+}
+
 export function PurchaseRecurringExpenses() {
   const refs = useRefs()
   const [rows, setRows] = useState(null)
   const [edit, setEdit] = useState(null)
   const [error, setError] = useState('')
+  const [dash, setDash] = useState(null)        // TASK-059
+  const shownR = (rows || []).filter(r => !dash || RECUR_MATCH[dash.key](r))
   const load = () => api.get('/v1/purchases/recurring-expenses').then(r => setRows(r.data))
   useEffect(() => { load() }, [])
 
@@ -309,6 +371,8 @@ export function PurchaseRecurringExpenses() {
         <button className="btn-primary" onClick={() => { setError(''); setEdit({ name: '', vendor_id: null, category_id: null, description: '', tax_mode: 'exclusive', tax_code: 'tps_tvq', amount: '', paid_through: "Compte de l'entreprise", frequency: 'mensuel', start_date: today(), end_date: '', is_active: true }) }}>+ Nouvelle dépense périodique</button>
       </div>
       <AutoRecurringToggle settingKey="recurring_auto_purchases" onText="Chaque cycle dû est créé tout seul (vérifié toutes les 30 minutes), le plus ancien d'abord." offText="Cliquez « Créer » / « Enregistrer » pour chaque cycle." />
+      {rows && <RecurringPurchasesDashboard rows={rows} active={dash} onPick={setDash} noun="dépenses" storageKey="rexpDashTab" />}
+      <DashFilterBar dash={dash} count={shownR.length} noun="périodique" onClear={() => setDash(null)} />
       <Card>
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 880, borderCollapse: 'collapse', fontSize: 13 }}>
@@ -318,7 +382,7 @@ export function PurchaseRecurringExpenses() {
             </tr></thead>
             <tbody>
               {rows === null && <tr><td colSpan={9} style={{ ...td, textAlign: 'center', color: C.muted }}>Chargement...</td></tr>}
-              {(rows || []).map(r => {
+              {shownR.map(r => {
                 const [sl, sc] = recurringState(r)
                 return (
                   <tr key={r.id} style={rowStyle} onClick={() => { setError(''); setEdit({ ...r, end_date: r.end_date || '' }) }}>

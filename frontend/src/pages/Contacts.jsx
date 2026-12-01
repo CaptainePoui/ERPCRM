@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import EntityLink from '../components/EntityLink'
 import { useNavigate } from 'react-router-dom'
 import api from '../services/api'
+import { CallButton } from '../components/Phone'
 import { contrastText } from '../utils/color'
 import './Companies.css'
 import useTableSort from '../hooks/useTableSort'
@@ -65,7 +66,7 @@ export default function Contacts() {
                 <tr key={c.id} className="clickable-row" onClick={() => navigate(`/contacts/${c.id}`)}>
                   <td><span className="company-name">{c.first_name} {c.last_name}</span></td>
                   <td>{c.email || '—'}</td>
-                  <td>{c.phone || c.mobile || '—'}</td>
+                  <td>{c.phone || c.mobile || '—'}{(c.phone || c.mobile) && <CallButton number={c.phone || c.mobile} />}</td>
                   <td>
                     {c.companies.map(co => (
                       <div key={co.company_id} className="company-legal"><EntityLink kind="company" id={co.company_id}>{co.company_name}</EntityLink></div>

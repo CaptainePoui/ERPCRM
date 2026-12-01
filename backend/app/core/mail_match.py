@@ -237,6 +237,31 @@ async def classify(db, msg, own_domains: set[str], box_email: str) -> None:
     msg.signature_status = "pending" if await zeko.enabled() else None
 
 
+async def _numbers_not_his(db, contact) -> set[str]:
+    """Numéros (10 derniers chiffres) qu'une signature ne doit JAMAIS donner à ce contact : ceux de Simple IP (compagnie
+    du propriétaire) et ceux des compagnies dont il ne fait pas partie (téléphone bureau, téléphones des Coordonnées).
+    Cas réel : le 514-282-2009 de Simple IP mis sur un contact de ScopServ, lu dans la signature citée de Philippe."""
+    from sqlalchemy import select
+    from app.models.communication import CommunicationChannel
+    from app.models.company import Company
+    from app.models.contact_company import ContactCompany
+    mine = set((await db.execute(select(ContactCompany.company_id).where(ContactCompany.contact_id == contact.id))).scalars())
+    owner = set((await db.execute(select(Company.id).where(Company.is_owner.is_(True)))).scalars())
+    out = set()
+    for cid, ph in (await db.execute(select(Company.id, Company.office_phone).where(Company.office_phone.is_not(None)))).all():
+        if cid in owner or cid not in mine:
+            d = re.sub(r"\D", "", ph or "")[-10:]
+            if len(d) == 10:
+                out.add(d)
+    for eid, v in (await db.execute(select(CommunicationChannel.entity_id, CommunicationChannel.value)
+                                    .where(CommunicationChannel.channel_type == "phone"))).all():
+        if eid in owner or (eid not in mine and await db.get(Company, eid) is not None):
+            d = re.sub(r"\D", "", v or "")[-10:]
+            if len(d) == 10:
+                out.add(d)
+    return out
+
+
 async def read_signature(db, msg) -> None:
     """Telephone, cellulaire, poste et titre lus dans la signature par l'IA locale ; seulement les champs vides du contact
     (jamais ecraser ce qu'un humain a ecrit). Le numero doit se trouver tel quel dans le courriel."""
@@ -259,10 +284,16 @@ async def read_signature(db, msg) -> None:
     x = json.loads(m.group(0)) if m else {}
     digits = re.sub(r"\D", "", text)
 
+    refused = await _numbers_not_his(db, contact)
+
     def phone(v):
         v = (v or "").strip()
         d = re.sub(r"\D", "", v)
-        return v[:50] if len(d) >= 7 and d in digits else None
+        if len(d) < 7 or d not in digits:
+            return None
+        if d[-10:] in refused:         # numéro de Simple IP ou d'une autre compagnie (signature citée), Philippe 2026-11-19
+            return None
+        return v[:50]
     if not contact.phone and phone(x.get("telephone")):
         contact.phone = phone(x.get("telephone"))
     if not contact.mobile and phone(x.get("cellulaire")):

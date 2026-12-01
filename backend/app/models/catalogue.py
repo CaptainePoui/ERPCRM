@@ -31,4 +31,7 @@ class CatalogueItem(Base):
     # (ex: Appel d'urgence = x2). Null = x1, appliqué dans settings.py au moment
     # de synchroniser le prix sur le taux horaire global.
     rate_multiplier: Mapped[float | None] = mapped_column(Float)
+    # TASK-006.44 : service qui donne des minutes de support chaque mois (Admin : support_minutes_per_service par unité)
+    # quand il est sur la facture récurrente du client ; les tickets facturables grugent ces minutes.
+    gives_support_minutes: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

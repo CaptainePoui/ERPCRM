@@ -9,6 +9,9 @@
 .rdv-brand-logo img { height: 96px; width: auto; display: block; }
 .rdv-brand-text { display: flex; flex-direction: column; gap: 4px; }
 .rdv-brand-name { color: #fff; font-size: 34px; font-weight: 800; letter-spacing: -.5px; line-height: 1.1; }
+.rdv-exit { margin-left: auto; color: #fff; text-decoration: none; font-weight: 600; font-size: 15px; padding: 9px 16px;
+  border: 1px solid rgba(255, 255, 255, .55); border-radius: 10px; white-space: nowrap; }
+.rdv-exit:hover { background: rgba(255, 255, 255, .12); }
 .rdv-brand-sub { color: rgba(255, 255, 255, .78); font-size: 16px; font-weight: 500; }
 .rdv-shell { max-width: 1000px; margin: 0 auto; display: grid; grid-template-columns: 300px 1fr; background: var(--c-surface);
   border-radius: 20px; box-shadow: 0 18px 50px rgba(10, 25, 41, .18); overflow: hidden; }

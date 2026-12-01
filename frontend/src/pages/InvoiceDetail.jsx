@@ -206,14 +206,6 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
     } catch (e) { showAlert(e.response?.data?.detail || 'Action impossible') }
   }
 
-  // TASK-047.6 : la facture reste en retard, seule la cloche n'en parle plus
-  async function bellIgnore(on) {
-    try {
-      const r = await api.put(`/v1/invoices/${id}/bell-ignore`, { ignored: on })
-      setInv(r.data)
-    } catch (e) { showAlert(e.response?.data?.detail || 'Action impossible') }
-  }
-
   async function deleteLine(lineId) {
     const r = await api.delete(`/v1/invoices/${id}/lines/${lineId}`)
     setInv(r.data)
@@ -235,7 +227,7 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
       try { await api.delete(`/v1/invoices/${id}`); back() } catch (e) { showAlert(e.response?.data?.detail || 'Suppression impossible') }
       return
     }
-    if (!await askConfirm(inv.credit_of_id ? 'Supprimer ce brouillon d\'avoir ? Rien ne sera créé.'
+    if (!await askConfirm(inv.credit_of_id ? (issued ? `Supprimer l'avoir ${inv.number} ?` : 'Supprimer ce brouillon d\'avoir ? Rien ne sera créé.')
       : issued ? `Supprimer la facture ${inv.number} ?\nElle a été émise : le client l'a peut-être reçue. Elle disparaît du solde et des taxes.` : 'Supprimer ce brouillon de facture ?',
       issued ? { okLabel: 'Supprimer', danger: true } : {})) return
     try {
@@ -259,6 +251,7 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
   // Avoir (Philippe, 2026-10-16) : Annuler = rien ; OK = avoir cree, emis et applique a cette facture ;
   // Personnaliser = brouillon d'avoir a modifier (puis Annuler / Creer un brouillon / OK)
   async function createCredit() {
+    if (inv.status === 'partiellement_payee') return creditRemainder(false)   // TASK-005.33 : avoir du solde seulement
     // « Donner » (Philippe 2026-11-05, rare) : l'avoir n'est pas envoyé ; le client reçoit la facture étampée PAYÉ
     const { choice, checked: gift } = await askChoice('Créer un avoir (note de crédit) pour cette facture ?', [['cancel', 'Annuler'], ['custom', 'Personnaliser'], ['ok', 'OK']],
       { check: 'Donner la facture (l\'avoir ne sera pas envoyé au client)' })
@@ -272,6 +265,22 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
       setInv(fresh.data)
       setPayments((await api.get(`/v1/payments/invoice/${id}`)).data)
     } catch (e) { showAlert(e.response?.data?.detail || "Création de l'avoir impossible") }
+    finally { setActioning(false) }
+  }
+
+  // TASK-005.33 (Philippe 2026-11-16) : créditer ou donner ce qui reste à payer, quel que soit l'état de la facture
+  // (envoyée, en retard, partiellement payée) -- avoir du solde, émis et appliqué tout de suite ; « Donner » : pas envoyé
+  async function creditRemainder(gift) {
+    const msg = gift
+      ? `Donner la facture ${inv.number} ?\nCe qui reste à payer est crédité ; le client ne reçoit pas d'avoir.`
+      : `Créditer ce qui reste à payer sur la facture ${inv.number} ?\nUn avoir du solde est créé et appliqué à la facture.`
+    if (!await askConfirm(msg, { okLabel: gift ? 'Donner' : 'Créditer' })) return
+    setActioning(true)
+    try {
+      await api.post(`/v1/invoices/${id}/credit-remainder`, { gift })
+      setInv((await api.get(`/v1/invoices/${id}`)).data)
+      setPayments((await api.get(`/v1/payments/invoice/${id}`)).data)
+    } catch (e) { showAlert(e.response?.data?.detail || (gift ? 'Impossible de donner la facture' : 'Création de l\'avoir impossible')) }
     finally { setActioning(false) }
   }
 
@@ -303,7 +312,9 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
   const transitions = (isCredit && inv.credit_of_id && inv.status === 'brouillon') ? [] : (isCredit ? CREDIT_TRANSITIONS : STATUS_TRANSITIONS)[inv.status] || []
   const canOffer = !isCredit && inv.status === 'brouillon'
   const editable = inv.status === 'brouillon'
-  const canCredit = !inv.credit_of_id && (inv.status === 'envoyee' || inv.status === 'payee' || inv.status === 'en_retard')
+  const hasBalance = !isCredit && ['envoyee', 'en_retard', 'partiellement_payee'].includes(inv.status)   // TASK-005.33
+  const canCredit = hasBalance || (!isCredit && inv.status === 'payee')
+  const transmitted = ['courriel', 'autre', 'zoho', 'autre_crm'].includes(inv.transmission_status)
   const canGenerateNext = inv.is_recurring && inv.status === 'payee'
   const canVoid = !editable && inv.status !== 'annulee' && !(inv.status === 'payee')
   const gearItems = [
@@ -334,13 +345,13 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
               → {isCredit && t === 'envoyee' ? (inv.status === 'brouillon' ? "Créer l'avoir" : 'Émettre') : STATUS_LABELS[t]?.label}
             </button>
           ))}
-          {(inv.status === 'en_retard' || inv.bell_ignored_at) && !isCredit && <button className="btn-secondary" onClick={() => bellIgnore(!inv.bell_ignored_at)} style={{ fontSize: 12 }}
-            title={inv.bell_ignored_at ? 'La cloche en parlera de nouveau tant qu\'elle est en retard' : 'Elle reste en retard ; seule la cloche n\'en parle plus'}>
-            {inv.bell_ignored_at ? '🔔 Ne plus ignorer' : '🔕 Ignorer dans la cloche'}</button>}
-          {canCredit && <button className="btn-secondary" onClick={createCredit} disabled={actioning} style={{ fontSize: 12 }}>Créer un avoir</button>}
+          {/* TASK-047.6 (2026-11-16, Philippe) : plus de bouton « Ignorer dans la cloche » -- une facture en retard reste
+              dans la cloche jusqu'a ce qu'elle soit payee */}
+          {canCredit && <button className="btn-secondary" onClick={createCredit} disabled={actioning} style={{ fontSize: 12 }} title="Créer un avoir (note de crédit)">Créditer</button>}
+          {hasBalance && <button className="btn-secondary" onClick={() => creditRemainder(true)} disabled={actioning} style={{ fontSize: 12 }} title="Ce qui reste à payer est crédité, sans envoyer d'avoir au client">Donner</button>}
           {canGenerateNext && <button className="btn-secondary" onClick={generateNext} disabled={actioning} style={{ fontSize: 12 }}>Générer suivante</button>}
           <button className="btn-secondary" onClick={() => downloadFile(`/v1/invoices/${id}/pdf`, `${inv.credit_of_id ? 'avoir' : 'facture'}-${inv.number}.pdf`).catch(() => showAlert('PDF non disponible'))} style={{ fontSize: 12 }}>⬇ PDF</button>
-          <button className="btn-secondary" onClick={() => setShowSendModal(true)} style={{ fontSize: 12 }}>📧 Envoyer</button>
+          <button className="btn-secondary" onClick={() => setShowSendModal(true)} style={{ fontSize: 12 }}>{transmitted && !isCredit ? '📧 Renvoyer au client' : '📧 Envoyer'}</button>
           <button className="btn-secondary" onClick={() => setShowTaskModal(true)} style={{ fontSize: 12 }}>+ Tâche</button>
           {/* Options discretes (Philippe : « offert et échange dans un engrenage discret ») -- pas d'encaissement a la main :
               un paiement ne vient que du numerique (banque, Interac, carte) */}
@@ -358,7 +369,7 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
             </div>
           )}
           <HistoryButton objectType="invoices" objectId={id} title={inv.number} compact />
-          {!isCredit && <button className="btn-danger" onClick={deleteInvoice}>Supprimer</button>}
+          {(!isCredit || (inv.credit_of_id && inv.status !== 'brouillon')) && <button className="btn-danger" onClick={deleteInvoice}>Supprimer</button>}
           {/* avoir en brouillon = creation en cours : « Annuler » l'arrete, rien ne reste (numero rendu), retour a la facture */}
           {editable && isCredit && inv.credit_of_id && <>
             <button className="btn-danger" onClick={async () => { if (await askConfirm("Supprimer ce brouillon d'avoir ?")) cancelCredit() }}>Supprimer</button>

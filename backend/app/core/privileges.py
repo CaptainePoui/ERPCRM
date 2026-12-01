@@ -37,6 +37,7 @@ SECTIONS = [
     ("salaires", "Salaires", "paies des employés"),
     ("commissions", "Commissions des vendeurs", "ristournes, taux, soldes"),
     ("agenda", "Tâches et agenda", "tâches, agenda, rendez-vous"),
+    ("rapports", "Rapports", "minutes de support incluses et autres rapports"),
     ("zeko", "Zéko", "parler avec Zéko, ce qu'il a appris"),
     ("serveur", "Serveur", "serveurs téléphoniques, sauvegardes"),
     ("administration", "Administration", "utilisateurs, privilèges, réglages, journal, intégrations"),
@@ -47,7 +48,7 @@ KEYS = [k for k, _l, _e in SECTIONS]
 # (sa propre session, recherche, listes de reference, routes du portail client / de SIPV qui ont leur propre acces).
 _TEL = r"(sip-extensions?|extensions|ivrs|queues|ring-groups|paging-groups|parking-lots|pickup-groups|moh|button-templates|global-templates|key-catalog|phone-options|connectivity|phone-templates)"
 _ROUTES = [
-    (r"(auth|ref|search|track|sipv|billing|portal|rdv|speech|entities)(/|$)", None),
+    (r"(auth|ref|search|track|sipv|billing|portal|rdv|speech|entities|voip)(/|$)", None),
     (r"employees/me(/|$)", None),
     (r"google-calendar/callback", None),
     (r"zeko/status$", None),
@@ -68,7 +69,7 @@ _ROUTES = [
     (r"(tickets|conversations)(/|$)", "tickets"),
     (r"zeko/(conversations|projects|drops|rules|proposals)(/|$)", "zeko"),
     (r"zeko(/|$)", "administration"),
-    (r"mail(/|$)", "courriels"),
+    (r"(mail|sms)(/|$)", "courriels"),                 # textos : même section que les courriels (TASK-047.21)
     (r"purchase-orders(/|$)", "commandes"),
     (r"purchases(/|$)", "achats"),
     (r"bank(/|$)", "banque"),
@@ -78,6 +79,7 @@ _ROUTES = [
     (r"(employees/commissions|sales-reps)(/|$)", "commissions"),
     (r"employees(/|$)", "employes"),
     (r"(tasks|google-calendar)(/|$)", "agenda"),
+    (r"reports(/|$)", "rapports"),                     # TASK-006.44
     (r"(server|backup)(/|$)", "serveur"),
 ]
 _ROUTES = [(re.compile(p), s) for p, s in _ROUTES]

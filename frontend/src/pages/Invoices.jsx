@@ -8,6 +8,7 @@ import BulkInvoiceBar from '../components/BulkInvoiceBar'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../services/api'
 import InvoicesDashboard from '../components/InvoicesDashboard'
+import CreditsDashboard from '../components/CreditsDashboard'
 import NewInvoiceModal from '../components/NewInvoiceModal'
 import './Invoices.css'
 
@@ -94,7 +95,14 @@ export default function Invoices({ creditsOnly = false }) {
   const AGE = { '1_30': [1, 30], '31_60': [31, 60], '61_90': [61, 90], '90p': [91, 1e9] }
   const dashMatch = i => {
     if (!dash) return true
+    if (creditsOnly) {          // avoirs : periode, client, pas encore appliques (TASK-059)
+      if (['brouillon', 'annulee'].includes(i.status)) return false
+      if (dash.open) return i.status !== 'payee'
+      return (!dash.from || i.issue_date >= dash.from) && (!dash.to || i.issue_date < dash.to) && (!dash.companyId || i.company_id === dash.companyId)
+    }
     if (!isOpen(i)) return false
+    // TASK-059.1 : une facture a regler en troc n'est ni en retard ni a venir (comptee a part, comme sur la carte)
+    if ((dash.key === 'retard' || dash.key === 'avenir' || dash.age) && i.barter_settlement) return false
     if (dash.key === 'retard') return daysLate(i) > 0
     if (dash.key === 'avenir') return daysLate(i) <= 0
     if (dash.age) { const [a, b] = AGE[dash.age]; const n = daysLate(i); return n >= a && n <= b }
@@ -144,7 +152,7 @@ export default function Invoices({ creditsOnly = false }) {
         </div>
       </div>
 
-      {!creditsOnly && <InvoicesDashboard active={dashActive} onPick={pickDash} />}
+      {creditsOnly ? <CreditsDashboard active={dash} onPick={pickDash} /> : <InvoicesDashboard active={dashActive} onPick={pickDash} />}
       {dash && <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 8 }}>
         <span style={{ padding: '2px 10px', borderRadius: 12, background: 'var(--c-tint-blue, rgba(37,99,235,.12))', color: 'var(--c-text)' }}>
           Tableau de bord : <strong>{dash.label}</strong> · {filtered.length} facture{filtered.length > 1 ? 's' : ''}{complete ? '' : '…'}</span>

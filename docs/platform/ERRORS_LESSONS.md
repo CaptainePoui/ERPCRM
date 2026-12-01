@@ -1306,6 +1306,8 @@ Document canonique — `docs/platform/`, dépôt ERPCRM. Erreurs significatives 
 
 **Leçon (à ne pas refaire)** : tout changement frontend ERPCRM = `npm run build` dans `frontend/` PUIS `systemctl --user restart erpcrm-frontend.service`, et vérifier dans le navigateur avant d'affirmer.
 
+**2026-11-23 — récidive (TASK-006.36/.37/.39)** : trois changements d'écran de la journée (boîte du ticket, aperçu client, message « bien envoyé ») jamais compilés ; j'ai dit à Philippe « fais F5 » en croyant à un serveur de développement. Il ne voyait pas le bouton 👁. Vu en vérifiant `dist/index.html` (20 nov.) et le service `vite preview`. **Leçon renforcée** : avant de dire « fais F5 », vérifier que le texte du changement est dans le paquet servi (`curl` du `/assets/index-*.js`).
+
 
 ## TASK-047.8 — « Pas dans ERPCRM » affirmé sans regarder la vraie boîte ; vieux courriels envoyés à Zéko pour les RDV
 
@@ -1559,3 +1561,93 @@ Document canonique — `docs/platform/`, dépôt ERPCRM. Erreurs significatives 
 1. **Ce qu'on croyait** : défaire le lot Elavon de 1 596,35 $ mis en crédit chez KIKO. **Preuve** : journal du 2026-11-13 16:23:33 — c'est le dépôt Cycle Vert 82,50 $ (correct sur INV-112277) qui a été défait ; le lot Elavon est resté chez KIKO jusqu'à la vérification de 19 h. **Cause réelle** : l'identifiant a été pris par la position dans une requête `WHERE id IN (…)`, dont l'ordre des lignes n'est pas celui de la liste. **Correction** : les deux transactions reprises par montant + date + bénéficiaire, Elavon défait (sans client), Cycle Vert réassocié (règle de la période). **Leçon** : avant d'écrire sur une ligne, l'identifier par ses propres valeurs (date, montant, bénéficiaire) et afficher ces valeurs dans le résultat de l'action — jamais par l'ordre d'une sortie SQL.
 2. **Ce qu'on croyait** : une note neutre. **Preuve** : 243 paiements avec « factures corrigées selon Zoho Books ». **Cause réelle** : texte écrit dans le script sans relire la règle « jamais Zoho à l'écran » (TASK-005.11). **Correction** : notes remplacées (« selon l'historique de paiement »), scripts corrigés. **Leçon** : tout texte qu'un script écrit dans une fiche passe par les règles d'affichage (Zoho, ID internes) avant de lancer.
 3. **Ce qu'on croyait** : jumeler chaque paiement de l'historique au paiement ERPCRM le plus proche en date, sans limite. **Preuve** : un paiement du 2026-02-05 jumelé au dépôt du 2026-11-06 (9 mois). **Cause réelle** : tri par écart seulement. **Correction** : jumeaux à 10 jours d'abord, puis regroupements (un dépôt = plusieurs paiements), puis jumeaux éloignés. Aussi : deux paiements identiques le même jour se confondaient dans une liste indexée par (date, client, montant) — écart de 454,49 $ vu au total avant d'appliquer. **Leçon** : vérifier le total d'un lot contre le dépôt AVANT d'appliquer ; ne jamais indexer des paiements par des valeurs qui peuvent se répéter.
+
+## TASK-059.1 — Analyse des retards faite « plus vieilles factures d'abord » alors que la règle de la période est établie
+
+**Date** : 2026-11-16
+
+**On croyait** : qu'une analyse en lecture seule « indépendante de la répartition » pouvait appliquer les paiements aux plus vieilles factures d'abord pour estimer le vrai retard de chaque client.
+
+**Preuve** : Philippe : « on en a déjà convenu que ce n'était pas ça la technique, ce n'est pas les plus anciennes factures d'abord, c'est la facture du mois qui paye… si tu choisis la plus vieille facture je ne trouve plus la facture qui n'a pas été payée… on est rendu à la 4e fois qu'on la recommence ». La règle est écrite depuis le 2026-11-13 (TASK-042.21, `bank_matching.period_plan`) : facture visée = la plus récente émise au plus tard le jour du dépôt, ou celle d'avant si le dépôt arrive dans les 14 premiers jours et qu'elle est ouverte ; le mois sauté reste ouvert pour être retrouvé.
+
+**Cause réelle** : sous la pression d'un problème urgent (PAD qui semblait mal payer), une méthode « raisonnable en général » a été improvisée au lieu de relire la règle déjà établie pour exactement ce sujet. Rien n'a été modifié dans la base, mais la méthode a été annoncée à Philippe et ses chiffres (âges des retards) présentés comme le « vrai » portrait.
+
+**Correction** : analyse arrêtée à la demande de Philippe ; ses chiffres « plus vieilles d'abord » ne valent rien et ne doivent pas servir. À refaire, si Philippe le demande, avec `period_plan` (même règle que l'association automatique).
+
+**Leçon (à ne pas refaire)** : avant toute analyse ou tout calcul qui répartit des paiements (même en lecture seule, même « juste pour estimer »), relire la règle de répartition en vigueur dans PLATFORM_TASKS (TASK-042.21) et utiliser `period_plan` — jamais « plus vieilles d'abord », qui est précisément ce que Philippe a rejeté quatre fois.
+
+**2026-11-16 (suite) — Règle de la période mal décrite à Philippe : « la marge de 14 jours invente un mois sauté »**
+
+**On croyait** : que la marge de 14 jours du code (`LATE_DAYS`) était comptée autrement que la règle de Philippe et qu'il fallait la changer pour les clients qui paient à l'échéance (PAD).
+
+**Preuve** : Philippe : « on l'a convenu : une facture payée en dedans de 30 jours paie la facture du mois, avec 14 jours de délai ; payée 44 jours plus tard, tu paies la facture du mois précédent ». Le code compte les 14 jours à partir de la facture suivante (mensuelle) = 30 + 14 = 44 jours après la facture visée : c'est exactement sa règle. PAD : dépôt du 2025-07-29 = 46 jours après la facture du 2025-06-13 (2 jours de trop) → paie juillet, juin reste ouvert, selon la règle.
+
+**Cause réelle** : conclusion tirée d'un seul cas surprenant sans refaire le calcul de jours contre la règle écrite ; changement de règle proposé alors que la règle fonctionnait.
+
+**Leçon (à ne pas refaire)** : quand un résultat de la règle surprend, refaire le calcul de jours du cas précis contre la règle écrite AVANT de dire à Philippe que la règle est en cause.
+
+## TASK-060 — Assistance à distance : liens et fenêtres pas testés dans le vrai parcours, limites livrées sans demander si elles conviennent
+
+**2026-11-16/17** — Erreurs pendant le prototype et le premier essai avec le père de Philippe :
+
+1. **On croyait** : un identifiant d'appareil encodé dans l'adresse (`gotonode=%24...`) serait compris par la console. **Preuve** : la console ouvrait la liste générale ; MeshCentral refuse tout `%` dans ce paramètre. **Correction** : identifiant tel quel, comme les liens de la console elle-même.
+2. **On croyait** : le compte de console `philippe` voyait tous les appareils. **Preuve** : la console s'ouvrait vide ; le compte n'était pas membre du groupe de la compagnie. **Correction** : ajout comme membre à la création de chaque groupe.
+3. **On croyait** : cliquer « Connect » dès l'arrivée sur la page suffisait. **Preuve** : Philippe tombait sur l'écran « Général » ; la console change de vue après le chargement. **Correction** : script qui attend que la vue du bureau soit stable, puis connecte et y revient.
+4. **On croyait** : créer la fenêtre du portail dans une commande Tauri ordinaire. **Preuve** : grosse boîte blanche sous Windows. **Cause** : une fenêtre créée dans une commande synchrone gèle sous Windows. **Correction** : commandes asynchrones.
+5. **On croyait** : un bouton « Terminer l'assistance » visible dès la connexion était clair. **Preuve** : Philippe a cliqué pendant le lancement et tout est reparti au début. **Correction** : seulement « Annuler » discret pendant la connexion ; « Terminer » une fois connecté.
+6. **On croyait** : filmer seulement l'écran principal était une limite acceptable. **Preuve** : Philippe : « pourquoi qui n'enregistrent pas 2 écrans ». **Correction** : une capture par écran assemblée dans une seule vidéo (0.3.1).
+
+**Cause réelle commune** : chaque morceau vérifié seul (API, compilation) mais pas le parcours réel du point de vue de l'utilisateur (clic → ce qu'il voit), et des limites techniques choisies par commodité sans se demander si Philippe les accepterait.
+
+**Leçon (à ne pas refaire)** : pour toute fonction d'assistance ou d'interface, vérifier le parcours complet tel que l'utilisateur le vit (capture d'écran de ce qu'il voit après chaque clic) avant de dire que c'est prêt ; et toute limite (un seul écran, bureau seulement, etc.) se dit à Philippe AVANT de livrer, en proposant la version complète.
+
+## TASK-006.25 — Le test de Philippe a tourné sur l'ancien écran (page ouverte avant la mise à jour)
+
+**2026-11-17** : Philippe écrit dans la boîte puis clique « En attente d'une réponse » → le courriel part tout de suite, son texte reste dans la boîte. Journal : aucun `POST …/messages` avant le `send-summary` de 14:42:54 (200) ; le brouillon était enregistré (14:41:53). Le nouvel écran (texte envoyé d'abord, puis demande gardée jusqu'à ce que Zéko ait fini) était publié, mais sa page avait été ouverte avant : l'ancien code tournait encore dans son navigateur. Aucun mécanisme ne recharge l'écran après une mise à jour. Leçon : après une mise à jour de l'écran, dire à Philippe de recharger (F5) avant de tester, ou ajouter un rechargement automatique quand une nouvelle version est publiée (proposé, pas fait).
+
+## TASK-002.8 — Changement de nom déjà décidé par Philippe laissé « à faire », puis reproposé comme une « fusion »
+
+**2026-11-18** — Pendant l'import des contacts de Zoho Desk (TASK-003.7), Philippe : « Guimond Lavallée, c'est l'ancien Audacie, c'est marqué dans ERPCRM ». Réponse donnée : « rien dans ERPCRM ne le dit », avec une proposition de « fusion » et une demande de GO.
+
+**On croyait** : qu'il s'agissait d'une nouvelle question à lui poser.
+
+**Preuve** : TASK-002.8 (demandé le 2026-10-15) disait déjà « Audacie est le nouveau nom de Guimond Lavallée, donc pas 2 compagnies », avec le regroupement noté « Reste : » mais jamais fait. Philippe : « je t'en avais parlé déjà… je ne veux pas qu'elle soit fusionnée, je veux avoir une entreprise qui a changé de nom ».
+
+**Cause réelle** : pas de recherche du nom de la compagnie dans PLATFORM_TASKS avant de répondre ; un « Reste » ancien restait ouvert sans être signalé. Le mot technique « fusion » (le nom de l'outil) a été employé au lieu de ce que Philippe vit : une compagnie qui a changé de nom.
+
+**Leçon (à ne pas refaire)** : avant de dire « ce n'est écrit nulle part » sur un client, chercher son nom dans PLATFORM_TASKS (grep) ; décrire le résultat avec les mots de Philippe (« une seule compagnie, ancien nom gardé »), pas le nom de l'outil.
+
+## TASK-012.2 — UCM : 10 s de silence sur chaque appel entrant après l'activation de l'API (case « Call Control »)
+
+**2026-11-19** — Après avoir activé l'API HTTPS (New) du UCM pour le pop-up d'appel, chaque appel entrant chez Simple IP restait 10 s en silence avant d'entrer dans le système (accueil qui ne jouait plus).
+
+**On croyait** : que « Call Control » était la section de permissions (dialOutbound, listUnBridgedChannels) dont ERPCRM a besoin ; Philippe : « si je la décoche, elle décoche ses 2 options ».
+
+**Preuve** : doc Grandstream : `acceptCall` n'agit que si la « Call Control option » est activée, et le UCM donne alors 10 s au programme externe pour accepter ou refuser chaque appel. Dans API Settings (New), il y a DEUX cases nommées « Call Control » : une sous « Enable API » (le contrôle d'appel, 10 s) et une en tête de la section de permissions. Case du haut décochée, permissions gardées → plus de délai, lecture des appels toujours permise.
+
+**Cause réelle** : ma consigne disait « ne coche pas Call Control » sans dire précisément OÙ était la case, alors que deux contrôles portent le même nom ; la case du haut s'est cochée en réactivant « Enable API ».
+
+**Leçon (à ne pas refaire)** : quand une consigne de réglage touche un équipement en production (UCM, téléphone, routeur), nommer l'emplacement exact de la case (« sous Enable API », « dans la liste des permissions ») et dire l'effet sur les appels des clients ; après toute activation d'API sur un PBX, demander un appel d'essai pour vérifier que l'accueil joue normalement.
+
+## TASK-015.21 — Zéko : « 08h30 » lu comme le 8 du mois, et un RDV pris dans un ticket qui crée un autre ticket
+
+**2026-11-20** — Dans le fil de Ticket-11031 (Joanne, PAD), « Je vais l'appeler à 08h30 tu peux créer le rendez-vous » a créé Ticket-11032 avec un RDV Google le mardi 8 décembre, au nom du technicien (Philippe) ; puis un RDV avec Victor a créé Ticket-11033.
+
+**On croyait** : que `_date_dite` ne recevait que des dates, et que la règle TASK-015.19 (« un RDV crée son ticket ») convenait partout.
+
+**Preuve** : `_date_dite` prenait le premier nombre du texte (« 08 ») pour le jour du mois ; `mettre_agenda` passait toujours par la création d'un ticket ; le fil d'un ticket ne donnait à Zéko ni le ticket ni son contact (`FOCUS` vide), d'où le mauvais contact.
+
+**Cause réelle** : la règle « RDV → nouveau ticket » a été écrite pour l'Agenda, jamais pensée pour un RDV qui CONTINUE un ticket ; et une heure dans le champ date n'était pas prévue.
+
+**Leçon (à ne pas refaire)** : une règle d'automatisme (« X crée Y ») doit dire ce qui arrive quand on est déjà DANS un Y ; tout outil de Zéko qui agit sur un client reçoit le contexte de l'écran où il est appelé (ticket, client, contact) ; un champ date lu par le code retire d'abord les heures.
+
+**Deuxième erreur, même tâche (2026-11-20)** — Après le ménage, Ticket-11034 est apparu : l'acceptation de l'invitation par Victor (« Accepted: Appel - Vi — Simple IP ») a été prise par la boîte de courriel pour une nouvelle demande. **Cause réelle** : en rendant « un ticket = plusieurs RDV », je n'ai pas cherché TOUS les chemins qui créent un ticket (Agenda, Zéko, prise en ligne… et la boîte de courriel). **Leçon** : quand une règle dit « ne plus créer X ici », chercher chaque `Ticket(` du code et se demander si ce chemin peut recevoir la même chose (ici : la réponse à notre propre invitation).
+
+
+## TASK-006.51 — Même objet chargé par deux chemins, un seul complet (2026-12-01)
+
+**Erreur** : `_get_ticket` chargeait le contact du ticket avec ses compagnies, mais l'auteur d'un message (souvent la même personne) sans elles. Selon l'ordre de chargement, la personne restait incomplète -> lecture paresseuse en async -> `MissingGreenlet` -> page du ticket en 500 dès qu'un client répondait dans son ticket.
+
+**Pourquoi c'était difficile à voir** : l'ordre varie d'un processus à l'autre ; le même ticket passait dans un essai à part et plantait dans le serveur ; redémarrer ne réglait rien.
+
+**Leçon** : quand une même table (ici `contacts`) est chargée par plusieurs `selectinload`, chaque chemin doit charger les mêmes relations que celles lues plus loin, ou la lecture doit passer par un seul chemin. Pour un bug « ça passe ici, ça plante là », comparer le chemin exact (même session, même ordre) et chercher les objets atteints par plusieurs chemins.

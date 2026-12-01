@@ -87,6 +87,11 @@ async def release(db, invoice_id) -> Decimal:
 async def on_issued(db, inv) -> None:
     """Facture qui vient d'etre emise : l'echange (troc) du client paie d'abord ses factures ouvertes, puis son credit
     paie ce qui reste de celle-ci. Ne fait pas le commit."""
+    # TASK-006.50 (Philippe 2026-12-01 : « une facture à 0 doit être marquée payée, il ne peut pas y avoir de paiement de
+    # 0 ») : rien à payer -> payée dès l'émission (ex. ticket entièrement offert ou couvert par les minutes incluses)
+    if inv.credit_of_id is None and inv.status not in ("brouillon", "annulee") and Decimal(inv.total or 0) == 0:
+        inv.status = "payee"
+        return
     from app.core.barter import pay_open_invoices
     await pay_open_invoices(db, inv.company_id)     # TASK-005.13
     await pay_invoice(db, inv)

@@ -3,12 +3,13 @@ import { NavLink, useNavigate, useLocation } from 'react-router-dom'
 import api from '../services/api'
 import {
   IconBuilding, IconUser, IconPackage, IconReceipt, IconTicket, IconFileText,
-  IconClipboard, IconUsers, IconCheck, IconCalendar, IconServer, IconSettings, IconRefresh, IconBank, IconFlag, IconCart, IconMail, IconSearch,
+  IconClipboard, IconUsers, IconCheck, IconCalendar, IconServer, IconSettings, IconRefresh, IconBank, IconFlag, IconCart, IconMail, IconSearch, IconSms, IconChart,
 } from './Icons'
 import './Layout.css'
 import { playReminder, showNotification, fmtSince } from './ticketReminder'
 import ZekoPanel from './ZekoPanel'
 import NotificationBell from './NotificationBell'
+import { IncomingCalls } from './Phone'
 import { listenForZeko } from '../utils/zekoBridge'
 import ZekoDropPopup, { useZekoDropTarget } from './ZekoDrops'
 import { useNavTrail } from './navTrail'
@@ -49,6 +50,7 @@ const NAV = [
   { to: '/contacts',  label: 'Contacts',   Icon: IconUser, sec: 'clients' },
   { to: '/catalogue', label: 'Catalogue',  Icon: IconPackage, sec: 'catalogue' },
   { to: '/mail',             label: 'Courriels',  Icon: IconMail, sec: 'courriels' },
+  { to: '/sms',              label: 'Textos',     Icon: IconSms, sec: 'courriels' },
   { to: '/tickets',          label: 'Tickets',    Icon: IconTicket, sec: 'tickets' },
   { group: 'ventes' },
   { group: 'achats' },
@@ -58,6 +60,7 @@ const NAV = [
   { to: '/employees',        label: 'Employés',   Icon: IconUsers, sec: ['employes', 'salaires', 'commissions', 'administration'] },
   { to: '/tasks',            label: 'Tâches',     Icon: IconCheck, sec: 'agenda' },
   { to: '/agenda',           label: 'Agenda',     Icon: IconCalendar, sec: 'agenda' },
+  { to: '/reports',          label: 'Rapports',   Icon: IconChart, sec: 'rapports' },   // TASK-006.44
   { to: '/server',           label: 'Serveur',    Icon: IconServer, sec: 'serveur' },
   { to: '/admin',            label: 'Admin',      Icon: IconSettings, sec: 'administration' },
 ]
@@ -184,6 +187,14 @@ const ROLE_LABELS = { admin: 'Administrateur', manager: 'Gestionnaire', tech: 'T
 const REMINDED_KEY = 'erpcrm-ticket-reminded'
 function readReminded() { try { return JSON.parse(localStorage.getItem(REMINDED_KEY) || '{}') } catch { return {} } }
 function writeReminded(v) { try { localStorage.setItem(REMINDED_KEY, JSON.stringify(v)) } catch { /* sans stockage */ } }
+// TASK-006.43 : on écrit ou on clique dans la page de CE ticket depuis moins de 5 min -> on sait que son chrono tourne,
+// le rappel de cette tranche est sauté (il revient à la tranche suivante si la page est laissée sans activité).
+const ACTIVE_WINDOW_MS = 5 * 60 * 1000
+let lastActivityAt = 0
+if (typeof window !== 'undefined') {
+  const mark = () => { lastActivityAt = Date.now() }
+  for (const ev of ['keydown', 'mousedown', 'input', 'touchstart']) window.addEventListener(ev, mark, { capture: true, passive: true })
+}
 
 function ActiveTimers() {
   const [timers, setTimers] = useState([])
@@ -193,6 +204,7 @@ function ActiveTimers() {
   const [toasts, setToasts] = useState([])
   const remindedRef = useRef(null)
   const navigate = useNavigate()
+  const location = useLocation()
   useEffect(() => {
     const beat = () => api.post('/v1/tickets/timers/heartbeat').then(r => { setTimers(r.data); setFetchedAt(Date.now()) }).catch(() => {})
     beat()
@@ -231,6 +243,7 @@ function ActiveTimers() {
       if (seen[key] === undefined) { seen[key] = k; changed = true; continue }   // ouverture de page : pas de rafale
       if (k > seen[key]) {
         seen[key] = k; changed = true
+        if (location.pathname === `/tickets/${t.ticket_id}` && Date.now() - lastActivityAt < ACTIVE_WINDOW_MS) continue
         const since = fmtSince(t.running_seconds + extra)
         setToasts(x => [...x.filter(y => y.ticket_id !== t.ticket_id), { ticket_id: t.ticket_id, number: t.number, company_name: t.company_name, since }])
         if (cfg.sound) playReminder(cfg.volume)
@@ -367,6 +380,7 @@ export default function Layout({ user, onLogout, children }) {
           color: 'var(--c-on-red)', fontWeight: 600, fontSize: 13 }}>✗ Zéko : {zekoDrop.err}</div>}
         {zekoOpen && <ZekoPanel key={zekoAsk?.at || 'z'} ask={zekoAsk?.text} onClose={() => { setZekoOpen(false); setZekoAsk(null) }} />}
         {can('zeko', 'modifier') && <ZekoDropPopup />}
+        <IncomingCalls />
         <main className="layout-main">
           {group && <GroupTabs groupKey={group} path={location.pathname} />}
           {children}

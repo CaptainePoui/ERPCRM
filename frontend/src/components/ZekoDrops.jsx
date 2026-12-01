@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import api from '../services/api'
 import { useLiveRefresh } from '../services/live'
+import ImportResultBox from './ImportResultBox'
 
 const DONE_CLOSE_MS = 8000
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -62,7 +63,8 @@ function Item({ d, onChange }) {
   const [hover, setHover] = useState(false)
   const [undone, setUndone] = useState(false)
   useEffect(() => {
-    if (d.status !== 'done' || hover || undone) return
+    // TASK-042.25 : une carte avec le suivi des transactions (crochet vert / triangle jaune) reste jusqu'a OK
+    if (d.status !== 'done' || hover || undone || d.result?.continuity) return
     const t = setTimeout(() => call('dismiss'), DONE_CLOSE_MS)
     return () => clearTimeout(t)
   }, [d.status, hover, undone])
@@ -79,7 +81,12 @@ function Item({ d, onChange }) {
       </div>
       {['pending', 'reading', 'analyzing'].includes(d.status) && <div style={{ fontSize: 13, color: 'var(--c-muted)', marginTop: 4 }}>{wait(d)}</div>}
       {d.status === 'ready' && <div style={{ fontSize: 14, marginTop: 4, color: 'var(--c-text)', lineHeight: 1.45 }}>{d.question}</div>}
-      {d.status === 'done' && !undone && <div style={{ fontSize: 14, marginTop: 4, color: 'var(--c-on-green)', fontWeight: 600 }}>✓ {d.result?.texte}{d.result?.auto ? ' (sans question : compte reconnu par son numéro)' : ''}</div>}
+      {d.status === 'done' && !undone && d.result?.continuity && (
+        <ImportResultBox r={d.result} style={{ marginTop: 6 }}>
+          {d.result.continuity === 'already_sent' ? 'Rien de recréé.' : <>{d.result.texte}{d.result.auto ? ' (sans question : compte reconnu par son numéro)' : ''}</>}
+        </ImportResultBox>
+      )}
+      {d.status === 'done' && !undone && !d.result?.continuity && <div style={{ fontSize: 14, marginTop: 4, color: 'var(--c-on-green)', fontWeight: 600 }}>✓ {d.result?.texte}{d.result?.auto ? ' (sans question : compte reconnu par son numéro)' : ''}</div>}
       {undone && <div style={{ fontSize: 14, marginTop: 4, color: 'var(--c-text)', fontWeight: 600 }}>Import défait : les transactions sont retirées de Banque.</div>}
       {d.status === 'failed' && <div style={{ fontSize: 13, marginTop: 4, color: 'var(--c-on-red)' }}>✗ {d.error}</div>}
       {err && <div style={{ fontSize: 13, marginTop: 4, color: 'var(--c-on-red)', fontWeight: 600 }}>{err}</div>}

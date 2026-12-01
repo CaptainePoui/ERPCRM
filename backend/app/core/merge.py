@@ -28,6 +28,7 @@ _CONTACT_REFS = [
     ("sales_reps", "contact_id", "fiche vendeur"), ("companies", "vendor_id", "compagnies dont il est le vendeur"),
     ("companies", "internet_contact_id", "compagnies (contact internet)"), ("companies", "network_contact_id", "compagnies (contact réseau)"),
     ("company_sites", "billing_contact_id", "succursales (contact de facturation)"), ("entity_logs", "contact_id", None),
+    ("ticket_messages", "contact_id", None), ("ticket_contacts", "contact_id", "tickets suivis"),      # TASK-015.21
 ]
 _COMPANY_REFS = [
     ("invoices", "company_id", "factures et avoirs"), ("client_payments", "company_id", "paiements reçus"),
@@ -153,6 +154,12 @@ async def merge_contacts(db, keep_id, drop_id, choices: dict, user) -> Contact:
         await db.execute(text("delete from voice_prints where contact_id = :d"), {"d": d})     # une voix par personne : celle gardee
     else:
         await db.execute(text("update voice_prints set contact_id = :k where contact_id = :d"), {"k": k, "d": d})
+    # TASK-015.21 : un ticket que les deux suivaient (ou dont la fiche gardee est deja le principal) n'a pas de doublon
+    await db.execute(text("""delete from ticket_contacts x where x.contact_id = :d and (
+        exists (select 1 from ticket_contacts y where y.ticket_id = x.ticket_id and y.contact_id = :k)
+        or exists (select 1 from tickets t where t.id = x.ticket_id and t.contact_id = :k))"""), {"k": k, "d": d})
+    await db.execute(text("""delete from ticket_contacts x where x.contact_id = :k
+        and exists (select 1 from tickets t where t.id = x.ticket_id and t.contact_id = :d)"""), {"k": k, "d": d})
     await _move(db, _CONTACT_REFS + _ENTITY_REFS, k, d, "contacts")
     await _finish(db, keep, drop, "contacts", label, summary, former, user)
     return keep

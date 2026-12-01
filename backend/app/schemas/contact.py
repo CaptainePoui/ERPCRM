@@ -81,6 +81,8 @@ class ContactOut(BaseModel):
     updated_at: datetime
     statuses: list[StatusOut]
     companies: list[CompanyInContactOut]
+    office_phone_options: list[dict] = []        # TASK-003.8 : numéros de la compagnie qu'on peut lier
+    office_phone_choice: str | None = None       # vide = téléphone bureau principal
 
     model_config = {"from_attributes": True}
 

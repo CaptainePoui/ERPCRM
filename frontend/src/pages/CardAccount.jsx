@@ -21,7 +21,7 @@ function Stat({ label, value, color, hint }) {
   )
 }
 
-export default function CardAccount({ account, accounts, onEdit }) {
+export default function CardAccount({ account, accounts, onEdit, top }) {
   const navigate = useNavigate()
   const [data, setData] = useState(null)
   const [open, setOpen] = useState({})          // remboursement deplie -> achats couverts
@@ -38,6 +38,7 @@ export default function CardAccount({ account, accounts, onEdit }) {
 
   return (
     <div className="page">
+      {top}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap', marginBottom: 20 }}>
         <div>
           <Dropdown label={account.name} buttonStyle={{ fontSize: 22, fontWeight: 700 }}>

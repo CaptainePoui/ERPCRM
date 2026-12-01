@@ -30,8 +30,10 @@ import MyAccount from './pages/MyAccount'
 import Employees from './pages/Employees'
 import Tasks from './pages/Tasks'
 import Mail from './pages/Mail'
+import Sms from './pages/Sms'
 import { MailWindow } from './components/MailBrowser'
 import Server from './pages/Server'
+import Reports from './pages/Reports'
 import Bank from './pages/Bank'
 import BankAccountDetail from './pages/BankAccountDetail'
 import Taxes from './pages/Taxes'
@@ -45,7 +47,7 @@ import './App.css'
 function firstPage() {
   const order = [['clients', '/companies'], ['tickets', '/tickets'], ['ventes', '/invoices'], ['achats', '/purchases/bills'],
     ['banque', '/bank'], ['fiscalite', '/taxes'], ['agenda', '/tasks'], ['courriels', '/mail'], ['catalogue', '/catalogue'],
-    ['commandes', '/commandes'], ['employes', '/employees'], ['serveur', '/server'], ['administration', '/admin']]
+    ['commandes', '/commandes'], ['employes', '/employees'], ['rapports', '/reports'], ['serveur', '/server'], ['administration', '/admin']]
   return (order.find(([s]) => can(s)) || [null, '/settings'])[1]
 }
 
@@ -113,7 +115,9 @@ function InternalApp() {
         <Route path="/employees" element={<Employees />} />
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/mail" element={<Mail />} />
+        <Route path="/sms" element={<Sms />} />
         <Route path="/agenda" element={<Tasks defaultView="month" />} />
+        <Route path="/reports" element={<Reports />} />
         <Route path="/server" element={<Server />} />
         <Route path="/bank" element={<Bank />} />
         <Route path="/bank/:id" element={<BankAccountDetail />} />

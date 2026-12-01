@@ -11,7 +11,7 @@ from app.models.company import Company
 from app.models.contact import Contact
 from app.models.contact_company import ContactCompany
 from app.models.user import User
-from app.api.v1.endpoints.contacts import _office_company
+from app.api.v1.endpoints.contacts import office_phone_of
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -133,8 +133,7 @@ async def search(q: str = Query(min_length=1), db: AsyncSession = Depends(get_db
                                                .where(Contact.id.in_(old_ids)).limit(5))).scalars().unique())
     for c in contact_rows:
         name = f"{c.first_name} {c.last_name}".strip()
-        office = _office_company(c)
-        phone_display = (office.office_phone if office else None) or c.phone or c.mobile
+        phone_display = office_phone_of(c) or c.mobile
         sub = c.email or phone_display
         if c.id not in have and former.get(c.id):
             f = former[c.id][0]

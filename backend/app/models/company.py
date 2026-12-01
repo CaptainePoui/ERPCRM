@@ -49,6 +49,9 @@ class Company(Base):
     # de ses maisons meres (bill_to_company_id)
     parent_company_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="SET NULL"), index=True)
     bill_to_company_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="SET NULL"), index=True)
+    # TASK-006.46 : minutes de support incluses partagées avec la maison mère et les succursales qui ont aussi la case
+    # (un seul compteur pour le groupe) ; décochée = minutes indépendantes
+    support_minutes_shared: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
 
     # Internet et reseau du client (TASK-002.3) : la compagnie qui s'en occupe et son contact prefere -- liens, jamais copies
     internet_company_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="SET NULL"), index=True)

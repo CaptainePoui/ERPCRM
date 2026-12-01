@@ -22,6 +22,8 @@ DEFAULTS = {
     "ticket_reminder_sound": "true",
     "ticket_reminder_volume": "60",       # 0 a 100
     "ticket_reminder_visual": "true",     # notification du navigateur (en plus du message dans l'ecran)
+    # TASK-006.44 : minutes de support incluses chaque mois par service coche « donne des minutes » au catalogue
+    "support_minutes_per_service": "5",
     # Conditions de paiement des factures (jours apres la date de facture), Administration -> Configuration generale
     # (Philippe, 2026-10-16 : « pour tout le monde c'est 30 jours net »)
     "payment_terms_days": "30",
@@ -124,6 +126,7 @@ class SettingsOut(BaseModel):
     ticket_reminder_sound: bool
     ticket_reminder_volume: int
     ticket_reminder_visual: bool
+    support_minutes_per_service: int = 5
     fiscal_year_start_month: int
     tax_lock_date: str
     tax_portal_url: str = ""
@@ -167,6 +170,7 @@ class SettingsIn(BaseModel):
     ticket_reminder_sound: bool | None = None
     ticket_reminder_volume: int | None = Field(default=None, ge=0, le=100)
     ticket_reminder_visual: bool | None = None
+    support_minutes_per_service: int | None = Field(default=None, ge=0, le=600)
     fiscal_year_start_month: int | None = Field(default=None, ge=1, le=12)
     tax_lock_date: str | None = Field(default=None, pattern=r"^(\d{4}-\d{2}-\d{2})?$")
     tax_portal_url: str | None = Field(default=None, pattern=r"^(https://\S+)?$")
@@ -231,6 +235,7 @@ async def get_settings(db: AsyncSession = Depends(get_db), _: User = Depends(get
         ticket_reminder_sound=(await get_setting(db, "ticket_reminder_sound")) == "true",
         ticket_reminder_volume=int(await get_setting(db, "ticket_reminder_volume")),
         ticket_reminder_visual=(await get_setting(db, "ticket_reminder_visual")) == "true",
+        support_minutes_per_service=int(await get_setting(db, "support_minutes_per_service") or 0),
         fiscal_year_start_month=int(await get_setting(db, "fiscal_year_start_month")),
         tax_lock_date=await get_setting(db, "tax_lock_date"),
         tax_portal_url=await get_setting(db, "tax_portal_url"),
@@ -276,6 +281,8 @@ async def update_settings(payload: SettingsIn, db: AsyncSession = Depends(get_db
         await set_setting(db, "ticket_reminder_volume", str(payload.ticket_reminder_volume))
     if payload.ticket_reminder_visual is not None:
         await set_setting(db, "ticket_reminder_visual", "true" if payload.ticket_reminder_visual else "false")
+    if payload.support_minutes_per_service is not None:
+        await set_setting(db, "support_minutes_per_service", str(payload.support_minutes_per_service))
     if payload.zeko_enabled is not None:
         await set_setting(db, "zeko_enabled", "true" if payload.zeko_enabled else "false")
     for k in ("zeko_url", "zeko_model_tasks", "zeko_model_chat", "zeko_model_vision", "zeko_url_backup", "zeko_model_tasks_backup", "zeko_model_chat_backup"):
@@ -505,6 +512,89 @@ async def put_notifications_config(payload: dict, db: AsyncSession = Depends(get
 
 
 
+# ── Textos (TASK-047.20) : fournisseur de textos sortants (ScopChat pour l'instant) ──────────────────────────────
+
+@router.get("/sms")
+async def get_sms_config(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import sms
+    return await sms.public(db)
+
+
+@router.put("/sms")
+async def put_sms_config(body: dict, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.api.v1.endpoints.admin import require_admin
+    from app.core import sms
+    await require_admin(_, db)
+    try:
+        return await sms.save(db, body)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.post("/sms/connect")
+async def connect_sms(body: dict, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Utilisateur + mot de passe ScopChat -> ERPCRM crée lui-même la clé de canal (le mot de passe n'est pas gardé)."""
+    from app.api.v1.endpoints.admin import require_admin
+    from app.core import sms
+    await require_admin(_, db)
+    try:
+        return await sms.connect_scopchat(db, body.get("username") or "", body.get("password") or "", body.get("channel_id"),
+                                           body.get("number"))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.post("/sms/test")
+async def test_sms(body: dict, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.api.v1.endpoints.admin import require_admin
+    from app.core import sms
+    await require_admin(_, db)
+    ok, detail = await sms.send(db, body.get("number") or "", "Essai ERPCRM : les textos fonctionnent.")
+    if not ok:
+        raise HTTPException(status_code=422, detail=detail)
+    return {"ok": True, "detail": detail}
+
+
+# ── Serveur VoIP (Admin → Intégrations) : API d'un serveur téléphonique externe (ScopServ pour l'instant) ─────────
+
+@router.get("/voip-servers")
+async def get_voip_servers(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.core import voip_servers
+    return await voip_servers.public(db)
+
+
+@router.put("/voip-servers")
+async def put_voip_server(body: dict, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Ajoute (sans id) ou modifie un serveur ; mot de passe vide = gardé."""
+    from app.api.v1.endpoints.admin import require_admin
+    from app.core import voip_servers
+    await require_admin(_, db)
+    try:
+        return await voip_servers.save(db, body)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.delete("/voip-servers/{server_id}")
+async def delete_voip_server(server_id: str, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.api.v1.endpoints.admin import require_admin
+    from app.core import voip_servers
+    await require_admin(_, db)
+    await voip_servers.remove(db, server_id)
+    return {"ok": True}
+
+
+@router.post("/voip-servers/{server_id}/test")
+async def test_voip_server(server_id: str, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    from app.api.v1.endpoints.admin import require_admin
+    from app.core import voip_servers
+    await require_admin(_, db)
+    try:
+        return await voip_servers.test(db, server_id)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 # ── Alertes (TASK-047.12) : services en panne, sauvegardes ratées ─────────────────────────────────────────────────
 
 @router.get("/alerts")
@@ -531,6 +621,6 @@ async def test_alerts(db: AsyncSession = Depends(get_db), _: User = Depends(get_
     from app.core import alerts
     await require_admin(_, db)
     cfg = await alerts.load(db)
-    sent = await alerts.notify(cfg, "Essai des alertes ERPCRM", "Ceci est un essai : les alertes arrivent bien ici.")
+    sent = await alerts.notify(cfg, "Essai des alertes ERPCRM", "Ceci est un essai : les alertes arrivent bien ici.", db)
     st = await alerts.run_once(db)
-    return {"sent": sent or ["aucun canal réglé (courriel ou Slack)"], "state": st}
+    return {"sent": sent or ["aucun canal réglé (courriel, Slack ou texto)"], "state": st}

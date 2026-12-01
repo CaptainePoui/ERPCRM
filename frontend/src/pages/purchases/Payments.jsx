@@ -9,6 +9,8 @@ import {
 import { askConfirm } from '../../components/Dialog'
 import useTableSort from '../../hooks/useTableSort'
 import { SortTh } from '../../components/SortableTable'
+import DashStrip, { DashList, DashFilterBar, money, periodStart, inPeriod } from '../../components/DashStrip'
+import { useLiveRefresh } from '../../services/live'
 
 // TASK-057.1 : colonnes triables / filtrables
 const VPAY_COLUMNS = {
@@ -129,6 +131,29 @@ export function PaymentModal({ payment, presetVendorId, presetBillId, onClose, o
   )
 }
 
+// TASK-059 : tableau de bord des paiements effectues (GET /v1/purchases/payments/dashboard) ; chaque carte filtre la liste
+function VendorPaymentsDashboard({ active, onPick }) {
+  const [d, setD] = useState(null)
+  const load = () => api.get('/v1/purchases/payments/dashboard').then(r => setD(r.data)).catch(() => {})
+  useEffect(() => { load() }, [])
+  useLiveRefresh(['vendor_payments', 'vendor_payment_allocations'], load)
+  if (!d) return null
+  const is = key => active?.key === key
+  const pick = (key, label, extra) => onPick(is(key) ? null : { key, label, ...extra })
+  const M = { from: periodStart.month() }
+  return <DashStrip storageKey="vpaysDashTab" tabs={[{ key: 'resume', label: 'Résumé', cards: [
+    { key: 'mois', label: 'Payé ce mois-ci', value: money(d.month.amount), active: is('mois'), onClick: () => pick('mois', 'Ce mois-ci', M),
+      sub: `${d.month.n} paiements · mois passé ${money(d.prev.amount)}` },
+    { key: 'annee', label: 'Cette année', value: money(d.year.amount), active: is('annee'), onClick: () => pick('annee', 'Cette année', { from: periodStart.year() }),
+      sub: `${d.year.n} paiements` },
+    { key: 'unalloc', label: 'Pas répartis sur une facture', value: money(d.unallocated.amount), tone: d.unallocated.n ? 'red' : undefined,
+      active: is('unalloc'), onClick: () => pick('unalloc', 'Pas répartis', { unallocated: true }), sub: `${d.unallocated.n} paiements` },
+    { key: 'modes', label: 'Par mode ce mois-ci', children: <DashList rows={d.by_method.map(m => ({ key: m.name, name: `${m.name} (${m.n})`, value: money(m.amount),
+      active: is(`m:${m.name}`), onClick: () => pick(`m:${m.name}`, `${m.name} ce mois-ci`, { ...M, method: m.name }) }))} /> },
+    { key: 'payees', label: 'À qui ce mois-ci', children: <DashList rows={d.by_payee.map(m => ({ key: m.name, name: m.name, value: money(m.amount) }))} /> },
+  ] }]} />
+}
+
 export function PurchasePayments() {
   const navigate = useNavigate()
   const list = useProgressiveList('/v1/purchases/payments')        // TASK-057 : 40 lignes avec la page, le reste en arriere-plan
@@ -143,9 +168,12 @@ export function PurchasePayments() {
     if (p) { setEdit(p); setParams({}, { replace: true }) }
   }, [rows])
   const load = list.reload
+  const [dash, setDash] = useState(null)        // TASK-059
+  const dashMatch = p => !dash || (dash.unallocated ? p.amount - (p.allocated || 0) > 0.004
+    : inPeriod(p.payment_date, dash) && (!dash.method || (p.method || '—') === dash.method))
 
   const q = search.trim().toLowerCase()
-  const shown = (rows || []).filter(p => !q || [p.payee, p.method, p.reference, p.notes, String(p.amount), ...p.allocations.map(a => a.bill_number), ...p.allocations.map(a => a.vendor_name)]
+  const shown = (rows || []).filter(dashMatch).filter(p => !q || [p.payee, p.method, p.reference, p.notes, String(p.amount), ...p.allocations.map(a => a.bill_number), ...p.allocations.map(a => a.vendor_name)]
     .some(x => (x || '').toLowerCase().includes(q)))
   const total = shown.reduce((s, p) => s + p.amount, 0)
 
@@ -157,6 +185,8 @@ export function PurchasePayments() {
         <div><h1 className="page-title">Paiements effectués</h1><p className="page-sub">{shown.length} paiement{shown.length > 1 ? 's' : ''} · {fmtMoney(total)}</p></div>
         <button className="btn-primary" onClick={() => setEdit(null)}>+ Nouveau paiement</button>
       </div>
+ <VendorPaymentsDashboard active={dash} onPick={setDash} />
+      <DashFilterBar dash={dash} count={shown.length} noun="paiement" onClear={() => setDash(null)} />
       <div className="page-toolbar" style={{ gap: 10 }}>
         <input className="search-input" placeholder="Rechercher (payé à, facture, fournisseur, montant)..." value={search} onChange={e => setSearch(e.target.value)} />
       </div>

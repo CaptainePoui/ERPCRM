@@ -7,6 +7,7 @@ import NewTicketModal from '../components/NewTicketModal'
 import './Tickets.css'
 import useTableSort from '../hooks/useTableSort'
 import { SortTh } from '../components/SortableTable'
+import DashStrip, { DashList, DashFilterBar } from '../components/DashStrip'
 
 const PRIORITY_LABELS = {
   faible:   { label: 'Faible',    color: '#6B7280' },
@@ -26,6 +27,7 @@ const STATUS_LABELS = {
 // TASK-057.1 : colonnes triables / filtrables (priorite triee par importance)
 const PRIORITY_RANK = { faible: 0, normal: 1, urgent: 2, critique: 3 }
 const COLUMNS = {
+  number: { value: t => t.number, sort: t => Number(String(t.number || '').replace(/\D/g, '')) || 0 },   // Philippe 2026-11-20
   priority: { value: t => (PRIORITY_LABELS[t.priority] || PRIORITY_LABELS.normal).label, sort: t => PRIORITY_RANK[t.priority] ?? 1 },
   title: { value: t => t.title },
   company: { value: t => t.company_name },
@@ -70,6 +72,56 @@ function fmtOpened(iso) {
   return d.toLocaleDateString('fr-CA') + ' ' + d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
+// TASK-059 : tableau de bord des tickets, au-dessus de la recherche ; chaque carte filtre la liste (onPick)
+const OPEN_STATUSES = ['ouvert', 'en_cours', 'en_attente', 'en_attente_client']
+const fmtHours = s => { const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h} h ${String(m).padStart(2, '0')}` : `${m} min` }
+const monthStart = (back = 0) => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth() - back, 1) }
+const DASH_MATCH = {
+  open: t => OPEN_STATUSES.includes(t.status),
+  unassigned: t => OPEN_STATUSES.includes(t.status) && !t.assigned_to_id,
+  urgent: t => OPEN_STATUSES.includes(t.status) && ['urgent', 'critique'].includes(t.priority),
+  stale: t => OPEN_STATUSES.includes(t.status) && (Date.now() - new Date(t.last_activity_at)) / 86400000 >= 7,
+  opened_month: t => new Date(t.created_at) >= monthStart(),
+  closed_month: t => t.closed_at && new Date(t.closed_at) >= monthStart(),
+  to_bill: t => t.to_bill_seconds > 0,
+}
+
+function TicketsDashboard({ active, onPick }) {
+  const [d, setD] = useState(null)
+  const load = () => api.get('/v1/tickets/dashboard').then(r => setD(r.data)).catch(() => {})
+  useEffect(() => { load() }, [])
+  useLiveRefresh(['tickets', 'ticket_messages', 'ticket_time_periods', 'ticket_time_adjustments'], load)
+  if (!d) return null
+  const is = key => active?.key === key
+  const pick = (key, label, extra) => onPick(is(key) ? null : { key, label, ...extra })
+  const bs = d.by_status
+  return <DashStrip storageKey="ticketsDashTab" tabs={[
+    { key: 'resume', label: 'Résumé', cards: [
+      { key: 'open', label: 'Ouverts', value: d.open, active: is('open'), onClick: () => pick('open', 'Tickets ouverts'),
+        sub: `${bs.ouvert} nouveaux · ${bs.en_cours} en cours · ${bs.en_attente_client + bs.en_attente} en attente` },
+      { key: 'unassigned', label: 'Non assignés', value: d.unassigned, tone: d.unassigned ? 'red' : undefined, active: is('unassigned'),
+        onClick: () => pick('unassigned', 'Non assignés'), sub: 'personne dessus' },
+      { key: 'stale', label: 'Sans nouvelles', value: d.stale, tone: d.stale ? 'red' : undefined, active: is('stale'),
+        onClick: () => pick('stale', 'Sans nouvelles depuis 7 jours'), sub: 'aucun message depuis 7 jours' },
+      { key: 'urgent', label: 'Urgents', value: d.urgent, tone: d.urgent ? 'red' : undefined, active: is('urgent'),
+        onClick: () => pick('urgent', 'Urgents et critiques'), sub: `urgents et critiques${d.running ? ` · ${d.running} chrono en marche` : ''}` },
+      { key: 'tech', label: 'Par technicien', children: <DashList rows={[
+        ...d.by_tech.slice(0, 3).map(u => ({ key: u.user_id, name: u.user_id === d.me ? `${u.name} (moi)` : u.name, value: u.n,
+          active: is(`tech:${u.user_id}`), onClick: () => pick(`tech:${u.user_id}`, u.name, { techId: u.user_id }) })),
+      ]} /> },
+    ] },
+    { key: 'mois', label: 'Ce mois-ci', cards: [
+      { key: 'opened_month', label: 'Ouverts ce mois-ci', value: d.opened_month, active: is('opened_month'),
+        onClick: () => pick('opened_month', 'Ouverts ce mois-ci'), sub: `mois passé ${d.opened_prev}` },
+      { key: 'closed_month', label: 'Fermés ce mois-ci', value: d.closed_month, tone: 'green', active: is('closed_month'),
+        onClick: () => pick('closed_month', 'Fermés ce mois-ci'), sub: `mois passé ${d.closed_prev}` },
+      { key: 'worked', label: 'Temps travaillé ce mois-ci', value: fmtHours(d.worked_month_s), sub: 'chronos de tous les tickets' },
+      { key: 'to_bill', label: 'Temps à facturer', value: fmtHours(d.to_bill_s), active: is('to_bill'),
+        onClick: () => pick('to_bill', 'Temps à facturer'), sub: `${d.to_bill_n} tickets facturables` },
+    ] },
+  ]} />
+}
+
 export default function Tickets() {
   const [tickets, setTickets] = useState([])
   const [loading, setLoading] = useState(true)
@@ -78,6 +130,7 @@ export default function Tickets() {
   useEffect(() => { if (params.get('statuts')) setStatusFilters(new Set(params.get('statuts').split(','))) }, [params])   // la cloche (TASK-047.6)
   const [search, setSearch] = useState('')
   const [showNew, setShowNew] = useState(false)
+  const [dash, setDash] = useState(null)        // TASK-059 : carte du tableau de bord choisie (remplace les puces de statut)
   const navigate = useNavigate()
 
   useEffect(() => { load() }, [])
@@ -103,8 +156,9 @@ export default function Tickets() {
     })
   }
 
+  const dashMatch = t => !dash || (dash.techId ? OPEN_STATUSES.includes(t.status) && t.assigned_to_id === dash.techId : DASH_MATCH[dash.key](t))
   const filtered = tickets.filter(t =>
-    (statusFilters.size === 0 || statusFilters.has(t.status)) &&
+    (dash ? dashMatch(t) : (statusFilters.size === 0 || statusFilters.has(t.status))) &&
     (t.title.toLowerCase().includes(search.toLowerCase()) ||
      t.company_name.toLowerCase().includes(search.toLowerCase()) ||
      (t.contact_name || '').toLowerCase().includes(search.toLowerCase()))
@@ -121,12 +175,14 @@ export default function Tickets() {
         <button className="btn-primary" onClick={() => setShowNew(true)}>+ Nouveau ticket</button>
       </div>
 
+      <TicketsDashboard active={dash} onPick={setDash} />
+      <DashFilterBar dash={dash} count={filtered.length} noun="ticket" onClear={() => setDash(null)} />
       <div className="page-toolbar" style={{ gap: 10 }}>
         <input className="search-input" placeholder="Rechercher..." value={search} onChange={e => setSearch(e.target.value)} />
-        <div className="filter-tabs">
+        <div className="filter-tabs" style={dash ? { opacity: .5 } : undefined}>
           <button
             className={`filter-tab${statusFilters.size === 0 ? ' active' : ''}`}
-            onClick={() => setStatusFilters(new Set())}
+            onClick={() => { setDash(null); setStatusFilters(new Set()) }}
           >
             Tous
           </button>
@@ -134,7 +190,7 @@ export default function Tickets() {
             <button
               key={val}
               className={`filter-tab${statusFilters.has(val) ? ' active' : ''}`}
-              onClick={() => toggleStatus(val)}
+              onClick={() => { setDash(null); toggleStatus(val) }}
               title="Cliquer pour ajouter/retirer du groupe affiché"
             >
               {label}
@@ -148,7 +204,7 @@ export default function Tickets() {
           <table className="tkt-table">
             <thead>
               <tr>
-                <SortTh t={table} k="priority">Priorité</SortTh>
+                <SortTh t={table} k="number">N°</SortTh>
                 <SortTh t={table} k="title">Titre</SortTh>
                 <SortTh t={table} k="company">Compagnie</SortTh>
                 <SortTh t={table} k="contact">Contact</SortTh>
@@ -156,6 +212,7 @@ export default function Tickets() {
                 <SortTh t={table} k="status">Statut</SortTh>
                 <SortTh t={table} k="time" style={{ textAlign: 'right' }}>Temps</SortTh>
                 <SortTh t={table} k="seen">Vu</SortTh>
+                <SortTh t={table} k="priority">Priorité</SortTh>
                 <th></th>
               </tr>
             </thead>
@@ -165,7 +222,7 @@ export default function Tickets() {
                 const s = STATUS_LABELS[t.status] || STATUS_LABELS.ouvert
                 return (
                   <tr key={t.id} className="tkt-row" onClick={() => navigate(`/tickets/${t.id}`)}>
-                    <td><span className="tkt-badge" style={{ background: p.color }}>{p.label}</span></td>
+                    <td style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>{t.number}</td>
                     <td className="tkt-title">{t.title}</td>
                     <td><EntityLink kind="company" id={t.company_id}>{t.company_name}</EntityLink></td>
                     <td style={{ color: 'var(--c-muted)', fontSize: 13 }}>{t.contact_name || '—'}</td>
@@ -175,12 +232,13 @@ export default function Tickets() {
                     <td style={{ fontSize: 12, color: 'var(--c-muted)' }} title={t.open_count > 1 ? `Ouvert ${t.open_count} fois` : ''}>
                       {t.last_opened_at ? `👁 ${fmtOpened(t.last_opened_at)}` : '—'}
                     </td>
+                    <td><span className="tkt-badge" style={{ background: p.color }}>{p.label}</span></td>
                     <td className="inv-arrow">›</td>
                   </tr>
                 )
               })}
               {table.rows.length === 0 && (
-                <tr><td colSpan={9} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: '24px' }}>Aucun ticket</td></tr>
+                <tr><td colSpan={10} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: '24px' }}>Aucun ticket</td></tr>
               )}
             </tbody>
           </table>

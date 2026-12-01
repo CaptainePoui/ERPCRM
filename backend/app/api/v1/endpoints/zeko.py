@@ -306,6 +306,33 @@ async def image_file(name: str, db: AsyncSession = Depends(get_db), current_user
     return FileResponse(p, media_type=zeko_images.MEDIA.get(p.suffix, "image/jpeg"))
 
 
+async def _ticket_people(db, t) -> str:
+    """TASK-015.21 : contacts et RDV du ticket, pour que Zeko prenne le bon contact et ajoute un RDV a CE ticket."""
+    from app.core.ticket_appointments import ticket_contact_ids
+    from app.models.appointment import Appointment
+    from app.models.contact import Contact
+    noms = []
+    for i, cid in enumerate(await ticket_contact_ids(db, t)):
+        c = await db.get(Contact, cid)
+        if c:
+            noms.append(f"{c.first_name} {c.last_name}".strip() + (" (principal)" if i == 0 else ""))
+    tz = clock.business_tz()
+    rdvs = (await db.execute(select(Appointment).where(Appointment.ticket_id == t.id, Appointment.status == "confirme")
+                             .order_by(Appointment.start_at))).scalars().all()
+    lignes = [f"Contacts du ticket : {', '.join(noms) if noms else 'aucun'}."]
+    if rdvs:
+        items = []
+        for a in rdvs:
+            c = await db.get(Contact, a.contact_id) if a.contact_id else None
+            items.append(f"« {a.title} » le {zeko_tools._date_txt(a.start_at.astimezone(tz).date())} à "
+                         f"{a.start_at.astimezone(tz):%H:%M}" + (f" avec {c.first_name} {c.last_name}".rstrip() if c else ""))
+        lignes.append("RDV du ticket : " + " ; ".join(items) + ".")
+    lignes.append("Un RDV ou un appel demandé ici s'ajoute à CE ticket (mettre_agenda le fait seul, jamais un nouveau ticket) ; "
+                  "la personne du RDV est celle qui est dite. Sans date dite, c'est aujourd'hui ; sans heure dite, demande-la : "
+                  "n'invente jamais une date ni une heure.")
+    return "\n".join(lignes)
+
+
 async def _ticket_context(db, ticket_id) -> str:
     t = (await db.execute(select(Ticket).options(selectinload(Ticket.company), selectinload(Ticket.messages).selectinload(TicketMessage.user))
                           .where(Ticket.id == ticket_id))).scalar_one_or_none()
@@ -319,6 +346,7 @@ async def _ticket_context(db, ticket_id) -> str:
             f"{m.user.full_name if m.user else {'client': 'client', 'zeko': 'Zéko'}.get(m.author_kind, '?')} : {m.body[:400]}" for m in t.messages[-8:] if m.body]
     if msgs:
         lines.append("Derniers messages du ticket :\n" + "\n".join(msgs))
+    lines.append(await _ticket_people(db, t))
     return "\n".join(lines)
 
 
@@ -812,6 +840,9 @@ async def send_message(cid: uuid.UUID, payload: SendMessage, db: AsyncSession = 
                            "phrase ; la dépense se crée après la lecture et la vérification des taxes (ou va « À vérifier »). "
                            "Ne recopie pas les montants toi-même.")
             zeko_tools.FOCUS.set((conv.company_id, conv.contact_id))     # departage les fiches du meme nom (TASK-006.8)
+            zeko_tools.TICKET.set(ticket_id)                              # TASK-015.21 : un RDV demandé ici va à ce ticket
+            if ticket_id and (tk := await s.get(Ticket, ticket_id)):
+                zeko_tools.FOCUS.set((tk.company_id, tk.contact_id))
             messages = [{"role": "system", "content": system}] + _history(conv)
 
             async def save(role, content, **kw):
@@ -940,9 +971,18 @@ async def ticket_reply(ticket_id: uuid.UUID, db: AsyncSession = Depends(get_db),
                        f"Si c'est une simple note (ce qu'il fait, où il en est), réponds en UNE courte phrase naturelle, sans consulter "
                        f"d'outil (ex. « Parfait, tu es arrivé chez le client. »), avec au besoin une seule suggestion utile. "
                        f"Si c'est une question ou une demande, réponds vraiment, en consultant ERPCRM au besoin. "
-                       f"Ce fil est interne : le client ne voit pas tes réponses.")
+                       f"Ce fil est interne : le client ne voit pas tes réponses. "
+                       # TASK-006.25 : il inventait « le résumé n'est envoyé que si une règle de courriel est configurée »
+                       f"Les boutons du ticket « En attente d'une réponse », « Envoyer le résumé » et « Fermer » envoient eux-mêmes au "
+                       f"client un courriel avec toute l'histoire du ticket ; les notes du technicien y sont réécrites pour le client "
+                       f"et le courriel part dès que ce texte est prêt ; aucune règle de courriel n'est nécessaire. Ne dis jamais "
+                       f"autre chose sur ces courriels.")
             if t.description:
                 system += f"\nDemande initiale : {t.description[:800]}"
+            system += "\n" + await _ticket_people(s, t)
+            # TASK-015.21 : le client et le contact du ticket (avant, Zeko ne les avait pas et prenait le technicien)
+            zeko_tools.FOCUS.set((t.company_id, t.contact_id))
+            zeko_tools.TICKET.set(t.id)
             messages = [{"role": "system", "content": system}] + _ticket_history(t)
 
             async def save(role, content, **kw):

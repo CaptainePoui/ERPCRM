@@ -121,6 +121,15 @@ export default function BranchSection({ companyId }) {
           {error && <span style={{ color: '#DC2626', fontSize: 13 }}>{error}</span>}
         </div>
       )}
+      {/* TASK-006.46 : un seul compteur de minutes incluses pour la famille (cochée par défaut) ; enregistrée tout de suite */}
+      {(g.parent || g.branches.length > 0) && (
+        <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 14, cursor: 'pointer', marginTop: 14 }}>
+          <input type="checkbox" style={{ marginTop: 3 }} checked={g.support_minutes_shared !== false}
+            onChange={async e => { try { const r = await api.put(`/v1/companies/${companyId}/support-sharing`, { shared: e.target.checked }); setG(x => ({ ...x, support_minutes_shared: r.data.support_minutes_shared })) } catch { setError('Erreur') } }} />
+          <span>Partager les minutes de support incluses avec la maison mère et les succursales
+            <span style={{ display: 'block', ...muted }}>Un seul compteur pour toutes les compagnies cochées de la famille ; décochée, cette compagnie garde ses minutes pour elle.</span></span>
+        </label>
+      )}
       {msg.map((m, i) => <div key={i} style={{ marginTop: 10, fontSize: 13, color: 'var(--c-on-amber)', background: 'var(--c-tint-amber)', padding: '8px 12px', borderRadius: 8 }}>{m}</div>)}
 
       {g.branches.length > 0 && (

@@ -118,7 +118,7 @@ function CatalogueCard({ item, onSave, onDetail }) {
 }
 
 function NewItemModal({ onClose, onCreated }) {
-  const [form, setForm] = useState({ name: '', type: 'service', price: '' })
+  const [form, setForm] = useState({ name: '', type: 'service', price: '', gives_support_minutes: false })
   const [saving, setSaving] = useState(false)
   const f = (k, v) => setForm(p => ({ ...p, [k]: v }))
 
@@ -126,7 +126,7 @@ function NewItemModal({ onClose, onCreated }) {
     if (!form.name.trim()) return
     setSaving(true)
     try {
-      const r = await api.post('/v1/catalogue', { ...form, price: parseFloat(form.price) || 0 })
+      const r = await api.post('/v1/catalogue', { ...form, price: parseFloat(form.price) || 0, gives_support_minutes: form.type === 'service' && form.gives_support_minutes })
       onCreated(r.data)
     } finally { setSaving(false) }
   }
@@ -151,6 +151,12 @@ function NewItemModal({ onClose, onCreated }) {
           <label>Prix (CAD)</label>
           <input type="number" step="0.01" value={form.price} onChange={e => f('price', e.target.value)} />
         </div>
+        {form.type === 'service' && (
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 12, cursor: 'pointer' }}>
+            <input type="checkbox" checked={form.gives_support_minutes} onChange={e => f('gives_support_minutes', e.target.checked)} />
+            Donne des minutes de support par mois (facture récurrente)
+          </label>
+        )}
         <div className="modal-actions">
           <button className="btn-secondary" onClick={onClose}>Annuler</button>
           <button className="btn-primary" onClick={save} disabled={saving || !form.name.trim()}>{saving ? '...' : 'Créer'}</button>

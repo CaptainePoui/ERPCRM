@@ -8,6 +8,7 @@ import { IconBank, IconCreditCard, IconCash, IconSearch, IconChevronDown, IconCa
 import { parseDay } from '../utils/date'
 import { askConfirm } from '../components/Dialog'
 import BankRulesPanel from '../components/BankRulesPanel'
+import { dropOnZeko } from '../components/ZekoDrops'
 
 // Onglet Banque (TASK-042) -- interface et options. Aucune source de transactions
 // n'est branchee : soldes, non classees et graphique affichent un etat vide.
@@ -463,13 +464,12 @@ export function AccountModal({ initial, isNew, onClose, onSaved }) {
 
 // Import de releves OFX/QFX/QBO ou CSV : apercu (rien d'enregistre) puis import des nouvelles lignes
 export function StatementsModal({ accounts, initialAccountId, onClose, onImported }) {
+  // TASK-042.25 (Philippe, 2026-11-27 : « garder un seul point d'entrée, Zéko, et que tout passe par là ») : choisir un
+  // fichier ici l'envoie à Zéko, comme le bouton Zéko ; sa carte (en bas à droite) montre le résultat et le suivi des
+  // transactions. Cette fenêtre garde la liste des relevés importés et « Annuler ».
   const [accountId, setAccountId] = useState(initialAccountId || accounts[0]?.id || '')
-  const [file, setFile] = useState(null)
-  const [fileKey, setFileKey] = useState(0)
-  const [preview, setPreview] = useState(null)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
-  const [done, setDone] = useState(null)
   const [history, setHistory] = useState([])
 
   async function loadHistory(id = accountId) {
@@ -482,30 +482,13 @@ export function StatementsModal({ accounts, initialAccountId, onClose, onImporte
 
   function errText(e) {
     const d = e.response?.data?.detail
-    return Array.isArray(d) ? d.map(x => x.msg).join(' ; ') : (d || 'Erreur lors de la lecture du fichier')
+    return Array.isArray(d) ? d.map(x => x.msg).join(' ; ') : (d || 'Erreur lors de l\'envoi du fichier')
   }
 
-  async function send(f, dryRun) {
-    const fd = new FormData()
-    fd.append('file', f)
-    fd.append('dry_run', dryRun ? 'true' : 'false')
-    return (await api.post(`/v1/bank/accounts/${accountId}/statements`, fd)).data
-  }
-
-  async function analyze(f, id = accountId) {
-    setFile(f); setPreview(null); setError(null); setDone(null)
-    if (!f || !id) return
-    setBusy(true)
-    try { setPreview(await send(f, true)) } catch (e) { setError(errText(e)) } finally { setBusy(false) }
-  }
-
-  async function doImport() {
+  async function sendToZeko(f) {
+    if (!f) return
     setBusy(true); setError(null)
-    try {
-      const r = await send(file, false)
-      setDone(r); setPreview(null); setFile(null); setFileKey(k => k + 1)
-      await loadHistory(); await onImported?.()
-    } catch (e) { setError(errText(e)) } finally { setBusy(false) }
+    try { await dropOnZeko([f], '/bank'); onClose() } catch (e) { setError(errText(e)) } finally { setBusy(false) }
   }
 
   async function cancelImport(imp) {
@@ -526,56 +509,22 @@ export function StatementsModal({ accounts, initialAccountId, onClose, onImporte
                       flexWrap: 'wrap', padding: '18px 0 12px', borderBottom: `1px solid ${C.border}`, marginBottom: 12 }}>
           <h3 className="modal-title" style={{ margin: 0, marginRight: 'auto' }}>Relevés bancaires</h3>
           <button className="btn-secondary" onClick={onClose}>Fermer</button>
-          <button className="btn-primary" disabled={busy || !preview || preview.rows_new === 0} onClick={doImport}>
-            {busy ? '...' : preview ? `Importer ${preview.rows_new} transaction${preview.rows_new > 1 ? 's' : ''}` : 'Importer'}
-          </button>
         </div>
         <div className="form-group">
+          <label>Envoyer un relevé à Zéko (OFX, QFX, QBO ou CSV)</label>
+          <input type="file" accept=".ofx,.qfx,.qbo,.csv,.txt" disabled={busy} onChange={e => { sendToZeko(e.target.files[0] || null); e.target.value = '' }} />
+          <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>Même chemin que le bouton Zéko : le résultat s'affiche dans sa fenêtre, en bas à droite.</div>
+        </div>
+        {busy && <div style={{ fontSize: 13, color: C.muted }}>Envoi à Zéko...</div>}
+        {error && <div style={{ background: 'var(--c-tint-red)', border: '1px solid #FECACA', color: C.red, borderRadius: 8, padding: '8px 12px', fontSize: 13 }}>{error}</div>}
+
+        <div className="form-group">
           <label>Compte</label>
-          <select value={accountId} onChange={e => { setAccountId(e.target.value); if (file) analyze(file, e.target.value) }} disabled={accounts.length === 0}>
+          <select value={accountId} onChange={e => setAccountId(e.target.value)} disabled={accounts.length === 0}>
             {accounts.length === 0 && <option value="">Aucun compte bancaire ou carte de crédit</option>}
             {accounts.map(a => <option key={a.id} value={a.id}>{a.name}{a.account_last4 ? ` (xxxx${a.account_last4})` : ''}</option>)}
           </select>
         </div>
-        <div className="form-group">
-          <label>Fichier de relevé (OFX, QFX, QBO ou CSV)</label>
-          <input key={fileKey} type="file" accept=".ofx,.qfx,.qbo,.csv,.txt" disabled={!accountId || busy} onChange={e => analyze(e.target.files[0] || null)} />
-        </div>
-
-        {busy && <div style={{ fontSize: 13, color: C.muted }}>Lecture du fichier...</div>}
-        {error && <div style={{ background: 'var(--c-tint-red)', border: '1px solid #FECACA', color: C.red, borderRadius: 8, padding: '8px 12px', fontSize: 13 }}>{error}</div>}
-        {done && (
-          <div style={{ background: 'var(--c-tint-green)', border: '1px solid #A7F3D0', color: 'var(--c-on-green)', borderRadius: 8, padding: '8px 12px', fontSize: 13 }}>
-            {done.rows_new} transaction{done.rows_new > 1 ? 's' : ''} importée{done.rows_new > 1 ? 's' : ''}{done.rows_duplicate ? ` (${done.rows_duplicate} déjà présente${done.rows_duplicate > 1 ? 's' : ''}, ignorée${done.rows_duplicate > 1 ? 's' : ''})` : ''}{done.rows_zero_skipped ? `, ${done.rows_zero_skipped} ligne${done.rows_zero_skipped > 1 ? 's' : ''} à 0,00 $ ignorée${done.rows_zero_skipped > 1 ? 's' : ''}` : ''}. Elles sont dans « Transactions non classées ».
-          </div>
-        )}
-
-        {preview && (
-          <div style={{ border: `1px solid ${C.border}`, borderRadius: 8, padding: 12, fontSize: 13, display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div><strong>Aperçu</strong> — format {preview.file_format.toUpperCase()}, période du {period(preview.period_start, preview.period_end)}</div>
-            <div>{preview.rows_total} transaction{preview.rows_total > 1 ? 's' : ''} : <strong style={{ color: C.green }}>{preview.rows_new} nouvelle{preview.rows_new > 1 ? 's' : ''}</strong>{preview.rows_duplicate ? `, ${preview.rows_duplicate} déjà importée${preview.rows_duplicate > 1 ? 's' : ''} (ignorée${preview.rows_duplicate > 1 ? 's' : ''})` : ''}</div>
-            {preview.rows_zero_skipped > 0 && <div style={{ color: C.muted }}>{preview.rows_zero_skipped} ligne{preview.rows_zero_skipped > 1 ? 's' : ''} à 0,00 $ ignorée{preview.rows_zero_skipped > 1 ? 's' : ''} (aucun montant à classer)</div>}
-            {preview.ledger_balance != null && <div>Solde du relevé : {fmtMoney(preview.ledger_balance)}{preview.ledger_balance_date ? ` au ${fmtDate(preview.ledger_balance_date + 'T00:00:00')}` : ''}</div>}
-            {preview.account_mismatch && (
-              <div style={{ background: 'var(--c-tint-amber)', border: '1px solid #FDE68A', color: 'var(--c-on-amber)', borderRadius: 6, padding: '6px 10px' }}>
-                Attention : ce relevé est celui du compte se terminant par {preview.file_account_last4}, pas celui du compte choisi.
-              </div>
-            )}
-            <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 4 }}>
-              <tbody>
-                {preview.preview.map((l, i) => (
-                  <tr key={i} style={{ borderTop: `1px solid ${C.border}`, color: l.new ? undefined : C.faint }}>
-                    <td style={{ padding: '4px 6px', whiteSpace: 'nowrap' }}>{fmtDate(l.posted_date + 'T00:00:00')}</td>
-                    <td style={{ padding: '4px 6px' }}>{l.description}{l.new ? '' : ' (déjà importée)'}</td>
-                    <td style={{ padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: l.new ? (l.amount < 0 ? C.red : C.green) : undefined }}>{fmtMoney(l.amount)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {preview.rows_total > preview.preview.length && <div style={{ color: C.faint }}>… et {preview.rows_total - preview.preview.length} autre{preview.rows_total - preview.preview.length > 1 ? 's' : ''}</div>}
-          </div>
-        )}
-
         <div style={{ fontSize: 13, color: C.muted }}>Relevés importés</div>
         {history.length === 0
           ? <div style={{ border: `1px dashed ${C.border}`, borderRadius: 8, padding: 16, textAlign: 'center', color: C.faint, fontSize: 13 }}>Aucun relevé importé pour ce compte.</div>
@@ -599,7 +548,6 @@ export function StatementsModal({ accounts, initialAccountId, onClose, onImporte
               </tbody>
             </table>
           )}
-
       </div>
     </div>
   )

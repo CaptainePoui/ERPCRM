@@ -1,13 +1,16 @@
 import { useState, useEffect, useRef, Fragment } from 'react'
 import { useBack } from '../components/navTrail'
 import MailBrowser from '../components/MailBrowser'
+import { ContactSms } from '../components/SmsThread'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../services/api'
+import { CallButton } from '../components/Phone'
 import { useLiveRefresh } from '../services/live'
 import { createChecked } from '../utils/duplicates'
 import NewTicketModal from '../components/NewTicketModal'
 import NewInvoiceModal from '../components/NewInvoiceModal'
 import NewTaskModal from '../components/NewTaskModal'
+import { AssistModal } from '../components/AssistTab'
 import JournalFeed from '../components/JournalFeed'
 import Autocomplete from '../components/Autocomplete'
 import QuickNewContact from '../components/QuickNewContact'
@@ -30,7 +33,7 @@ import VoiceSection from '../components/VoiceSection'
 import MergeModal from '../components/MergeModal'
 
 // ── Inline field (same pattern as CompanyDetail) ──────────────────────────────
-function InlineField({ label, value, onSave, type = 'text', multiline }) {
+function InlineField({ label, value, onSave, type = 'text', multiline, call }) {
   const [active, setActive] = useState(false)
   const [val, setVal] = useState(value || '')
   const [saving, setSaving] = useState(false)
@@ -59,6 +62,7 @@ function InlineField({ label, value, onSave, type = 'text', multiline }) {
       ) : (
         <div className="ifield-view" onClick={() => setActive(true)}>
           {val ? <span className="ifield-value">{val}</span> : <span className="ifield-empty">Non indiqué</span>}
+          {call && value && <CallButton number={value} />}
           <span className="ifield-pencil">✎</span>
         </div>
       )}
@@ -328,8 +332,8 @@ function ContactCdrTab({ id, companyId, sipExt, sipExtLoading }) {
   )
 }
 
-const CONTACT_TABS = ['Général', 'Téléphonie', 'Courriels', 'Provisionnement', 'Conversations']
-const CONTACT_TAB_KEYS = ['general', 'telephonie', 'courriels', 'provisionnement', 'conversations']   // core/contact_tabs.py ORDER
+const CONTACT_TABS = ['Général', 'Téléphonie', 'Courriels', 'Textos', 'Provisionnement', 'Conversations']
+const CONTACT_TAB_KEYS = ['general', 'telephonie', 'courriels', 'textos', 'provisionnement', 'conversations']   // core/contact_tabs.py ORDER
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 export default function ContactDetail({ isNew }) {
@@ -346,6 +350,7 @@ export default function ContactDetail({ isNew }) {
   const [showTicket, setShowTicket] = useState(false)
   const [showInvoice, setShowInvoice] = useState(false)
   const [showTask, setShowTask] = useState(false)
+  const [showAssist, setShowAssist] = useState(false)   // TASK-060 : assistance a distance
   const [showMerge, setShowMerge] = useState(false)      // fusionner avec une autre fiche (TASK-003.4)
   const [twins, setTwins] = useState([])                  // fiches semblables : le bouton Fusionner n'apparaît que s'il y en a
   useEffect(() => { if (id && !isNew) api.get(`/v1/contacts/${id}/merge-suggestions`).then(r => setTwins(r.data)).catch(() => setTwins([])) }, [id])
@@ -783,6 +788,7 @@ export default function ContactDetail({ isNew }) {
             <button className="btn-secondary" onClick={() => setShowTicket(true)}>+ Ticket</button>
             <button className="btn-secondary" onClick={() => setShowInvoice(true)}>+ Facture</button>
             <button className="btn-secondary" onClick={() => setShowTask(true)}>+ Tâche</button>
+            <button className="btn-secondary" onClick={() => setShowAssist(true)}>💻 Assistance</button>
             <button className="btn-secondary" onClick={() => setShowJournal(v => !v)}>Journal</button>
           </div>
         )}
@@ -807,6 +813,7 @@ export default function ContactDetail({ isNew }) {
           />
         )
       })()}
+      {showAssist && c && <AssistModal contactId={c.id} companies={c.companies || []} onClose={() => setShowAssist(false)} />}
       {showTask && c && (() => {
         const primary = c.companies?.find(x => x.is_primary) || c.companies?.[0]
         return (
@@ -917,11 +924,13 @@ export default function ContactDetail({ isNew }) {
       )}
 
       <div className="detail-body">
-        {isNew ? <NewContactForm /> : tab === 4 ? (
+        {isNew ? <NewContactForm /> : tab === 5 ? (
           <ConversationsSection contactId={id} />
-        ) : tab === 3 ? (
+        ) : tab === 4 ? (
           phone ? <PhoneProvisioningTab contactId={id} phone={phone} account={sipExt?.username?.split('-')[0] || null} onPhoneChange={setPhone} />
             : <div className="empty-tab">Aucun téléphone attribué à ce poste (bouton « Bouton » dans l'onglet Général pour en attribuer un).</div>
+        ) : tab === 3 ? (
+          <ContactSms contactId={id} />
         ) : tab === 2 ? (
           <MailBrowser filter={{ contact_id: id }} height="calc(100vh - 260px)"
             composeDefaults={{ to: c.email ? `${`${c.first_name || ''} ${c.last_name || ''}`.trim()} <${c.email}>`.trim() : '' }} />
@@ -1278,7 +1287,7 @@ export default function ContactDetail({ isNew }) {
                     {phone && (
                       <div style={{ marginTop: 16, borderTop: '1px solid var(--c-border)', paddingTop: 10, fontSize: 13 }}>
                         <span style={{ fontWeight: 600, color: 'var(--c-text-2)' }}>Provisionnement : </span>
-                        <a style={{ cursor: 'pointer' }} onClick={() => setTab(3)}>modèle, options, touches et boutons sous l'écran →</a>
+                        <a style={{ cursor: 'pointer' }} onClick={() => setTab(4)}>modèle, options, touches et boutons sous l'écran →</a>
                       </div>
                     )}
 
@@ -1374,7 +1383,7 @@ export default function ContactDetail({ isNew }) {
                     </div>
 
                     <div style={{ fontSize: 13, marginTop: 8 }}>
-                      Touches, options et boutons sous l'écran : <a style={{ cursor: 'pointer' }} onClick={() => setTab(3)}>onglet Provisionnement →</a>
+                      Touches, options et boutons sous l'écran : <a style={{ cursor: 'pointer' }} onClick={() => setTab(4)}>onglet Provisionnement →</a>
                     </div>
                   </>
                 )}
@@ -1398,10 +1407,22 @@ export default function ContactDetail({ isNew }) {
             <div className="ifields-grid">
               <InlineField label="Prénom" value={c.first_name} onSave={v => saveField('first_name', v)} />
               <InlineField label="Nom" value={c.last_name} onSave={v => saveField('last_name', v)} />
-              <InlineField label="Téléphone bureau" value={c.phone} onSave={v => savePhone(v)} />
+              {(c.office_phone_options || []).length > 1 ? (
+                <div className="ifield">
+                  <div className="ifield-label">Téléphone bureau</div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <select value={c.office_phone_choice || ''} title="Numéro de la compagnie lié à ce contact (modifiable dans la fiche de la compagnie)"
+                      onChange={async e => { const r = await api.put(`/v1/contacts/${id}/office-phone-link`, { channel_id: e.target.value || null }); setContact(r.data) }}
+                      style={{ border: '1px solid var(--c-border-strong)', borderRadius: 4, padding: '4px 6px', fontSize: 14, background: 'var(--c-surface)', color: 'var(--c-text)' }}>
+                      {c.office_phone_options.map(o => <option key={o.id || 'main'} value={o.id || ''}>{o.value} — {o.label}</option>)}
+                    </select>
+                    {c.phone && <CallButton number={c.phone} />}
+                  </div>
+                </div>
+              ) : <InlineField label="Téléphone bureau" value={c.phone} onSave={v => savePhone(v)} call />}
               <InlineField label="Poste SIP" value={c.extension} onSave={v => saveField('extension', v)} />
-              <InlineField label="Cellulaire" value={c.mobile} onSave={v => saveField('mobile', v)} />
-              <InlineField label="Autre numéro" value={c.phone_other} onSave={v => saveField('phone_other', v)} />
+              <InlineField label="Cellulaire" value={c.mobile} onSave={v => saveField('mobile', v)} call />
+              <InlineField label="Autre numéro" value={c.phone_other} onSave={v => saveField('phone_other', v)} call />
               <div>
                 <InlineField label="Courriel" value={c.email} onSave={v => saveField('email', v)} />
                 {/* TASK-003.5 : courriel supplementaire (contacts.email_other) juste sous le courriel */}

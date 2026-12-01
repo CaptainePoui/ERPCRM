@@ -698,7 +698,27 @@ async def get_group(company_id: uuid.UUID, db: AsyncSession = Depends(get_db), _
         "bill_to": _ref(await db.get(Company, co.bill_to_company_id)) if co.bill_to_company_id else None,
         "tenant_holder": _ref(holder),
         "own_tenant": company_tree.has_tenant(co),
+        "support_minutes_shared": co.support_minutes_shared,       # TASK-006.46
     }
+
+
+class SupportSharingIn(BaseModel):
+    shared: bool
+
+
+@router.put("/{company_id}/support-sharing")
+async def set_support_sharing(company_id: uuid.UUID, payload: SupportSharingIn, db: AsyncSession = Depends(get_db),
+                              current_user: User = Depends(get_current_user)):
+    """TASK-006.46 : partager (ou non) les minutes de support incluses avec la maison mère et les succursales."""
+    co = await db.get(Company, company_id)
+    if not co:
+        raise HTTPException(status_code=404, detail="Compagnie introuvable")
+    if co.support_minutes_shared != payload.shared:
+        _log(db, company_id, current_user, "field_change", field_name="support_minutes_shared",
+             old_value="oui" if co.support_minutes_shared else "non", new_value="oui" if payload.shared else "non")
+        co.support_minutes_shared = payload.shared
+        await db.commit()
+    return await get_group(company_id, db, current_user)
 
 
 @router.put("/{company_id}/group")

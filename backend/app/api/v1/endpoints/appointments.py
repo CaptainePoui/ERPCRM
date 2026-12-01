@@ -419,11 +419,14 @@ async def book_appointment(payload: BookingRequest, db: AsyncSession = Depends(g
         contact_id=contact.id,
         company_id=company.id,
         google_event_id=google_event_id,
+        google_calendar_id="primary" if google_event_id else None,
+        ticket_id=ticket.id,                    # TASK-015.21 : le RDV appartient a son ticket
+        title=ticket.title,
     )
-    if google_event_id:
-        ticket.google_calendar_event_id, ticket.google_calendar_id = google_event_id, "primary"
-        ticket.rdv_start = start_utc            # TASK-047.12 : la cloche l'ignore jusqu'à l'heure du RDV
     db.add(appt)
+    await db.flush()
+    from app.core.ticket_appointments import refresh_rdv_start
+    await refresh_rdv_start(db, ticket.id)      # TASK-047.12 : la cloche l'ignore jusqu'à l'heure du RDV
     await db.commit()
 
     h, m = divmod(payload.duration_minutes, 60)

@@ -8,12 +8,14 @@ import {
   C, EMPTY, fmtMoney, fmtD, today, th, thR, td, tdR, headRow, rowStyle, Card, Modal, Field, Select, VendorPicker,
   CategorySelect, TaxTotals, Filters, TAX_CODES, TAX_MODES, FREQS, freqLabel, BILL_STATUS, computeTaxes, useRefs, errText, DocumentsBox,
 } from './common'
-import { recurringState } from './Expenses'
+import { recurringState, RecurringPurchasesDashboard, RECUR_MATCH } from './Expenses'
 import { PaymentModal } from './Payments'
 import HistoryButton from '../../components/HistoryButton'
 import { askConfirm, showAlert } from '../../components/Dialog'
 import useTableSort from '../../hooks/useTableSort'
 import { SortTh } from '../../components/SortableTable'
+import DashStrip, { DashList, DashFilterBar, money } from '../../components/DashStrip'
+import { useLiveRefresh } from '../../services/live'
 
 // TASK-057.1 : colonnes triables / filtrables
 const BILL_COLUMNS = {
@@ -59,6 +61,46 @@ export function LinesEditor({ lines, setLines, categories, mode, readOnly }) {
   )
 }
 
+// TASK-059 : tableau de bord des comptes a payer, au-dessus de la recherche ; chaque carte filtre la liste (onPick)
+const AGE = { '1_30': [1, 30], '31_60': [31, 60], '61_90': [61, 90], '90p': [91, 1e9] }
+const daysLate = b => b.due_date ? Math.floor((new Date(today() + 'T00:00:00') - new Date(b.due_date + 'T00:00:00')) / 86400000) : 0
+const OPEN = ['ouverte', 'partielle', 'en_retard']
+
+function BillsDashboard({ active, onPick, onVendor }) {
+  const navigate = useNavigate()
+  const [d, setD] = useState(null)
+  const load = () => api.get('/v1/purchases/bills/dashboard').then(r => setD(r.data)).catch(() => {})
+  useEffect(() => { load() }, [])
+  useLiveRefresh(['bills', 'vendor_payments', 'vendor_payment_allocations', 'vendor_credit_allocations', 'expenses'], load)
+  if (!d) return null
+  const is = key => active?.key === key
+  const pick = (key, label, extra) => onPick(is(key) ? null : { key, label, ...extra })
+  const ages = [['1_30', '1 à 30 jours'], ['31_60', '31 à 60 jours'], ['61_90', '61 à 90 jours'], ['90p', 'plus de 90 jours']]
+  return <DashStrip storageKey="billsDashTab" tabs={[
+    { key: 'resume', label: 'Résumé', cards: [
+      { key: 'du', label: 'Je dois', value: money(d.owed), active: is('du'), onClick: () => pick('du', 'Factures à payer'),
+        sub: `${d.owed_n} factures · ${d.vendors_owed} fournisseurs` },
+      { key: 'retard', label: 'En retard', value: money(d.overdue), tone: d.overdue ? 'red' : undefined, active: is('retard'), onClick: () => pick('retard', 'En retard'),
+        sub: `${d.overdue_n} factures échues` },
+      { key: 'avenir', label: 'À venir', value: money(d.upcoming), active: is('avenir'), onClick: () => pick('avenir', 'Pas encore à terme'),
+        sub: `${d.upcoming_n} factures${d.due_7_n ? ` · ${money(d.due_7)} dans 7 jours` : ''}` },
+      { key: 'paye', label: 'Payé ce mois-ci', value: money(d.paid_month), tone: 'green', onClick: () => navigate('/purchases/payments'),
+        sub: `mois passé ${money(d.paid_prev)}` },
+      { key: 'top', label: 'À qui je dois le plus', children: <DashList rows={d.top.slice(0, 3).map(v => ({
+        key: v.vendor_id, name: v.name, value: money(v.owed), onClick: () => onVendor(v.vendor_id) }))} /> },
+    ] },
+    { key: 'age', label: 'Âge des retards', cards: ages.map(([k, l]) => ({
+      key: k, label: `En retard de ${l}`, value: money(d.aging[k].amount), tone: d.aging[k].amount ? 'red' : undefined, active: is(`age:${k}`),
+      onClick: () => pick(`age:${k}`, `En retard de ${l}`, { age: k }), sub: `${d.aging[k].n} factures` })) },
+    { key: 'mois', label: 'Ce mois-ci', cards: [
+      { key: 'recues', label: 'Factures reçues ce mois-ci', value: money(d.bills_month), sub: `${d.bills_month_n} factures depuis le 1er` },
+      { key: 'dep', label: 'Dépenses ce mois-ci', value: money(d.expenses_month), onClick: () => navigate('/purchases/expenses'), sub: `mois passé ${money(d.expenses_prev)}` },
+      { key: 'paye', label: 'Payé ce mois-ci', value: money(d.paid_month), tone: 'green', onClick: () => navigate('/purchases/payments'), sub: `mois passé ${money(d.paid_prev)}` },
+      { key: 'brouillon', label: 'Brouillons', value: d.drafts, active: is('brouillon'), onClick: () => onPick({ status: 'brouillon' }), sub: 'pas encore enregistrées' },
+    ] },
+  ]} />
+}
+
 const linesPayload = lines => lines.map(l => ({ description: l.description || '', category_id: l.category_id || null, qty: toNum(l.qty) || 1, rate: toNum(l.rate), tax_code: l.tax_code }))
 const linesTaxes = (lines, mode) => computeTaxes(lines.map(l => [lineAmount(l), l.tax_code]), mode)
 
@@ -71,18 +113,33 @@ export function PurchaseBills() {
   const setRows = list.setRows
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('topay')
+  const [dash, setDash] = useState(null)        // TASK-059 : carte du tableau de bord choisie (filtre de la liste)
   const vendorId = params.get('vendor')
+  const dashMatch = b => {
+    if (!dash) return true
+    if (!OPEN.includes(b.status) || !(b.balance > 0)) return false
+    if (dash.key === 'retard') return daysLate(b) > 0
+    if (dash.key === 'avenir') return daysLate(b) <= 0
+    if (dash.age) { const [a, z] = AGE[dash.age]; const n = daysLate(b); return n >= a && n <= z }
+    return true
+  }
+  function pickDash(p) {
+    if (p?.status) { setDash(null); setFilter(filter === p.status ? 'topay' : p.status); return }
+    setDash(p)
+  }
+  const dashActive = dash || (filter === 'brouillon' ? { key: 'brouillon' } : null)
 
   const q = search.trim().toLowerCase()
   const shown = (rows || [])
     .filter(b => !vendorId || b.vendor_id === vendorId)
-    .filter(b => filter === 'all' || (filter === 'topay' ? ['ouverte', 'partielle', 'en_retard'].includes(b.status) : b.status === filter))
+    .filter(b => dash || filter === 'all' || (filter === 'topay' ? OPEN.includes(b.status) : b.status === filter))
+    .filter(dashMatch)
     .filter(b => !q || [b.vendor_name, b.bill_number, b.notes, String(b.total)].some(x => (x || '').toLowerCase().includes(q)))
   const due = shown.reduce((s, b) => s + b.balance, 0)
   const vendorName = vendors.find(v => v.id === vendorId)?.name
 
   const table = useTableSort(shown, BILL_COLUMNS, 'bills')
-  const revealed = useReveal(table.rows, 100, `${shown.length}|${table.resetKey}`)   // affichees au defilement, par 100
+  const revealed = useReveal(table.rows, 100, `${shown.length}|${dash?.key || ''}|${table.resetKey}`)   // affichees au defilement, par 100
   return (
     <div className="page">
       <div className="page-header">
@@ -93,9 +150,11 @@ export function PurchaseBills() {
         </div>
         <button className="btn-primary" onClick={() => navigate(`/purchases/bills/new${vendorId ? `?vendor=${vendorId}` : ''}`)}>+ Nouvelle facture fournisseur</button>
       </div>
+      {!vendorId && <BillsDashboard active={dashActive} onPick={pickDash} onVendor={id => { setDash(null); navigate(`/purchases/bills?vendor=${id}`) }} />}
+      <DashFilterBar dash={dash} count={shown.length} noun="facture" onClear={() => setDash(null)} />
       <div className="page-toolbar" style={{ gap: 10 }}>
         <input className="search-input" placeholder="Rechercher (fournisseur, n°, montant)..." value={search} onChange={e => setSearch(e.target.value)} />
-        <Filters value={filter} onChange={setFilter} options={[['topay', 'À payer'], ['en_retard', 'En retard'], ['payee', 'Payées'], ['brouillon', 'Brouillons'], ['all', 'Toutes']]} />
+        <Filters value={dash ? '' : filter} onChange={v => { setDash(null); setFilter(v) }} options={[['topay', 'À payer'], ['en_retard', 'En retard'], ['payee', 'Payées'], ['brouillon', 'Brouillons'], ['all', 'Toutes']]} />
       </div>
       <Card>
         <div style={{ overflowX: 'auto' }}>
@@ -290,6 +349,8 @@ export function PurchaseRecurringBills() {
   const [rows, setRows] = useState(null)
   const [edit, setEdit] = useState(null)
   const [error, setError] = useState('')
+  const [dash, setDash] = useState(null)        // TASK-059
+  const shownR = (rows || []).filter(r => !dash || RECUR_MATCH[dash.key](r))
   const load = () => api.get('/v1/purchases/recurring-bills').then(r => setRows(r.data))
   useEffect(() => { load() }, [])
 
@@ -321,6 +382,8 @@ export function PurchaseRecurringBills() {
         <button className="btn-primary" onClick={() => { setError(''); setEdit({ name: '', vendor_id: null, tax_mode: 'exclusive', frequency: 'mensuel', start_date: today(), end_date: '', is_active: true, notes: '', lines: [newLine()] }) }}>+ Nouvelle facture périodique</button>
       </div>
       <AutoRecurringToggle settingKey="recurring_auto_purchases" onText="Chaque cycle dû est créé tout seul (vérifié toutes les 30 minutes), le plus ancien d'abord." offText="Cliquez « Créer » / « Enregistrer » pour chaque cycle." />
+      {rows && <RecurringPurchasesDashboard rows={rows} active={dash} onPick={setDash} noun="factures" storageKey="rbillsDashTab" />}
+      <DashFilterBar dash={dash} count={shownR.length} noun="périodique" onClear={() => setDash(null)} />
       <Card>
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 920, borderCollapse: 'collapse', fontSize: 13 }}>
@@ -330,7 +393,7 @@ export function PurchaseRecurringBills() {
             </tr></thead>
             <tbody>
               {rows === null && <tr><td colSpan={10} style={{ ...td, textAlign: 'center', color: C.muted }}>Chargement...</td></tr>}
-              {(rows || []).map(r => {
+              {shownR.map(r => {
                 const [sl, sc] = recurringState(r)
                 return (
                   <tr key={r.id} style={rowStyle} onClick={() => { setError(''); setEdit({ ...r, end_date: r.end_date || '', lines: r.lines.map(l => ({ ...l })) }) }}>

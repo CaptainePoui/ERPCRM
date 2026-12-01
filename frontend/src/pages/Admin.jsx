@@ -62,7 +62,7 @@ function PermissionBranch({ masterKey, masterLabel, items, form, onChange, heade
   )
 }
 
-const TABS = ['Utilisateurs', 'Portail client', 'Intégrations', 'Zéko', 'Backup cloud', 'Configuration générale', 'Graphe de connaissance', 'Entreprise', 'Journal', 'Privilèges']
+const TABS = ['Utilisateurs', 'Portail client', 'Intégrations', 'Zéko', 'Backup cloud', 'Configuration générale', 'Deuxième cerveau', 'Entreprise', 'Journal', 'Privilèges']
 // Slugs stables (pas l'index) pour que l'URL survive un reordonnancement de TABS.
 const TAB_SLUGS = ['utilisateurs', 'portail-client', 'integrations', 'zeko', 'backup-cloud', 'configuration', 'graphe-connaissance', 'entreprise', 'journal', 'privileges']
 // anciens onglets regroupes dans Configuration generale (2026-10-16)
@@ -100,7 +100,7 @@ export default function Admin() {
       <div className="adm-body">
         {tab === 0 && <UsersPanel />}
         {tab === 1 && <PortalUsersPanel />}
-        {tab === 2 && <><MailboxesPanel /><IntegrationsPanel /></>}
+        {tab === 2 && <><MailboxesPanel /><IntegrationsPanel /><SmsSettingsPanel /><VoipServersPanel /></>}
         {tab === 3 && <ZekoAdmin initial={searchParams.get('section')} />}
         {tab === 4 && <BackupPanel />}
         {tab === 5 && <ConfigPanel initial={OLD_TABS[searchParams.get('tab')] || searchParams.get('section')} />}
@@ -306,17 +306,17 @@ function LoginSecurityPanel({ url = '/v1/admin/login-security', title = 'Mauvais
   )
 }
 
-// Alertes (TASK-047.12) : un service tombe ou une sauvegarde échoue -> cloche + courriel + Slack (textos : à venir, API ScopServ)
+// Alertes (TASK-047.12) : un service tombe ou une sauvegarde échoue -> cloche + courriel + Slack + texto (TASK-047.20)
 function AlertsSettingsPanel() {
   const [c, setC] = useState(null)
   const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(false)
-  const load = () => api.get('/v1/settings/alerts').then(r => setC({ ...r.data, emails: (r.data.emails || []).join(', ') }))
+  const load = () => api.get('/v1/settings/alerts').then(r => setC({ ...r.data, emails: (r.data.emails || []).join(', '), sms_numbers: (r.data.sms_numbers || []).join(', ') }))
   useEffect(() => { load() }, [])
   if (!c) return null
   const set = (k, v) => { setC(p => ({ ...p, [k]: v })); setMsg('') }
   const body = () => ({ enabled: c.enabled, checks: c.checks, backup_max_hours: Number(c.backup_max_hours), disk_min_pct: Number(c.disk_min_pct),
-                        emails: c.emails, slack_webhook: c.slack_webhook })
+                        emails: c.emails, slack_webhook: c.slack_webhook, sms_numbers: c.sms_numbers })
   async function save() {
     setBusy(true); setMsg('')
     try { await api.put('/v1/settings/alerts', body()); await load(); setMsg('Enregistré') }
@@ -333,8 +333,8 @@ function AlertsSettingsPanel() {
     <div style={card}>
       <h3 style={{ fontSize: 15, fontWeight: 700, color: 'var(--c-text)', margin: '0 0 6px' }}>Alertes : service en panne, sauvegarde ratée</h3>
       <p style={{ fontSize: 13, color: 'var(--c-muted)', margin: '0 0 14px' }}>
-        Vérifié toutes les 2 minutes. Une panne = 2 vérifications ratées de suite ; une seule alerte par panne (cloche, courriel, Slack), puis un avis quand c'est rétabli.
-        Textos : à venir (API ScopServ).
+        Vérifié toutes les 2 minutes. Une panne = 2 vérifications ratées de suite ; une seule alerte par panne (cloche, courriel, Slack, texto), puis un avis quand c'est rétabli.
+        Textos : réglés dans Administration → Intégrations.
       </p>
       <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 14, marginBottom: 10 }}>
         <input type="checkbox" checked={!!c.enabled} onChange={e => set('enabled', e.target.checked)} /> Alertes activées
@@ -355,6 +355,7 @@ function AlertsSettingsPanel() {
       <div style={{ display: 'grid', gridTemplateColumns: '170px 1fr', gap: 8, alignItems: 'center', fontSize: 14, maxWidth: 760 }}>
         <span>Courriels</span><input value={c.emails} onChange={e => set('emails', e.target.value)} placeholder="ex. philippe@simpleip.tel, autre@exemple.com" style={input} />
         <span>Webhook Slack</span><input value={c.slack_webhook} onChange={e => set('slack_webhook', e.target.value)} placeholder="https://hooks.slack.com/services/…" style={input} />
+        <span>Textos (cellulaires)</span><input value={c.sms_numbers} onChange={e => set('sms_numbers', e.target.value)} placeholder="ex. 514 555-1234, 450 555-9876" style={input} />
       </div>
       <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 14, flexWrap: 'wrap' }}>
         <button className="btn-primary" onClick={save} disabled={busy}>Enregistrer</button>
@@ -473,6 +474,7 @@ function TicketsSettingsPanel() {
     api.get('/v1/settings').then(r => setF({
       minutes: String(r.data.ticket_reminder_minutes), sound: r.data.ticket_reminder_sound,
       volume: r.data.ticket_reminder_volume, visual: r.data.ticket_reminder_visual,
+      support: String(r.data.support_minutes_per_service ?? 5),
     }))
   }, [])
   const set = (k, v) => { setF(x => ({ ...x, [k]: v })); setSaved(false) }
@@ -483,6 +485,7 @@ function TicketsSettingsPanel() {
       await api.put('/v1/settings', {
         ticket_reminder_minutes: parseInt(f.minutes) || 0, ticket_reminder_sound: f.sound,
         ticket_reminder_volume: f.volume, ticket_reminder_visual: f.visual,
+        support_minutes_per_service: parseInt(f.support) || 0,
       })
       window.dispatchEvent(new Event('erpcrm-settings'))
       setSaved(true)
@@ -521,6 +524,17 @@ function TicketsSettingsPanel() {
         </span>
         {perm === 'default' && <button className="btn-secondary" style={{ fontSize: 12 }} onClick={async () => setPerm(await askNotificationPermission())}>Autoriser</button>}
         {perm === 'granted' && <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => showNotification('Ticket #ESSAI — Simple IP', 'Chrono actif depuis 30 min')}>Essayer</button>}
+      </div>
+      <div className="adm-panel-header" style={{ marginTop: 8 }}><span className="adm-count">Minutes de support incluses</span></div>
+      <p style={{ color: 'var(--c-muted)', fontSize: 13, marginBottom: 12 }}>
+        Chaque unité d'un service coché « donne des minutes de support » (Catalogue) sur la facture récurrente d'un client donne ce nombre de minutes chaque mois,
+        à partir du jour de sa facturation. Les tickets facturables les prennent en premier, avant l'arrondi. Rapport : menu Rapports.
+      </p>
+      <div style={row}>
+        <span style={{ minWidth: 150 }}>Minutes par service</span>
+        <input type="number" min="0" value={f.support} onChange={e => set('support', e.target.value)} style={{ width: 90 }} />
+        <span>minutes par mois</span>
+        <span style={{ color: 'var(--c-faint)', fontSize: 12 }}>0 = aucune</span>
       </div>
       <p style={{ color: 'var(--c-faint)', fontSize: 12, marginBottom: 16 }}>Le message apparaît aussi dans l'écran ERPCRM. Le son ne joue qu'après un premier clic dans la page (règle des navigateurs).</p>
       <button className="btn-primary" onClick={save} disabled={saving}>{saving ? '...' : saved ? '✓ Enregistré' : 'Enregistrer'}</button>
@@ -869,6 +883,173 @@ function ZekoSettingsPanel() {
   )
 }
 
+// Textos (TASK-047.20) : Philippe entre son utilisateur et son mot de passe ScopChat UNE fois ; ERPCRM crée lui-même la clé
+// du canal (son numéro). Le mot de passe n'est pas gardé ; la clé n'est jamais renvoyée à l'écran.
+function SmsSettingsPanel() {
+  const [c, setC] = useState(null)
+  const [user, setUser] = useState('')
+  const [pass, setPass] = useState('')
+  const [channels, setChannels] = useState(null)
+  const [fromNumber, setFromNumber] = useState('')
+  const [number, setNumber] = useState('')
+  const [msg, setMsg] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [advanced, setAdvanced] = useState(false)
+  const load = () => api.get('/v1/settings/sms').then(r => setC(r.data))
+  useEffect(() => { load() }, [])
+  if (!c) return null
+  const input = { border: '1px solid var(--c-border-strong)', borderRadius: 4, padding: '5px 8px', fontSize: 14, background: 'var(--c-surface)', color: 'var(--c-text)' }
+  async function connect(channel_id = null) {
+    setBusy(true); setMsg('')
+    try {
+      if (advanced) await api.put('/v1/settings/sms', { provider: c.provider, base_url: c.base_url })
+      const r = await api.post('/v1/settings/sms/connect', { username: user, password: pass, channel_id, number: fromNumber })
+      if (r.data.channels) { setChannels(r.data.channels); setMsg('Choisis le numéro à utiliser') }
+      else { setC(r.data); setChannels(null); setPass(''); setMsg('Connecté') }
+    } catch (e) { setMsg(e.response?.data?.detail || 'Refusé') } finally { setBusy(false) }
+  }
+  async function test() {
+    setBusy(true); setMsg('')
+    try { await api.post('/v1/settings/sms/test', { number }); setMsg('Essai : texto envoyé à ' + number) }
+    catch (e) { setMsg(e.response?.data?.detail || 'Refusé') } finally { setBusy(false) }
+  }
+  async function disconnect() {
+    if (!await askConfirm('Déconnecter ScopChat ? Plus aucun texto ne partira.')) return
+    setBusy(true)
+    try { const r = await api.put('/v1/settings/sms', { provider: c.provider, base_url: c.base_url, remove_key: true }); setC(r.data); setMsg('') }
+    finally { setBusy(false) }
+  }
+  const ok = msg === 'Connecté' || msg.startsWith('Essai')
+  return (
+    <div style={{ marginTop: 28 }}>
+      <div className="adm-panel-header"><span className="adm-count">Textos (ScopChat)</span></div>
+      <p style={{ color: 'var(--c-muted)', fontSize: 13, marginBottom: 16 }}>
+        Textos envoyés par ERPCRM (alertes). Entre ton utilisateur et ton mot de passe ScopChat : ERPCRM s'occupe du reste. Le mot de passe est gardé chiffré seulement si ScopChat ne permet pas de créer une clé.
+      </p>
+      {c.has_key ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 14 }}>
+          <span style={{ fontSize: 13, fontWeight: 700, padding: '5px 12px', borderRadius: 20, background: 'var(--c-tint-green)', color: '#059669' }}>
+            ✓ Connecté{c.channel ? ` — ${c.channel}` : ''}
+          </span>
+          <button className="btn-secondary" onClick={disconnect} disabled={busy}>Déconnecter</button>
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: '170px 1fr', gap: 8, alignItems: 'center', fontSize: 14, maxWidth: 760, marginBottom: 14 }}>
+          <span>Utilisateur ScopChat</span>
+          <input value={user} onChange={e => { setUser(e.target.value); setMsg('') }} autoComplete="off" placeholder="ton courriel ou ton nom d'utilisateur" style={{ ...input, width: 320 }} />
+          <span>Mot de passe</span>
+          <input type="password" value={pass} onChange={e => { setPass(e.target.value); setMsg('') }} autoComplete="new-password" style={{ ...input, width: 320 }} />
+          <span>Ton numéro de textos</span>
+          <input value={fromNumber} onChange={e => { setFromNumber(e.target.value); setMsg('') }} placeholder="ex. 514 282-2009 (vide = celui trouvé)" style={{ ...input, width: 320 }} />
+          {channels && <>
+            <span>Numéro</span>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {channels.map(ch => <button key={ch.id} className="btn-secondary" onClick={() => connect(ch.id)} disabled={busy}>{[ch.tenant, ch.name, ch.number].filter(Boolean).join(' — ')}</button>)}
+            </div>
+          </>}
+          {advanced && <>
+            <span>Adresse de l'API</span>
+            <input value={c.base_url} onChange={e => setC(p => ({ ...p, base_url: e.target.value }))} style={input} />
+          </>}
+        </div>
+      )}
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        {!c.has_key && !channels && <button className="btn-primary" onClick={() => connect()} disabled={busy || !user.trim() || !pass}>{busy ? 'Connexion…' : 'Connecter'}</button>}
+        {c.has_key && <>
+          <input value={number} onChange={e => { setNumber(e.target.value); setMsg('') }} placeholder="ton cellulaire, ex. 514 555-1234" style={{ ...input, width: 240 }} />
+          <button className="btn-secondary" onClick={test} disabled={busy || !number.trim()}>Envoyer un texto d'essai</button>
+        </>}
+        {!c.has_key && <button onClick={() => setAdvanced(v => !v)} style={{ background: 'none', border: 'none', color: 'var(--c-muted)', cursor: 'pointer', fontSize: 12 }}>{advanced ? 'Masquer' : 'Avancé'}</button>}
+        {msg && <span style={{ fontSize: 13, color: ok ? '#059669' : '#DC2626' }}>{msg}</span>}
+      </div>
+    </div>
+  )
+}
+
+// Serveur VoIP : API d'un serveur téléphonique externe (ScopServ pour l'instant ; un autre type plus tard)
+function VoipServersPanel() {
+  const [c, setC] = useState(null)
+  const [edit, setEdit] = useState(null)        // {id?, provider, name, base_url, username, password}
+  const [msg, setMsg] = useState({})            // id -> {ok, text}
+  const [busy, setBusy] = useState(false)
+  const load = () => api.get('/v1/settings/voip-servers').then(r => setC(r.data))
+  useEffect(() => { load() }, [])
+  if (!c) return null
+  const input = { border: '1px solid var(--c-border-strong)', borderRadius: 4, padding: '5px 8px', fontSize: 14, background: 'var(--c-surface)', color: 'var(--c-text)' }
+  const testText = t => t.ok ? `✓ Connecté${t.model ? ` — ${t.model}` : ''}${t.version ? ` — version ${t.version}` : ''}${t.tenants != null ? ` — ${t.tenants} tenant${t.tenants > 1 ? 's' : ''} visible${t.tenants > 1 ? 's' : ''}` : ''}${t.extensions != null ? ` — ${t.extensions} poste${t.extensions > 1 ? 's' : ''}` : ''}` : (t.error || 'Refusé')
+  async function save() {
+    setBusy(true)
+    try {
+      const r = await api.put('/v1/settings/voip-servers', edit)
+      setEdit(null); await load()
+      await test(r.data.id)
+    } catch (e) { setMsg(m => ({ ...m, edit: { ok: false, text: e.response?.data?.detail || 'Refusé' } })) } finally { setBusy(false) }
+  }
+  async function test(id) {
+    setBusy(true); setMsg(m => ({ ...m, [id]: { ok: true, text: 'Connexion…' } }))
+    try { const r = await api.post(`/v1/settings/voip-servers/${id}/test`); setMsg(m => ({ ...m, [id]: { ok: r.data.ok, text: testText(r.data) } })); load() }
+    catch (e) { setMsg(m => ({ ...m, [id]: { ok: false, text: e.response?.data?.detail || 'Refusé' } })) } finally { setBusy(false) }
+  }
+  async function remove(s) {
+    if (!await askConfirm(`Retirer le serveur ${s.name} ? ERPCRM ne le lira plus (rien n'est changé sur le serveur).`)) return
+    await api.delete(`/v1/settings/voip-servers/${s.id}`); load()
+  }
+  return (
+    <div style={{ marginTop: 28 }}>
+      <div className="adm-panel-header"><span className="adm-count">Serveur VoIP</span></div>
+      <p style={{ color: 'var(--c-muted)', fontSize: 13, marginBottom: 16 }}>
+        Serveurs téléphoniques d'un fournisseur (pas SIPV) lus par leur API : tenants, postes, numéros, appels. Lecture seulement : rien n'est changé sur le serveur. Le mot de passe est gardé chiffré.
+      </p>
+      {c.servers.map(s => {
+        const t = msg[s.id] || (s.last_test ? { ok: s.last_test.ok, text: testText(s.last_test) } : null)
+        return (
+          <div key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', padding: '10px 0', borderBottom: '1px solid var(--c-border)' }}>
+            <div style={{ minWidth: 260 }}>
+              <div style={{ fontWeight: 600 }}>{s.name}</div>
+              <div style={{ fontSize: 12, color: 'var(--c-muted)' }}>{s.provider_label} · {s.base_url} · {s.username}</div>
+            </div>
+            {t && <span style={{ fontSize: 13, color: t.ok ? '#059669' : '#DC2626' }}>{t.text}</span>}
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+              <button className="btn-secondary" onClick={() => test(s.id)} disabled={busy}>Tester</button>
+              <button className="btn-secondary" onClick={() => setEdit({ id: s.id, provider: s.provider, name: s.name, base_url: s.base_url, username: s.username, password: '', has_phone_password: s.has_phone_password })} disabled={busy}>Modifier</button>
+              <button className="btn-secondary" onClick={() => remove(s)} disabled={busy}>Retirer</button>
+            </div>
+          </div>
+        )
+      })}
+      {edit ? (
+        <div style={{ display: 'grid', gridTemplateColumns: '170px 1fr', gap: 8, alignItems: 'center', fontSize: 14, maxWidth: 760, marginTop: 14 }}>
+          <span>Type de serveur</span>
+          <select value={edit.provider} onChange={e => setEdit(p => ({ ...p, provider: e.target.value }))} style={{ ...input, width: 320 }}>
+            {Object.entries(c.providers).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+          <span>Nom</span>
+          <input value={edit.name} onChange={e => setEdit(p => ({ ...p, name: e.target.value }))} placeholder={edit.provider === 'ucm' ? 'ex. UCM bureau' : 'ex. ScopServ vgw1'} style={{ ...input, width: 320 }} />
+          <span>Adresse</span>
+          <input value={edit.base_url} onChange={e => setEdit(p => ({ ...p, base_url: e.target.value }))} placeholder={edit.provider === 'ucm' ? 'ex. https://adresse-du-ucm:8089' : 'ex. https://vgw1.simpleip.scopcloud.com:5955'} style={{ ...input, width: 420 }} />
+          <span>Utilisateur API</span>
+          <input value={edit.username} onChange={e => setEdit(p => ({ ...p, username: e.target.value }))} autoComplete="off" style={{ ...input, width: 320 }} />
+          <span>Mot de passe</span>
+          <input type="password" value={edit.password} onChange={e => setEdit(p => ({ ...p, password: e.target.value }))} autoComplete="new-password" placeholder={edit.id ? 'vide = inchangé' : ''} style={{ ...input, width: 320 }} />
+          {edit.provider === 'ucm' && <>
+            <span>Mot de passe des téléphones</span>
+            <input type="password" value={edit.phone_password || ''} onChange={e => setEdit(p => ({ ...p, phone_password: e.target.value }))} autoComplete="new-password"
+              placeholder={edit.has_phone_password ? 'vide = inchangé' : 'admin des téléphones, pour « Répondre »'} style={{ ...input, width: 420 }} />
+          </>}
+          <span />
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <button className="btn-secondary" onClick={() => { setEdit(null); setMsg(m => ({ ...m, edit: null })) }} disabled={busy}>Annuler</button>
+            <button className="btn-primary" onClick={save} disabled={busy || !edit.base_url.trim() || !edit.username.trim() || (!edit.id && !edit.password)}>{busy ? 'Connexion…' : 'Enregistrer et tester'}</button>
+            {msg.edit && <span style={{ fontSize: 13, color: '#DC2626' }}>{msg.edit.text}</span>}
+          </div>
+        </div>
+      ) : (
+        <button className="btn-primary" style={{ marginTop: 14 }} onClick={() => setEdit({ provider: Object.keys(c.providers)[0], name: '', base_url: '', username: '', password: '' })}>+ Ajouter un serveur</button>
+      )}
+    </div>
+  )
+}
+
 function IntegrationsPanel() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [status, setStatus] = useState(null)
@@ -921,7 +1102,7 @@ function IntegrationsPanel() {
         </div>
       )}
 
-      {loading ? <div className="loading">Chargement...</div> : (
+      {loading ? <div className="loading">Chargement...</div> : !status ? <div style={{ fontSize: 13, color: '#DC2626' }}>État de Google Agenda illisible pour le moment (F5 pour réessayer).</div> : (
         <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
           <span style={{
             fontSize: 13, fontWeight: 700, padding: '5px 12px', borderRadius: 20,
@@ -1427,7 +1608,11 @@ function UserModal({ user, onClose, onSaved }) {
     email: user?.email || '',
     role: user?.role || 'readonly',
     password: '',
+    voip_extension: user?.voip_extension || '',
+    voip_server_id: user?.voip_server_id || '',
   })
+  const [voipServers, setVoipServers] = useState([])
+  useEffect(() => { api.get('/v1/settings/voip-servers').then(r => setVoipServers(r.data.servers.filter(x => x.provider === 'ucm'))).catch(() => {}) }, [])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const f = (k, v) => setForm(p => ({ ...p, [k]: v }))
@@ -1446,6 +1631,8 @@ function UserModal({ user, onClose, onSaved }) {
       } else {
         r = await api.post('/v1/admin/users', payload)
       }
+      if (form.voip_extension !== (user?.voip_extension || '') || form.voip_server_id !== (user?.voip_server_id || ''))
+        r = await api.put(`/v1/admin/users/${r.data.id}`, { voip_extension: form.voip_extension, voip_server_id: form.voip_server_id || null })
       onSaved(r.data)
     } catch (e) {
       setError(e.response?.data?.detail || 'Erreur')
@@ -1469,6 +1656,17 @@ function UserModal({ user, onClose, onSaved }) {
           <label>{user ? 'Nouveau mot de passe (laisser vide = inchangé)' : 'Mot de passe *'}</label>
           <input type="password" value={form.password} onChange={e => f('password', e.target.value)} />
         </div>
+        <div className="form-group">
+          <label>Poste téléphonique (ex. 221)</label>
+          <input value={form.voip_extension} onChange={e => f('voip_extension', e.target.value.replace(/\D/g, ''))} placeholder="vide = aucun" />
+        </div>
+        {voipServers.length > 1 && <div className="form-group">
+          <label>Serveur de ce poste</label>
+          <select value={form.voip_server_id} onChange={e => f('voip_server_id', e.target.value)}>
+            <option value="">{voipServers[0].name} (par défaut)</option>
+            {voipServers.slice(1).map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
+          </select>
+        </div>}
         <div className="modal-actions">
           <button className="btn-secondary" onClick={onClose}>Annuler</button>
           <button className="btn-primary" onClick={save} disabled={saving}>{saving ? '...' : 'Enregistrer'}</button>

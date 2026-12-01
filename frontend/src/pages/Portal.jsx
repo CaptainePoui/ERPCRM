@@ -449,7 +449,9 @@ function PortalDashboard({ session, onLogout }) {
       <div className="portal-topbar">
         <div className="portal-brand">Simple IP — Portail client</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <a href="/rdv" target="_blank" rel="noopener noreferrer" className="portal-tab" style={{ textDecoration: 'none' }}>📅 Prendre rendez-vous</a>
+          <a href="/rdv?retour=portal" className="portal-tab" style={{ textDecoration: 'none' }}>📅 Prendre rendez-vous</a>
+          {/* TASK-060 (Philippe 2026-11-16) : telecharger l'application Simple IP (Windows, prototype) */}
+          <a href="/downloads/SimpleIP_setup.exe" download className="portal-tab" style={{ textDecoration: 'none' }} title="Application Simple IP pour Windows 10 et 11">💻 Télécharger l'application Simple IP</a>
           <span style={{ color: 'var(--c-faint)', fontSize: 13 }}>{session.full_name}</span>
           <button className="portal-logout" onClick={onLogout}>Déconnexion</button>
         </div>

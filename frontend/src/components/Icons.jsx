@@ -128,6 +128,17 @@ export function IconCalendar(props) {
   )
 }
 
+export function IconChart(props) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M4 20h16" />
+      <rect x="6" y="11" width="3" height="7" rx="0.5" />
+      <rect x="11" y="6" width="3" height="12" rx="0.5" />
+      <rect x="16" y="13" width="3" height="5" rx="0.5" />
+    </svg>
+  )
+}
+
 export function IconServer(props) {
   return (
     <svg {...base} {...props}>
@@ -221,6 +232,25 @@ export function IconFlag(props) {
       <path d="M4 22V3" />
       <path d="M4 4.5c2.7-1.3 5.3-1.3 8 0s5.3 1.3 8 0v9c-2.7 1.3-5.3 1.3-8 0s-5.3-1.3-8 0" />
       <path d="M9.3 4v9.6M14.7 4.5v9.6" />
+    </svg>
+  )
+}
+
+// Textos (TASK-047.21) : bulle de message
+export function IconSms(props) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z" />
+      <path d="M8.5 12h.01M12 12h.01M15.5 12h.01" />
+    </svg>
+  )
+}
+
+// Combiné pour APPELER (Philippe 2026-11-20 : l'émoji 📞 sort rouge sous Windows = « raccrocher ») : vert par défaut
+export function IconPhone({ color = '#059669', ...props }) {
+  return (
+    <svg {...base} width={14} height={14} stroke={color} strokeWidth={2} {...props}>
+      <path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.5c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z" />
     </svg>
   )
 }

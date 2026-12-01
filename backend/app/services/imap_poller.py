@@ -10,8 +10,8 @@ import email.header
 import asyncio
 import re
 import logging
-from datetime import date
-from sqlalchemy import select, cast, Text, func
+from datetime import date, datetime, timezone
+from sqlalchemy import select, cast, Text, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -71,6 +71,28 @@ def _get_text_body(msg: email.message.Message) -> str:
     return text[:2000]  # max 2000 chars for entry description
 
 
+# TASK-015.21 (2026-11-20) : reponse a une invitation de RDV (« Accepted: Appel - Vi — Simple IP » de Victor a ouvert
+# Ticket-11034) -- elle va dans le ticket du RDV, jamais un nouveau ticket
+_RSVP_SUBJECT = re.compile(r'^\s*(accepted|declined|tentative|tentatively accepted|accept[ée]|refus[ée]|provisoire|'
+                           r'accept[ée] provisoirement|updated invitation|invitation mise à jour)\s*:', re.IGNORECASE)
+
+
+def _get_calendar(msg: email.message.Message) -> dict | None:
+    """Partie text/calendar d'une reponse d'invitation : METHOD, UID, PARTSTAT."""
+    for part in msg.walk():
+        if part.get_content_type() == 'text/calendar' or (part.get_filename() or '').lower().endswith('.ics'):
+            try:
+                raw = part.get_payload(decode=True).decode(part.get_content_charset() or 'utf-8', errors='replace')
+            except Exception:
+                continue
+            raw = re.sub(r'\r?\n[ \t]', '', raw)          # lignes repliees (RFC 5545)
+            get = lambda k: (re.search(rf'^{k}[^:\n]*:(.*)$', raw, re.MULTILINE | re.IGNORECASE) or [None, None])[1]
+            part_m = re.search(r'PARTSTAT=([A-Z-]+)', raw, re.IGNORECASE)
+            return {'method': (get('METHOD') or '').strip().upper(), 'uid': (get('UID') or '').strip(),
+                    'partstat': part_m.group(1).upper() if part_m else None}
+    return None
+
+
 def _fetch_emails_sync(box: dict) -> list[dict]:
     """Blocking IMAP fetch — runs in a thread. box : {host, port, user, password}."""
     results = []
@@ -88,16 +110,58 @@ def _fetch_emails_sync(box: dict) -> list[dict]:
             from_hdr = msg.get('From', '')
             sender = _extract_sender_email(from_hdr)
             body = _get_text_body(msg)
+            calendar = _get_calendar(msg)
             # Mark as seen
             conn.store(mid, '+FLAGS', '\\Seen')
-            results.append({'subject': subject, 'sender': sender, 'body': body, 'from_hdr': from_hdr})
+            results.append({'subject': subject, 'sender': sender, 'body': body, 'from_hdr': from_hdr, 'calendar': calendar})
         conn.logout()
     except Exception as exc:
         log.warning("IMAP fetch error: %s", exc)
     return results
 
 
-async def _process_email(db: AsyncSession, subject: str, sender: str | None, body: str) -> None:
+_PARTSTAT_FR = {"ACCEPTED": "a accepté", "DECLINED": "a refusé", "TENTATIVE": "a accepté provisoirement"}
+
+
+async def _process_rsvp(db: AsyncSession, subject: str, sender: str | None, calendar: dict | None) -> None:
+    """Reponse a une invitation de RDV : une note dans le ticket du RDV (UID = id du RDV, ou titre + personne)."""
+    import uuid as _uuid
+    from app.core import clock
+    from app.models.appointment import Appointment
+    appt = None
+    uid = (calendar or {}).get('uid') or ''
+    try:
+        appt = await db.get(Appointment, _uuid.UUID(uid.split('@')[0]))
+    except ValueError:
+        appt = None
+    if appt is None and sender:                         # sans invitation jointe : titre du RDV + courriel de la personne
+        title = _RSVP_SUBJECT.sub('', subject).split(' — ')[0].split(' @ ')[0].strip()
+        rows = (await db.execute(select(Appointment).join(Contact, Contact.id == Appointment.contact_id)
+                                 .where(func.lower(Contact.email) == sender, Appointment.ticket_id.is_not(None))
+                                 .order_by(Appointment.start_at.desc()))).scalars().all()
+        appt = next((a for a in rows if (a.title or '').strip().lower() == title.lower()), None)
+    if appt is None or appt.ticket_id is None:
+        log.info("RSVP de %s (%s) : aucun RDV retrouve -- ignore, pas de nouveau ticket", sender, subject)
+        return
+    who = None
+    if appt.contact_id:
+        c = await db.get(Contact, appt.contact_id)
+        who = f"{c.first_name} {c.last_name}".strip() if c else None
+    verb = _PARTSTAT_FR.get((calendar or {}).get('partstat') or '', None)
+    if not verb:
+        low = subject.lower()
+        verb = "a refusé" if ("declined" in low or "refus" in low) else "a accepté provisoirement" if ("tentative" in low or "provisoire" in low) else "a accepté"
+    when = appt.start_at.astimezone(clock.business_tz()).strftime("%Y-%m-%d à %H:%M")
+    db.add(TicketMessage(ticket_id=appt.ticket_id, user_id=None, author_kind="systeme", contact_id=appt.contact_id,
+                         body=f"{who or sender or 'Le client'} {verb} le rendez-vous « {appt.title or ''} » du {when}."))
+    await db.commit()
+    log.info("RSVP de %s ajoute au ticket %s", sender, appt.ticket_id)
+
+
+async def _process_email(db: AsyncSession, subject: str, sender: str | None, body: str, calendar: dict | None = None) -> None:
+    if (calendar and calendar.get('method') == 'REPLY') or _RSVP_SUBJECT.match(subject or ''):
+        await _process_rsvp(db, subject, sender, calendar)
+        return
     # 1. Try to match existing ticket by reference in subject
     m = _TICKET_RE.search(subject)
     if m:
@@ -106,13 +170,30 @@ async def _process_email(db: AsyncSession, subject: str, sender: str | None, bod
         if not ticket and re.fullmatch(r"[A-F0-9]{8}", ref):     # courriel envoye avant les numeros de ticket
             ticket = (await db.execute(select(Ticket).where(cast(Ticket.id, Text).ilike(f'{ref.lower()}%')))).scalars().first()
         if ticket and body:
-            db.add(TicketMessage(ticket_id=ticket.id, user_id=None, author_kind="client", body=body))
+            # TASK-015.21 : plusieurs contacts peuvent repondre -- on retient lequel a ecrit (son courriel)
+            from app.core.ticket_appointments import ticket_contact_ids
+            writer = None
+            if sender:
+                ids = await ticket_contact_ids(db, ticket)
+                if ids:
+                    writer = (await db.execute(select(Contact.id).outerjoin(ContactCompany, ContactCompany.contact_id == Contact.id)
+                                               .where(Contact.id.in_(ids), or_(func.lower(Contact.email) == sender,
+                                                                               func.lower(ContactCompany.email) == sender))
+                                               .limit(1))).scalar()
+            db.add(TicketMessage(ticket_id=ticket.id, user_id=None, author_kind="client", body=body, contact_id=writer))
             # Une reponse client sur un ticket ferme/facture le reouvre (demande
             # explicite de l'utilisateur) -- le closed_at reste tel quel, seul le
             # statut change ; l'ancienne facture (le cas echeant) n'est pas touchee.
             if ticket.status in ("ferme", "facture"):
                 ticket.status = "ouvert"
                 log.info("Reopened ticket %s from client reply", ticket.id)
+            # TASK-006.30 : on attendait sa réponse -> le ticket repart « En cours » et la cloche du technicien
+            # qui attendait le lui dit (jusqu'à ce qu'il ouvre le ticket)
+            elif ticket.status == "en_attente_client":
+                ticket.status = "en_cours"
+                log.info("Ticket %s back to en_cours from client reply", ticket.id)
+            if ticket.waiting_user_id:
+                ticket.client_reply_at = datetime.now(timezone.utc)
             await db.commit()
             log.info("Added email reply to ticket %s", ticket.id)
             return
@@ -195,7 +276,7 @@ async def poll_once() -> None:
     async with AsyncSessionLocal() as db:
         for e in emails:
             try:
-                await _process_email(db, e['subject'], e['sender'], e['body'])
+                await _process_email(db, e['subject'], e['sender'], e['body'], e.get('calendar'))
             except Exception as exc:
                 log.error("Error processing email: %s", exc)
 

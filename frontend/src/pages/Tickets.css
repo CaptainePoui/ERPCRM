@@ -10,7 +10,7 @@
 /* Detail */
 .tkt-sticky-header {
   position: sticky;
-  top: 0;
+  top: 68px;   /* TASK-006.43 : sous la barre du haut (.layout-header, 68 px), sinon titre et boutons passent dessous */
   z-index: 50;
   background: var(--c-surface);
   padding-top: 4px;
@@ -42,6 +42,9 @@
 .tkt-chrono-display { font-size: 32px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 2px; }
 
 /* Cellulaire : l'en-tête du ticket (titre, boutons, chrono) défile avec la page au lieu de cacher la moitié de l'écran */
+@media (max-width: 768px) {
+  .tkt-sticky-header { top: 60px; }   /* .layout-header passe à 60 px */
+}
 @media (max-width: 700px) {
   .tkt-sticky-header { position: static; }
 }

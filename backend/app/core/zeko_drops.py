@@ -99,7 +99,8 @@ async def store(db, user, files: list[tuple[str, bytes]], page_company_id=None, 
             path.write_bytes(data)
             d.stored_path = str(path)
             if d.sha256 in done:
-                d.status, d.error = "failed", f"Déjà déposé et placé ({done[d.sha256]})"
+                # TASK-042.25 (Philippe 2026-11-27) : le meme fichier deja place n'est pas une erreur -> crochet vert, rien de recree
+                d.status, d.result = "done", {"texte": f"Fichier déjà envoyé ({done[d.sha256]})", "continuity": "already_sent"}
             db.add(d)
             created.append(d)
     await db.commit()
@@ -412,7 +413,8 @@ async def _auto_statement(db, d: ZekoDrop) -> None:
     if (await get_setting(db, "zeko_auto_statements")) == "false":
         return
     if not a.get("nouvelles"):
-        d.status, d.result = "done", {"texte": "Relevé déjà dans Banque : rien de nouveau", "chemin": "/bank", "auto": True}
+        d.status, d.result = "done", {"texte": "Relevé déjà dans Banque : rien de nouveau", "chemin": "/bank", "auto": True,
+                                     "continuity": "nothing_new"}
         await db.commit()
         return
     user, name = await db.get(User, d.user_id), d.filename
@@ -490,7 +492,10 @@ async def accept(db, d: ZekoDrop, user) -> dict:
     if k == "releve":
         r = await _import(db, d, uuid.UUID(a["compte_id"]), raw, dry_run=False)
         res = {"texte": f"{r.get('rows_new', a.get('nouvelles'))} transactions importées dans Banque", "chemin": "/bank",
-               "import_id": str(r["import_id"]) if r.get("import_id") else None}       # pour « Défaire »
+               "import_id": str(r["import_id"]) if r.get("import_id") else None,       # pour « Défaire »
+               # TASK-042.25 : suivi des transactions (gros crochet vert / triangle jaune sur la carte)
+               "continuity": r.get("continuity"), "gap_before": str(r["gap_before"]) if r.get("gap_before") else None,
+               "gap_after": str(r["gap_after"]) if r.get("gap_after") else None}
     elif k == "depense":
         from app.api.v1.endpoints.purchases import _store_receipt
         from app.models.purchases import ReceiptDocument

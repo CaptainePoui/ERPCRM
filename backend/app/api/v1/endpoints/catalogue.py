@@ -31,6 +31,7 @@ class CatalogueOut(BaseModel):
     notes: str | None
     sipv_service_type: str | None
     rate_multiplier: float | None
+    gives_support_minutes: bool = False        # TASK-006.44
     model_config = {"from_attributes": True}
 
 
@@ -40,6 +41,7 @@ class CatalogueCreate(BaseModel):
     price: float = 0
     currency: str = "CAD"
     sipv_service_type: str | None = None
+    gives_support_minutes: bool = False
 
 
 class CatalogueUpdate(BaseModel):
@@ -51,6 +53,7 @@ class CatalogueUpdate(BaseModel):
     notes: str | None = None
     sipv_service_type: str | None = None
     rate_multiplier: float | None = None
+    gives_support_minutes: bool | None = None
 
 
 @router.get("", response_model=list[CatalogueOut])

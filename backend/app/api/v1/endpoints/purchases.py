@@ -309,6 +309,26 @@ def _apply_expense_lines(e, p: ExpenseIn) -> None:
                                    tax_code=l.tax_code, category_id=l.category_id or p.category_id, sort_order=n))
 
 
+@router.get("/expenses/dashboard")
+async def expenses_dashboard(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-059 : tableau de bord des depenses -- ce mois-ci / mois passe / cette annee, taxes payees (TPS+TVQ) ce mois-ci,
+    comptes de depense qui coutent le plus ce mois-ci."""
+    from datetime import timedelta
+    today = clock.today()
+    m0 = today.replace(day=1); p0 = (m0 - timedelta(days=1)).replace(day=1); y0 = today.replace(month=1, day=1)
+    end = today + timedelta(days=1)
+    async def agg(a, b):
+        n, t, tx = (await db.execute(select(func.count(), func.coalesce(func.sum(Expense.total), 0),
+                    func.coalesce(func.sum(Expense.tps_amount + Expense.tvq_amount), 0)).where(Expense.expense_date >= a, Expense.expense_date < b))).one()
+        return {"n": n, "amount": float(t), "taxes": float(tx)}
+    cats = (await db.execute(select(Expense.category_id, ExpenseCategory.name, func.count(), func.sum(Expense.total))
+            .outerjoin(ExpenseCategory, ExpenseCategory.id == Expense.category_id)
+            .where(Expense.expense_date >= m0, Expense.expense_date < end).group_by(Expense.category_id, ExpenseCategory.name)
+            .order_by(func.sum(Expense.total).desc()).limit(3))).all()
+    return {"month": await agg(m0, end), "prev": await agg(p0, m0), "year": await agg(y0, end),
+            "by_category": [{"category_id": str(c) if c else None, "name": n or "Plusieurs comptes", "n": k, "amount": float(a)} for c, n, k, a in cats]}
+
+
 @router.get("/expenses")
 async def list_expenses(limit: int | None = None, offset: int | None = None, db: AsyncSession = Depends(get_db),
                         _: User = Depends(get_current_user)):
@@ -589,6 +609,57 @@ async def list_bills(limit: int | None = None, offset: int | None = None, db: As
     bills = (await db.execute(page(select(Bill).order_by(Bill.bill_date.desc(), Bill.created_at.desc(), Bill.id.desc()), limit, offset))).scalars().all()
     bal = await _bill_balances(db, [b.id for b in bills])
     return [_bill_out(b, bal.get(b.id, ZERO)) for b in bills]
+
+
+@router.get("/bills/dashboard")
+async def bills_dashboard(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-059 (Philippe 2026-11-14) : tableau de bord des factures fournisseurs (comptes a payer) -- ce que je dois,
+    en retard par age, a venir, paye ce mois-ci, a qui je dois le plus ; ce mois-ci (factures recues, depenses, brouillons)."""
+    from datetime import timedelta
+    today = clock.today()
+    bills = (await db.execute(select(Bill).where(Bill.status.in_(["ouverte", "partielle", "en_retard"])))).scalars().all()
+    paid = await _bill_balances(db, [b.id for b in bills])
+    out = {"owed": ZERO, "owed_n": 0, "overdue": ZERO, "overdue_n": 0, "upcoming": ZERO, "upcoming_n": 0, "due_7": ZERO, "due_7_n": 0,
+           "aging": {"1_30": [ZERO, 0], "31_60": [ZERO, 0], "61_90": [ZERO, 0], "90p": [ZERO, 0]}}
+    by_v: dict = {}
+    for b in bills:
+        bal = b.total - paid.get(b.id, ZERO)
+        if bal <= Decimal("0.004"):
+            continue
+        out["owed"] += bal; out["owed_n"] += 1
+        v = by_v.setdefault(b.vendor_id, {"vendor_id": str(b.vendor_id), "name": b.vendor.name, "owed": ZERO, "n": 0})
+        v["owed"] += bal; v["n"] += 1
+        if b.due_date and b.due_date < today:
+            out["overdue"] += bal; out["overdue_n"] += 1
+            days = (today - b.due_date).days
+            k = "1_30" if days <= 30 else "31_60" if days <= 60 else "61_90" if days <= 90 else "90p"
+            out["aging"][k][0] += bal; out["aging"][k][1] += 1
+        else:
+            out["upcoming"] += bal; out["upcoming_n"] += 1
+            if b.due_date and (b.due_date - today).days <= 7:
+                out["due_7"] += bal; out["due_7_n"] += 1
+    m0 = today.replace(day=1)
+    p0 = (m0 - timedelta(days=1)).replace(day=1)
+    end = today + timedelta(days=1)
+    async def total(col, datecol, a, b, *where):
+        return Decimal((await db.execute(select(func.coalesce(func.sum(col), 0)).where(datecol >= a, datecol < b, *where))).scalar())
+    paid_month = await total(VendorPayment.amount, VendorPayment.payment_date, m0, end)
+    paid_prev = await total(VendorPayment.amount, VendorPayment.payment_date, p0, m0)
+    bills_month = await total(Bill.total, Bill.bill_date, m0, end, Bill.status.not_in(["brouillon", "annulee"]))
+    bills_month_n = (await db.execute(select(func.count()).select_from(Bill).where(
+        Bill.bill_date >= m0, Bill.bill_date < end, Bill.status.not_in(["brouillon", "annulee"])))).scalar()
+    expenses_month = await total(Expense.total, Expense.expense_date, m0, end)
+    expenses_prev = await total(Expense.total, Expense.expense_date, p0, m0)
+    drafts = (await db.execute(select(func.count()).select_from(Bill).where(Bill.status == "brouillon"))).scalar()
+    f = lambda v: float(round(v, 2))
+    top = sorted(by_v.values(), key=lambda v: -v["owed"])[:5]
+    return {"today": today, "owed": f(out["owed"]), "owed_n": out["owed_n"], "vendors_owed": len(by_v),
+            "overdue": f(out["overdue"]), "overdue_n": out["overdue_n"], "upcoming": f(out["upcoming"]), "upcoming_n": out["upcoming_n"],
+            "due_7": f(out["due_7"]), "due_7_n": out["due_7_n"],
+            "aging": {k: {"amount": f(v[0]), "n": v[1]} for k, v in out["aging"].items()},
+            "paid_month": f(paid_month), "paid_prev": f(paid_prev), "bills_month": f(bills_month), "bills_month_n": bills_month_n,
+            "expenses_month": f(expenses_month), "expenses_prev": f(expenses_prev), "drafts": drafts,
+            "top": [{**v, "owed": f(v["owed"])} for v in top]}
 
 
 @router.get("/bills/open")
@@ -926,6 +997,35 @@ async def _apply_allocations(db: AsyncSession, allocs: list[AllocIn], total: Dec
         if Decimal(str(a.amount)) > left:
             raise HTTPException(status_code=400, detail=f"Facture {b.bill_number or ''} : il ne reste que {left} $ à régler")
     return [a.bill_id for a in allocs]
+
+
+@router.get("/payments/dashboard")
+async def vendor_payments_dashboard(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-059 : tableau de bord des paiements effectues -- ce mois-ci / mois passe / cette annee, pas encore repartis
+    sur une facture, par mode et a qui ce mois-ci."""
+    from datetime import timedelta
+    today = clock.today()
+    m0 = today.replace(day=1); p0 = (m0 - timedelta(days=1)).replace(day=1); y0 = today.replace(month=1, day=1)
+    end = today + timedelta(days=1)
+    async def agg(a, b):
+        n, t = (await db.execute(select(func.count(), func.coalesce(func.sum(VendorPayment.amount), 0))
+                .where(VendorPayment.payment_date >= a, VendorPayment.payment_date < b))).one()
+        return {"n": n, "amount": float(t)}
+    alloc = (select(VendorPaymentAllocation.payment_id, func.sum(VendorPaymentAllocation.amount).label("s"))
+             .group_by(VendorPaymentAllocation.payment_id).subquery())
+    left = VendorPayment.amount - func.coalesce(alloc.c.s, 0)
+    un_n, un_t = (await db.execute(select(func.count(), func.coalesce(func.sum(left), 0)).outerjoin(alloc, alloc.c.payment_id == VendorPayment.id)
+                  .where(left > Decimal("0.004")))).one()
+    month = (VendorPayment.payment_date >= m0, VendorPayment.payment_date < end)
+    methods = (await db.execute(select(VendorPayment.method, func.count(), func.sum(VendorPayment.amount)).where(*month)
+               .group_by(VendorPayment.method).order_by(func.sum(VendorPayment.amount).desc()).limit(3))).all()
+    payee = func.coalesce(Vendor.name, VendorPayment.payee_label, "—")
+    payees = (await db.execute(select(payee, func.count(), func.sum(VendorPayment.amount)).outerjoin(Vendor, Vendor.id == VendorPayment.vendor_id)
+              .where(*month).group_by(payee).order_by(func.sum(VendorPayment.amount).desc()).limit(3))).all()
+    return {"month": await agg(m0, end), "prev": await agg(p0, m0), "year": await agg(y0, end),
+            "unallocated": {"n": un_n, "amount": float(un_t)},
+            "by_method": [{"name": m or "—", "n": n, "amount": float(a)} for m, n, a in methods],
+            "by_payee": [{"name": m, "n": n, "amount": float(a)} for m, n, a in payees]}
 
 
 @router.get("/payments")

@@ -151,7 +151,17 @@ function NextInvoiceEditor({ rb, company, onDone, onChanged }) {
               <tr key={l.id}>
                 <td style={{ ...cell, color: '#94a3b8' }}>{n + 1}</td>
                 <td style={cell}><textarea rows={Math.min(8, Math.max(2, l.description.split('\n').length))} style={{ ...edit, resize: 'vertical' }} defaultValue={l.description}
-                  onBlur={e => saveLine(l, { description: e.target.value })} /></td>
+                  onBlur={e => saveLine(l, { description: e.target.value })} />
+                  {/* TASK-006.44 : l'article du catalogue dit si la ligne donne des minutes de support */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                    Article :
+                    <select value={l.catalogue_item_id || ''} onChange={async e => { await api.put(`/v1/recurring-billing/lines/${l.id}`, { catalogue_item_id: e.target.value || null }); onChanged() }}
+                      style={{ fontSize: 11, padding: '1px 4px', border: `1px solid ${l.catalogue_item_id ? '#e2e8f0' : '#F59E0B'}`, borderRadius: 4, background: '#fff', color: '#0f172a', maxWidth: 260 }}>
+                      <option value="">— aucun —</option>
+                      {l.catalogue_item_id && !catalogue.some(c => c.id === l.catalogue_item_id) && <option value={l.catalogue_item_id}>(article inactif)</option>}
+                      {catalogue.filter(c => c.type === 'service').map(c => <option key={c.id} value={c.id}>{c.name}{c.gives_support_minutes ? ' · minutes' : ''}</option>)}
+                    </select>
+                  </div></td>
                 <td style={cell}><input type="number" step="0.01" style={{ ...edit, textAlign: 'right' }} defaultValue={l.qty} onBlur={e => saveLine(l, { qty: parseFloat(e.target.value) || 0 })} /></td>
                 <td style={cell}><input type="number" step="0.01" style={{ ...edit, textAlign: 'right' }} defaultValue={l.unit_price} onBlur={e => saveLine(l, { unit_price: parseFloat(e.target.value) || 0 })} /></td>
                 <td style={{ ...cell, textAlign: 'right', whiteSpace: 'nowrap' }}>{money(l.qty * l.unit_price)}</td>

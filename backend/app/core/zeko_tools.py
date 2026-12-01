@@ -122,14 +122,17 @@ TOOLS = [
         "(sans client). Appelle-le sans oui : il vérifie la date, le client et l'agenda ; s'il n'y a rien dans la marge "
         "avant/après de la personne, il le met tout de suite et te dit ce qui est fait (dis-le tel quel). Sinon il te rend la question exacte à "
         "poser (conflit, date corrigée) ou ce qui ne va pas, à dire tel quel. Après un oui clair à cette question, "
-        "rappelle-le avec oui=true.",
+        "rappelle-le avec oui=true. Dans un ticket, le RDV s'ajoute à CE ticket (jamais un nouveau ticket) : "
+        "personne = la personne du RDV parmi les contacts du ticket (ou une autre, ajoutée au ticket).",
         {"oui": {"type": "boolean", "description": "true seulement après un oui à la question qu'il t'a rendue"},
          "genre": {"type": "string", "enum": ["rdv", "appel", "perso"]}, "titre": {"type": "string"},
-         "date": {"type": "string", "description": "la date comme elle a été dite, avec le jour et le mois en mots (ex. « lundi 2 novembre »)"},
-         "heure": {"type": "string", "description": "HH:MM (24 h)"},
+         "date": {"type": "string", "description": "la date comme elle a été dite, avec le jour et le mois en mots (ex. « lundi 2 novembre ») ; "
+                  "ABSENTE si aucune date n'a été dite (= aujourd'hui) ; jamais l'heure ici"},
+         "heure": {"type": "string", "description": "HH:MM (24 h), l'heure exactement dite ; si aucune heure n'a été dite, "
+                   "n'appelle pas cet outil : demande l'heure (n'invente jamais une heure ni une date)"},
          "duree_minutes": {"type": "integer", "description": "par défaut : RDV 60, appel 30, perso 60"},
          "client": {"type": "string"}, "personne": {"type": "string", "description": "prénom et nom"},
-         "lieu": {"type": "string"}, "description": {"type": "string"}}, ["genre", "titre", "date", "heure"]),
+         "lieu": {"type": "string"}, "description": {"type": "string"}}, ["genre", "titre", "heure"]),
     _fn("creer_poste", "Nouveau poste téléphonique pour une personne d'un client : crée la personne si elle n'existe pas "
         "encore dans ce client, puis son poste (numéro suivant si non précisé) avec ses réglages. Renvois possibles vers un "
         "poste, la boîte vocale ou un groupe d'appel. IMPOSSIBLE pour l'instant : un renvoi vers un cellulaire ou un numéro "
@@ -239,6 +242,14 @@ async def _companies_of_contact(db, contact_id) -> list[str]:
 # Client de la conversation (TASK-006.8) : (company_id, contact_id) ; departage deux fiches du meme nom, et sert quand
 # aucun nom n'est donne (« son courriel ? » dans la conversation sur Papa Normandeau)
 FOCUS: contextvars.ContextVar = contextvars.ContextVar("zeko_focus", default=(None, None))
+# TASK-015.21 (Philippe 2026-11-20) : Zeko parle dans un ticket (son fil, ou la conversation du ticket) -> un RDV demande
+# s'ajoute a CE ticket, avec la personne dite parmi ses contacts ; jamais un nouveau ticket
+TICKET: contextvars.ContextVar = contextvars.ContextVar("zeko_ticket", default=None)
+
+
+def _sans_accents(v) -> str:
+    import unicodedata
+    return "".join(ch for ch in unicodedata.normalize("NFD", str(v or "").lower().strip()) if unicodedata.category(ch) != "Mn")
 
 
 async def _resolve_company(db, name):
@@ -1225,6 +1236,10 @@ def _date_dite(v, today):
     Jour de semaine faux, ou mot qui n'est pas un jour (« tarte le 16 », Philippe 2026-10-25) = question avec la bonne date."""
     import re, unicodedata
     from datetime import date, timedelta
+    # TASK-015.21 (2026-11-20) : « 08h30 » n'est jamais une date (le « 08 » etait lu comme le 8 du mois -> 8 decembre)
+    v = re.sub(r"\b(?:a\s+|à\s+)?\d{1,2}\s*(?:h|:)\s*\d{0,2}\b", " ", str(v or ""), flags=re.IGNORECASE).strip(" ,")
+    if not v:
+        return today
     txt = "".join(ch for ch in unicodedata.normalize("NFD", str(v or "").lower()) if unicodedata.category(ch) != "Mn")
     words, dits = re.findall(r"[a-z]+", txt), re.findall(r"[^\W\d_]+", str(v or ""))
     d = _day(txt.strip())
@@ -1309,7 +1324,8 @@ async def _agenda(name, args, db, user_id):
     genre = str(args.get("genre") or "").strip().lower()
     if genre not in ("rdv", "appel", "perso"):
         return "genre : rdv, appel ou perso"
-    d = _date_dite(args.get("date"), clock.today())
+    # sans date dite : aujourd'hui (TASK-015.21) -- jamais une date inventee
+    d = _date_dite(args.get("date"), clock.today()) if str(args.get("date") or "").strip() else clock.today()
     if isinstance(d, str):
         if "Veux-tu dire" in d and not args.get("_corrige"):   # la question corrige la date ET decrit tout : un seul oui
             bonne = d.split("Veux-tu dire ")[1].split(" ?")[0]
@@ -1338,7 +1354,21 @@ async def _agenda(name, args, db, user_id):
     if titre.lower() in ("rdv", "appel", "perso"):
         titre = ""
     company = contact = None
-    if genre != "perso":            # un RDV ou un appel cree toujours un ticket (TASK-015.19)
+    in_ticket = await db.get(Ticket, TICKET.get()) if TICKET.get() and genre != "perso" else None
+    if in_ticket:                   # TASK-015.21 : dans un ticket, le RDV est a CE ticket, avec la personne dite
+        from app.core.ticket_appointments import ticket_contact_ids
+        company = await db.get(Company, in_ticket.company_id)
+        ids = await ticket_contact_ids(db, in_ticket)
+        if args.get("personne"):
+            nom = _sans_accents(args["personne"])
+            mine = [c for c in [await db.get(Contact, i) for i in ids] if c and (
+                nom in _sans_accents(f"{c.first_name} {c.last_name}") or _sans_accents(c.first_name or "") == nom)]
+            contact = mine[0] if len(mine) == 1 else await _resolve_contact(db, args["personne"])
+            if not isinstance(contact, Contact):
+                return contact
+        else:
+            contact = await db.get(Contact, ids[0]) if ids else None
+    elif genre != "perso":            # un RDV ou un appel cree toujours un ticket (TASK-015.19)
         if args.get("personne"):
             contact = await _resolve_contact(db, args["personne"])
             if not isinstance(contact, Contact):
@@ -1365,17 +1395,21 @@ async def _agenda(name, args, db, user_id):
         if args.get("_corrige") or conflit is not False:
             avec = " avec " + " de ".join(x for x in ((f"{contact.first_name} {contact.last_name}" if contact else None), (company.name if company else None)) if x) if (company or contact) else ""
             deja = f"{conflit} " if isinstance(conflit, str) else ""
+            dans = f", dans le ticket {ticket_no(in_ticket)}" if in_ticket else ", avec son ticket" if genre != "perso" else ""
             return {"question": f"{deja}Je mets {'quand même ' if deja else ''}à l'agenda « {titre} » le {_date_txt(d)} à {start:%H:%M} ({minutes} min){avec}"
-                                f"{', avec son ticket' if genre != 'perso' else ''} ?",
+                                f"{dans} ?",
                     "consigne": "pose cette question telle quelle ; après un oui, rappelle mettre_agenda avec les mêmes valeurs et oui=true"}
     payload = EventCreate(title=titre, description=args.get("description"), location=args.get("lieu"), start=start,
                           end=start + timedelta(minutes=minutes), company_id=company.id if company else None,
-                          contact_id=contact.id if contact else None, personal=genre == "perso")
+                          contact_id=contact.id if contact else None, personal=genre == "perso",
+                          ticket_id=in_ticket.id if in_ticket else None, kind=genre if genre in ("rdv", "appel") else None)
     try:
         res = await create_google_event(payload, db, user)
     except HTTPException as e:
         return f"pas mis à l'agenda : {_http_detail(e)}"
-    fait = {"fait": f"mis à l'agenda : {titre}, le {_JOURS_FR[d.weekday()]} {d.isoformat()} à {start:%H:%M}, {minutes} min"}
+    fait = {"fait": f"mis à l'agenda : {titre}, le {_JOURS_FR[d.weekday()]} {d.isoformat()} à {start:%H:%M}, {minutes} min"
+                    + (f", avec {contact.first_name} {contact.last_name}".rstrip() if contact else "")
+                    + (f", ajouté au ticket {ticket_no(in_ticket)}" if in_ticket else "")}
     if res.get("ticket_id"):
         t = await db.get(Ticket, uuid.UUID(res["ticket_id"]))
         fait.update(ticket=ticket_no(t), ouvert=f"ticket {ticket_no(t)}", chemin=f"/tickets/{t.id}")

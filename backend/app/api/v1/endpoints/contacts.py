@@ -30,7 +30,9 @@ router = APIRouter()
 def _load_opts():
     return [
         selectinload(Contact.entity).selectinload(Entity.statuses).selectinload(EntityStatus.status),
-        selectinload(Contact.contact_companies).selectinload(ContactCompany.company),
+        selectinload(Contact.contact_companies).selectinload(ContactCompany.company)
+            .selectinload(Company.entity).selectinload(Entity.communication_channels),
+        selectinload(Contact.contact_companies).selectinload(ContactCompany.office_phone_channel),
         selectinload(Contact.contact_companies).selectinload(ContactCompany.functions).selectinload(ContactCompanyFunction.function),
     ]
 
@@ -44,6 +46,45 @@ def _office_company(contact: Contact) -> Company | None:
     active = [cc for cc in contact.contact_companies if cc.is_active]
     chosen = next((cc for cc in active if cc.is_primary), None) or (active[0] if active else None)
     return chosen.company if chosen else None
+
+
+def _office_link(contact: Contact):
+    active = [cc for cc in contact.contact_companies if cc.is_active]
+    return next((cc for cc in active if cc.is_primary), None) or (active[0] if active else None)
+
+
+def _loaded(obj, attr):
+    """Valeur d'une relation seulement si elle est déjà chargée (jamais de chargement implicite en async)."""
+    from sqlalchemy import inspect as _insp
+    from sqlalchemy.orm.base import NO_VALUE
+    v = _insp(obj).attrs[attr].loaded_value
+    return None if v is NO_VALUE else v
+
+
+def office_phone_of(contact: Contact) -> str | None:
+    """Téléphone bureau du contact = LIEN (TASK-003.8) : le numéro de sa compagnie qu'il a choisi, sinon le « Téléphone
+    bureau » principal de la compagnie ; contact sans compagnie : son propre champ."""
+    link = _office_link(contact)
+    if not link:
+        return contact.phone
+    ch = _loaded(link, "office_phone_channel") if link.office_phone_channel_id else None
+    if ch is not None and ch.is_active is not False:
+        return ch.value
+    return link.company.office_phone
+
+
+def office_phone_options(contact: Contact) -> list[dict]:
+    """Numéros de la compagnie qu'on peut lier : le téléphone bureau principal puis ceux de ses Coordonnées."""
+    link = _office_link(contact)
+    if not link:
+        return []
+    co = link.company
+    out = [{"id": None, "value": co.office_phone, "label": "Téléphone bureau"}] if co.office_phone else []
+    ent = _loaded(co, "entity")
+    for ch in (_loaded(ent, "communication_channels") or []) if ent is not None else []:
+        if getattr(ch.channel_type, "value", ch.channel_type) == "phone" and ch.is_active is not False:
+            out.append({"id": str(ch.id), "value": ch.value, "label": ch.label or "Autre numéro"})
+    return out
 
 
 def _build_contact_out(contact: Contact) -> ContactOut:
@@ -65,7 +106,10 @@ def _build_contact_out(contact: Contact) -> ContactOut:
         email=contact.email,
         email_other=contact.email_other,
         zeko_replies_off=contact.zeko_replies_off,
-        phone=office_company.office_phone if office_company else contact.phone,
+        phone=office_phone_of(contact),
+        office_phone_options=office_phone_options(contact),
+        office_phone_choice=(str(_office_link(contact).office_phone_channel_id)
+                             if _office_link(contact) and _office_link(contact).office_phone_channel_id else None),
         mobile=contact.mobile,
         extension=contact.extension,
         phone_other=contact.phone_other,
@@ -166,7 +210,7 @@ async def list_contacts(
             functions=[f.function.name for f in cc.functions],
         ) for cc in c.contact_companies],
         email=_email_for(c, company_id),
-        phone=(_office_company(c).office_phone if _office_company(c) else c.phone),
+        phone=office_phone_of(c),
         mobile=c.mobile,
     ) for c in contacts]
 
@@ -972,6 +1016,40 @@ async def update_office_phone(contact_id: uuid.UUID, payload: OfficePhoneUpdate,
     await db.commit()
 
     result = await db.execute(select(Contact).where(Contact.id == contact_id).options(*_load_opts()))
+    return _build_contact_out(result.scalar_one())
+
+
+class OfficePhoneLink(BaseModel):
+    channel_id: uuid.UUID | None = None          # vide = le « Téléphone bureau » principal de la compagnie
+
+
+@router.put("/{contact_id}/office-phone-link", response_model=ContactOut)
+async def set_office_phone_link(contact_id: uuid.UUID, payload: OfficePhoneLink, db: AsyncSession = Depends(get_db),
+                                current_user: User = Depends(get_current_user)):
+    """Choisir lequel des numéros de la compagnie est le téléphone bureau du contact (lien, jamais une copie)."""
+    from app.models.communication import CommunicationChannel
+    result = await db.execute(select(Contact).where(Contact.id == contact_id).options(*_load_opts()))
+    contact = result.scalar_one_or_none()
+    if not contact:
+        raise HTTPException(status_code=404, detail="Contact introuvable")
+    link = _office_link(contact)
+    if not link:
+        raise HTTPException(status_code=400, detail="Ce contact n'est lié à aucune compagnie")
+    if payload.channel_id:
+        ch = await db.get(CommunicationChannel, payload.channel_id)
+        if not ch or ch.entity_id != link.company_id or getattr(ch.channel_type, "value", ch.channel_type) != "phone":
+            raise HTTPException(status_code=400, detail="Ce numéro n'est pas un téléphone de la compagnie")
+    old = office_phone_of(contact)
+    link.office_phone_channel_id = payload.channel_id
+    await db.flush()
+    result = await db.execute(select(Contact).where(Contact.id == contact_id).options(*_load_opts()).execution_options(populate_existing=True))
+    contact = result.scalar_one()
+    new = office_phone_of(contact)
+    if old != new:
+        db.add(EntityLog(entity_id=contact_id, user_id=current_user.id, action="field_change", field_name="Téléphone bureau",
+                         old_value=old, new_value=new, description=f"Téléphone bureau lié au numéro {new} de {link.company.name}"))
+    await db.commit()
+    result = await db.execute(select(Contact).where(Contact.id == contact_id).options(*_load_opts()).execution_options(populate_existing=True))
     return _build_contact_out(result.scalar_one())
 
 

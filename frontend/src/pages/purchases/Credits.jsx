@@ -8,6 +8,7 @@ import {
 import { askConfirm } from '../../components/Dialog'
 import useTableSort from '../../hooks/useTableSort'
 import { SortTh } from '../../components/SortableTable'
+import DashStrip, { DashFilterBar, money, periodStart } from '../../components/DashStrip'
 
 // TASK-057.1 : colonnes triables / filtrables
 const VCREDIT_COLUMNS = {
@@ -86,6 +87,21 @@ function CreditModal({ credit, onClose, onSaved }) {
   )
 }
 
+// TASK-059 : tableau de bord des avoirs fournisseur (calcule sur la liste) ; chaque carte filtre la liste
+const VC_MATCH = { reste: c => c.remaining > 0.004, rembourse: c => c.refunded > 0.004, applique: c => c.applied > 0.004, annee: c => c.credit_date >= periodStart.year() }
+function VendorCreditsDashboard({ rows, active, onPick }) {
+  const is = key => active?.key === key
+  const pick = (key, label) => onPick(is(key) ? null : { key, label })
+  const of = (k, f) => { const r = rows.filter(VC_MATCH[k]); return [r.length, r.reduce((s, c) => s + (f ? c[f] : c.total), 0)] }
+  const [nR, tR] = of('reste', 'remaining'), [nB, tB] = of('rembourse', 'refunded'), [nA, tA] = of('applique', 'applied'), [nY, tY] = of('annee')
+  return <DashStrip storageKey="vcreditsDashTab" tabs={[{ key: 'resume', label: 'Résumé', cards: [
+    { key: 'reste', label: 'Crédit pas encore utilisé', value: money(tR), tone: nR ? 'green' : undefined, active: is('reste'), onClick: () => pick('reste', 'Crédit restant'), sub: `${nR} avoirs` },
+    { key: 'applique', label: 'Appliqués sur des factures', value: money(tA), active: is('applique'), onClick: () => pick('applique', 'Appliqués'), sub: `${nA} avoirs` },
+    { key: 'rembourse', label: 'Remboursés', value: money(tB), active: is('rembourse'), onClick: () => pick('rembourse', 'Remboursés'), sub: `${nB} avoirs` },
+    { key: 'annee', label: 'Cette année', value: money(tY), active: is('annee'), onClick: () => pick('annee', 'Cette année'), sub: `${nY} avoirs` },
+  ] }]} />
+}
+
 export function PurchaseCredits() {
   const [rows, setRows] = useState(null)
   const [edit, setEdit] = useState(undefined)
@@ -98,7 +114,9 @@ export function PurchaseCredits() {
     if (x) { setEdit(x); setParams({}, { replace: true }) }
   }, [rows])
   const open = (rows || []).reduce((s, c) => s + c.remaining, 0)
-  const table = useTableSort(rows || [], VCREDIT_COLUMNS, 'vendor-credits')
+  const [dash, setDash] = useState(null)        // TASK-059
+  const shown = (rows || []).filter(c => !dash || VC_MATCH[dash.key](c))
+  const table = useTableSort(shown, VCREDIT_COLUMNS, 'vendor-credits')
 
   return (
     <div className="page">
@@ -106,6 +124,8 @@ export function PurchaseCredits() {
         <div><h1 className="page-title">Avoirs fournisseur</h1><p className="page-sub">{(rows || []).length} avoir(s) · {fmtMoney(open)} pas encore appliqué</p></div>
         <button className="btn-primary" onClick={() => setEdit(null)}>+ Nouvel avoir</button>
       </div>
+      {rows && <VendorCreditsDashboard rows={rows} active={dash} onPick={setDash} />}
+      <DashFilterBar dash={dash} count={shown.length} noun="avoir" onClear={() => setDash(null)} />
       <Card>
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', minWidth: 720, borderCollapse: 'collapse', fontSize: 13 }}>

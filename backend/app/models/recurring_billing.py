@@ -41,6 +41,8 @@ class CompanyRecurringBilling(Base):
     # reprise (le cycle repart de la) et ces deux champs redeviennent vides.
     barter_since: Mapped[date | None] = mapped_column(Date)
     barter_cursor: Mapped[date | None] = mapped_column(Date)
+    # TASK-005.33 (Philippe 2026-11-16) : facture periodique « a regler en troc » -- chaque facture creee en porte la marque
+    barter_settlement: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     # TASK-005.26 : pause de facturation -- aucun cycle facture dans [pause_start, pause_end[, reprise a pause_end
     pause_start: Mapped[date | None] = mapped_column(Date)
     pause_end: Mapped[date | None] = mapped_column(Date)

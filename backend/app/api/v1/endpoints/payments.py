@@ -285,6 +285,43 @@ async def payment_detail_dict(db: AsyncSession, cp: ClientPayment) -> dict:
     }
 
 
+@router.get("/dashboard")
+async def payments_dashboard(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-059 (Philippe 2026-11-14) : tableau de bord des paiements recus -- recu ce mois-ci / mois passe / cette annee
+    (confirmes, sans le troc), en attente, pas encore vus en banque, credit au dossier des clients, par mode ce mois-ci."""
+    from datetime import timedelta
+    from app.core import clock
+    from app.models.bank_account import BankTransaction, ClientRefund
+    today = clock.today()
+    m0 = today.replace(day=1); p0 = (m0 - timedelta(days=1)).replace(day=1); y0 = today.replace(month=1, day=1)
+    end = today + timedelta(days=1)
+    conf = (ClientPayment.status == "confirmed", ClientPayment.method_code != "troc")
+    async def agg(*where):
+        n, t = (await db.execute(select(func.count(), func.coalesce(func.sum(ClientPayment.amount), 0)).where(*where))).one()
+        return {"n": n, "amount": float(t)}
+    banked = select(BankTransaction.client_payment_id).where(BankTransaction.client_payment_id.is_not(None))
+    alloc = (select(PaymentAllocation.payment_id, func.sum(PaymentAllocation.amount_allocated).label("s"))
+             .group_by(PaymentAllocation.payment_id).subquery())
+    refd = (select(ClientRefund.client_payment_id, func.sum(ClientRefund.amount).label("r"))
+            .where(ClientRefund.client_payment_id.is_not(None)).group_by(ClientRefund.client_payment_id).subquery())
+    left = ClientPayment.amount - func.coalesce(alloc.c.s, 0) - func.coalesce(refd.c.r, 0)
+    cred = (await db.execute(select(func.count(func.distinct(ClientPayment.company_id)), func.coalesce(func.sum(left), 0))
+            .outerjoin(alloc, alloc.c.payment_id == ClientPayment.id).outerjoin(refd, refd.c.client_payment_id == ClientPayment.id)
+            .where(*conf, ClientPayment.lost_invoice.is_(False), left > 0))).one()     # meme regle que core/client_credit.credits
+    methods = (await db.execute(select(ClientPayment.method_name, func.count(), func.sum(ClientPayment.amount)).where(
+        *conf, ClientPayment.received_at >= m0, ClientPayment.received_at < end).group_by(ClientPayment.method_name)
+        .order_by(func.sum(ClientPayment.amount).desc()))).all()
+    return {
+        "month": await agg(*conf, ClientPayment.received_at >= m0, ClientPayment.received_at < end),
+        "prev": await agg(*conf, ClientPayment.received_at >= p0, ClientPayment.received_at < m0),
+        "year": await agg(*conf, ClientPayment.received_at >= y0, ClientPayment.received_at < end),
+        "pending": await agg(ClientPayment.status.in_(["pending", "processing"])),
+        "unbanked": await agg(ClientPayment.status == "confirmed", ClientPayment.source != "zoho_import", ClientPayment.id.not_in(banked)),
+        "credit": {"clients": cred[0], "amount": float(cred[1])},
+        "by_method": [{"name": m, "n": n, "amount": float(a)} for m, n, a in methods],
+    }
+
+
 @router.get("/{payment_id}/detail")
 async def payment_detail(payment_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     cp = await db.get(ClientPayment, payment_id)

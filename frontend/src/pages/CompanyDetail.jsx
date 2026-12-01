@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, Fragment } from 'react'
+import { CallButton } from '../components/Phone'
 import { useBack } from '../components/navTrail'
 import EntityLink, { InvoiceLinks } from '../components/EntityLink'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
@@ -32,14 +33,16 @@ import { askConfirm, showAlert } from '../components/Dialog'
 import FormerInfoSection, { RenameCompanyModal } from '../components/FormerInfoSection'
 import ConversationsSection from '../components/ConversationsSection'
 import MergeModal from '../components/MergeModal'
+import AssistTab from '../components/AssistTab'
 import CompanyPayables, { usePayables } from './purchases/CompanyPayables'
 
 // Ordre voulu par Philippe (2026-10-14 ; Conversations entre Inventaire et Photos le 2026-11-01) ; CDR est dans Téléphonie
-const TABS = ['Général', 'Tickets', 'Contacts', 'Courriels', 'Téléphonie', 'Transactions', 'Entente', 'Inventaire', 'Conversations', 'Photos', 'Journal']
-const TAB_SLUGS = ['general', 'tickets', 'contacts', 'courriels', 'telephonie', 'transactions', 'entente', 'inventaire', 'conversations', 'photos', 'journal']
+// TASK-060 (2026-11-16) : Assistance (session ponctuelle par code) apres Inventaire
+const TABS = ['Général', 'Tickets', 'Contacts', 'Courriels', 'Téléphonie', 'Transactions', 'Entente', 'Inventaire', 'Assistance', 'Conversations', 'Photos', 'Journal']
+const TAB_SLUGS = ['general', 'tickets', 'contacts', 'courriels', 'telephonie', 'transactions', 'entente', 'inventaire', 'assistance', 'conversations', 'photos', 'journal']
 
 // ── Inline field ──────────────────────────────────────────────────────────────
-function InlineField({ label, value, display, onSave, type = 'text', options, multiline }) {
+function InlineField({ label, value, display, onSave, type = 'text', options, multiline, call }) {
   const [active, setActive] = useState(false)
   const [val, setVal] = useState(value ?? '')
   const [saving, setSaving] = useState(false)
@@ -76,6 +79,7 @@ function InlineField({ label, value, display, onSave, type = 'text', options, mu
       ) : (
         <div className="ifield-view" onClick={() => setActive(true)} title="Cliquer pour modifier">
           {rendered ? <span className="ifield-value">{rendered}</span> : <span className="ifield-empty">Non indiqué</span>}
+          {call && value && <CallButton number={value} />}
           <span className="ifield-pencil">✎</span>
         </div>
       )}
@@ -863,7 +867,7 @@ export default function CompanyDetail({ isNew }) {
                       </div>
                       <CompanySpecialties companyId={id} onOpenContacts={() => setTab(TAB_SLUGS.indexOf('contacts'))} />
                       <InlineField label="Nom de compagnie" value={c.name} onSave={v => { if ((v || '').trim() && v.trim() !== c.name) setRenaming(v.trim()) }} />
-                      <InlineField label="Téléphone bureau" value={c.office_phone} onSave={v => saveField('office_phone', v)} />
+                      <InlineField label="Téléphone bureau" value={c.office_phone} onSave={v => saveField('office_phone', v)} call />
                       <InlineField label="Courriel de facturation" value={c.billing_email} onSave={v => saveField('billing_email', (v || '').trim() || null)} />
                       <InlineField label="No compte (tenant SIPV)" value={c.account_number} onSave={v => saveField('account_number', v)} />
                       <div className="ifield">
@@ -934,6 +938,7 @@ export default function CompanyDetail({ isNew }) {
             {slug === 'tickets' && <TicketsTab companyId={id} />}
             {slug === 'conversations' && <ConversationsSection companyId={id} />}
             {slug === 'inventaire' && <InventaireTab companyId={id} />}
+            {slug === 'assistance' && <AssistTab companyId={id} companyName={c.name} />}
             {slug === 'telephonie' && <TelephonyTab companyId={id} companyName={c.name} sipvEnabled={c.sipv_enabled} initialSubTab={tabParam === 'cdr' ? 'cdr' : undefined} />}
             {slug === 'photos' && <PhotosTab companyId={id} />}
             {slug === 'journal' && <JournalFeed entityId={id} />}

@@ -324,7 +324,35 @@ async def import_statement(
     file_digits = re.sub(r"\D", "", st.account_number or "")
     mismatch = bool(acc.account_last4 and file_digits and not file_digits.endswith(acc.account_last4))
 
+    # TASK-042.25 : suivi des transactions (Philippe, 2026-11-27). Le fichier doit se raccrocher a ce qui est deja
+    # dans le compte, des deux cotes ou il y a deja quelque chose : en bas, une ligne deja importee datee au plus tard
+    # le jour de la 1re nouvelle ; en haut, une ligne deja importee datee au plus tot le jour de la derniere nouvelle.
+    # nothing_new = tout le fichier est deja la (verification d'un vieux releve) ; filled = trou comble des deux cotes.
+    gap_before = gap_after = None
+    if not new_lines:
+        continuity = "nothing_new"
+    elif not (await db.execute(select(BankTransaction.id).where(BankTransaction.account_id == acc.id).limit(1))).first():
+        continuity = "first"
+    else:
+        known = [l.posted_date for l in st.lines if l.dedup_key in existing] + [l.posted_date for l in probable]
+        nmin, nmax = min(l.posted_date for l in new_lines), max(l.posted_date for l in new_lines)
+        has_before = (await db.execute(select(BankTransaction.id).where(
+            BankTransaction.account_id == acc.id, BankTransaction.posted_date < nmin).limit(1))).first() is not None
+        has_after = (await db.execute(select(BankTransaction.id).where(
+            BankTransaction.account_id == acc.id, BankTransaction.posted_date > nmax).limit(1))).first() is not None
+        if has_before and not any(d <= nmin for d in known):
+            gap_before = nmin
+        if has_after and not any(d >= nmax for d in known):
+            gap_after = nmax
+        if gap_before or gap_after:
+            continuity = "gap"
+        else:
+            continuity = "filled" if has_before and has_after else "confirmed"
+
     result = {
+        "continuity": continuity,
+        "gap_before": gap_before,
+        "gap_after": gap_after,
         "file_format": st.file_format,
         "period_start": st.period_start,
         "period_end": st.period_end,
@@ -420,6 +448,38 @@ async def _expense_by_example(db: AsyncSession, tx: BankTransaction) -> "NewExpe
                         description=(tx.description or "")[:255])
 
 
+async def _expense_by_rule(db: AsyncSession, tx: BankTransaction) -> "NewExpenseIn | None":
+    """TASK-042.19 (Philippe 2026-11-13 : « si c'est reconnu pourquoi il le laisse dans non classé » ; « s'il y a des
+    taxes fais-les automatiques ») : retrait reconnu par une regle qui connait le fournisseur ET son compte de depense
+    -> depense dans ce compte. Les taxes viennent des depenses deja enregistrees pour ce fournisseur (toutes, Zoho
+    compris), seulement si elles ont TOUTES le meme code de taxes ; sinon (aucune ou melangees) : pas tout seul.
+    Jamais pour un fournisseur qui a des factures fournisseurs (le retrait paie sans doute une facture), ni pour un
+    fournisseur dont un retrait a deja ete autre chose qu'une depense (versement au gouvernement, paiement, salaire),
+    ni pour un compte d'impot, de taxes, de RQAP ou de salaires (TASK-043 : ces versements ont leur propre chemin)."""
+    from app.models.purchases import Bill, Expense, ExpenseCategory
+    if not tx.vendor_id or tx.vendor_source != "rule" or bm.generic_transfer(tx):
+        return None
+    rule = (await db.execute(select(BankPayeeRule).where(BankPayeeRule.payee_key == bm.payee_key(tx.payee or tx.description),
+                                                         BankPayeeRule.vendor_id == tx.vendor_id))).scalar_one_or_none()
+    if not rule or not rule.category_id:
+        return None
+    cat = await db.get(ExpenseCategory, rule.category_id)
+    if not cat or re.search(r"imp[oô]t|taxe|rqap|salaire|r[ée]mun[ée]ration|retenue|das\b", cat.name, re.I):
+        return None
+    if (await db.execute(select(Bill.id).where(Bill.vendor_id == tx.vendor_id).limit(1))).first():
+        return None
+    past = (await db.execute(select(BankTransaction.expense_id).where(
+        BankTransaction.vendor_id == tx.vendor_id, BankTransaction.amount < 0, BankTransaction.status == "matched",
+        BankTransaction.id != tx.id))).scalars().all()
+    if not past or any(e is None for e in past):
+        return None
+    codes = set((await db.execute(select(Expense.tax_code).where(Expense.vendor_id == tx.vendor_id))).scalars().all())
+    if len(codes) != 1:
+        return None
+    return NewExpenseIn(vendor_id=tx.vendor_id, category_id=rule.category_id, tax_mode="inclusive", tax_code=codes.pop(),
+                        description=(tx.description or "")[:255])
+
+
 async def _auto_associate(db: AsyncSession, tx_ids: list) -> int:
     """Associe les depots dont la suggestion est unique et exacte (compagnie reconnue par une regle
     ou attribuee, ET un seul paiement en attente ou une seule facture ouverte au solde exact).
@@ -453,7 +513,7 @@ async def _auto_associate(db: AsyncSession, tx_ids: list) -> int:
             sug = await bm.best_exact_withdrawal(db, tx)
             body = _withdrawal_body(sug) if sug else None
             if not body:
-                ex = await _expense_by_example(db, tx)
+                ex = await _expense_by_example(db, tx) or await _expense_by_rule(db, tx)
                 body = WithdrawalMatchIn(new_expense=ex, remember_payee=False) if ex else None
             if not body:
                 continue

@@ -108,6 +108,7 @@ export default function RDV() {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [booking, setBooking] = useState(null)
+  const fromPortal = new URLSearchParams(window.location.search).get('retour') === 'portal'
 
   useEffect(() => {
     api.get('/v1/rdv/config').then(r => setConfig(r.data))
@@ -260,6 +261,8 @@ export default function RDV() {
           <span className="rdv-brand-name">Simple IP</span>
           <span className="rdv-brand-sub">Prise de rendez-vous en ligne</span>
         </span>
+        {/* TASK-060 (Philippe 2026-11-16) : ouvert depuis le portail (ou l'application Simple IP) -- on peut toujours y revenir */}
+        {fromPortal && <a href="/portal" className="rdv-exit">← Retour au portail</a>}
       </header>
       <div className="rdv-shell">
         <aside className="rdv-summary">

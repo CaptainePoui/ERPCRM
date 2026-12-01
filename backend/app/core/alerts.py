@@ -7,7 +7,7 @@ Toutes les 2 min (tâche de fond, un seul des deux services) : SIPV joignable, F
 Zéko, sauvegarde ERPCRM et sauvegarde SIPV réussies depuis moins de N h, espace disque du serveur ERPCRM. Une panne =
 2 vérifications ratées de suite (pas d'alerte pour un hoquet) ; UNE alerte par panne (cloche + courriel + Slack, selon
 les réglages), puis un avis « rétabli ». Réglages : Administration -> Configuration -> Notifications (app_settings
-« alerts_config ») ; état : app_settings « alerts_state ». Textos : à venir (API ScopServ, TASK-047.12).
+« alerts_config ») ; état : app_settings « alerts_state ». Textos : core/sms.py (ScopChat, TASK-047.20).
 """
 import asyncio
 import copy
@@ -25,7 +25,7 @@ CHECKS = {"sipv": "SIPV (serveur téléphonique) joignable", "freeswitch": "Free
           "zeko": "Machine de Zéko (modèles d'IA)", "backup_erpcrm": "Sauvegarde ERPCRM", "backup_sipv": "Sauvegarde SIPV",
           "disk": "Espace disque du serveur ERPCRM"}
 DEFAULTS = {"enabled": True, "checks": {k: True for k in CHECKS}, "backup_max_hours": 26, "disk_min_pct": 10,
-            "emails": [], "slack_webhook": ""}
+            "emails": [], "slack_webhook": "", "sms_numbers": []}
 
 
 def validate(data: dict) -> dict:
@@ -45,6 +45,15 @@ def validate(data: dict) -> dict:
     for e in cfg["emails"]:
         if "@" not in e or " " in e:
             raise ValueError(f"Adresse invalide : {e}")
+    nums = d.get("sms_numbers") or []
+    if isinstance(nums, str):
+        nums = nums.replace(";", ",").split(",")
+    from app.core.sms import normalize
+    cfg["sms_numbers"] = []
+    for n in [x.strip() for x in nums if x and x.strip()][:5]:
+        if not normalize(n):
+            raise ValueError(f"Numéro de cellulaire invalide : {n}")
+        cfg["sms_numbers"].append(n)
     hook = str(d.get("slack_webhook") or "").strip()
     if hook and not hook.startswith("https://hooks.slack.com/"):
         raise ValueError("Le webhook Slack commence par https://hooks.slack.com/")
@@ -134,10 +143,15 @@ async def _check(db, name: str, cfg: dict) -> tuple[bool, str]:
 
 # ── Envoi ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-async def notify(cfg: dict, subject: str, text: str) -> list[str]:
-    """Courriel et Slack selon les réglages ; retourne ce qui a été envoyé (ou les échecs)."""
+async def notify(cfg: dict, subject: str, text: str, db=None) -> list[str]:
+    """Courriel, Slack et texto selon les réglages ; retourne ce qui a été envoyé (ou les échecs)."""
     from app.core.email import _send
     out = []
+    if cfg.get("sms_numbers") and db is not None:
+        from app.core import sms
+        for n in cfg["sms_numbers"]:
+            ok, detail = await sms.send(db, n, f"{subject}\n{text}"[:600])
+            out.append(f"texto {n} : {detail}")
     for e in cfg["emails"]:
         ok = await _send(e, subject, f"<p>{text}</p><p style='color:#888'>ERPCRM — alertes (Administration → Configuration → Notifications)</p>")
         out.append(f"courriel {e} : {'envoyé' if ok else 'échec'}")
@@ -169,7 +183,7 @@ async def run_once(db) -> dict:
         cur = st.get(name) or {}
         if ok:
             if cur.get("alerted"):
-                await notify(cfg, f"Rétabli : {label}", f"{label} : {detail}. En panne depuis {cur.get('down_since')}.")
+                await notify(cfg, f"Rétabli : {label}", f"{label} : {detail}. En panne depuis {cur.get('down_since')}.", db)
             st[name] = {"ok": True, "detail": detail, "checked": now}
             continue
         fails = int(cur.get("fails", 0)) + 1
@@ -177,7 +191,7 @@ async def run_once(db) -> dict:
         st[name] = {"ok": False, "detail": detail, "checked": now, "fails": fails, "down_since": down_since,
                     "alerted": cur.get("alerted", False)}
         if fails >= 2 and not cur.get("alerted"):    # une alerte par panne, après 2 vérifications ratées de suite
-            sent = await notify(cfg, f"Alerte ERPCRM : {label}", f"{label} : {detail} (depuis {down_since}).")
+            sent = await notify(cfg, f"Alerte ERPCRM : {label}", f"{label} : {detail} (depuis {down_since}).", db)
             st[name].update(alerted=True, sent=sent)
             log.warning("Alerte : %s — %s", label, detail)
     await set_setting(db, STATE_KEY, json.dumps(st))

@@ -153,10 +153,15 @@ def run(rules: list, msg, box_email: str) -> bool:
     for r in rules:
         if not matches(r, msg, box_email):
             continue
-        if "classé" in apply(r, msg):
+        done = apply(r, msg)
+        if "classé" in done:
             classified = True
         from app.core import mail_autoreply
-        mail_autoreply.start(msg, r)          # TASK-006.24 : seulement à l'arrivée, jamais sur les anciens
+        # TASK-006.24 : seulement à l'arrivée, jamais sur les anciens ; une règle qui ne fait que répondre compte aussi
+        # comme utilisée (TASK-006.42 : « Virement Interac » affichait 0 alors qu'elle répondait)
+        if mail_autoreply.start(msg, r) and not done:
+            r.hits = (r.hits or 0) + 1
+            r.last_hit_at = datetime.now(timezone.utc)
         break                          # la première règle qui répond, jamais les suivantes (Philippe 2026-11-02)
     return classified
 

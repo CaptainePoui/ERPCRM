@@ -472,6 +472,14 @@ async def zeko_rdv(mid: uuid.UUID, p: ZekoRdvIn, db: AsyncSession = Depends(get_
                                                 r.get("location"), datetime.fromisoformat(prop["new_start"]), datetime.fromisoformat(prop["new_end"]))
         if not ok:
             raise HTTPException(status_code=502, detail="L'agenda Google n'a pas accepté le changement")
+        from app.core import ticket_appointments as ta      # TASK-015.21 : l'heure du RDV dans son ticket
+        appt = await ta.by_event(db, r["event_id"], r["calendar_id"])
+        if appt:
+            ns, ne = datetime.fromisoformat(prop["new_start"]), datetime.fromisoformat(prop["new_end"])
+            appt.start_at, appt.duration_minutes = ns, int((ne - ns).total_seconds() // 60)
+            await db.flush()
+            if appt.ticket_id:
+                await ta.refresh_rdv_start(db, appt.ticket_id)
         prop.update(status="applied", result=f"RDV déplacé au {fr_when(datetime.fromisoformat(prop['new_start']))}")
     elif p.action == "apply" and prop.get("kind") == "email":
         from app.core.zeko_mail import replies_blocked
@@ -532,6 +540,36 @@ async def _send_reply(db, user: User, src: MailMessage, to_addr: str, subject: s
     return box.email
 
 
+@router.post("/{mid}/zeko-request")
+async def zeko_request(mid: uuid.UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """TASK-006.33 : « Zéko, règle ce courriel » -- tout passe par un ticket (celui du courriel, sinon un nouveau, sans
+    courriel au client) ; Zéko lit la demande en tâche de fond, la règle s'il est sûr (ticket fermé -> courriel
+    « Ticket fermé ») ou pose une question sur le ticket."""
+    from app.api.v1.endpoints import tickets as T
+    from app.core.numbering import assign_ticket_number
+    from app.core.zeko_request import own_text
+    from app.models.ticket import Ticket
+    m = await _get(db, mid, user)
+    if m.direction != "in":
+        raise HTTPException(status_code=422, detail="Seulement un courriel reçu")
+    if not m.company_id:
+        raise HTTPException(status_code=422, detail="Classe d'abord ce courriel dans la fiche du client")
+    demande = own_text(m.body_text)
+    t = await db.get(Ticket, m.ticket_id) if m.ticket_id else None
+    if t and t.status in ("ferme", "facture"):
+        t = None                                   # ticket déjà fermé : la nouvelle demande a son propre ticket
+    if not t:
+        t = Ticket(company_id=m.company_id, contact_id=m.contact_id, title=(m.subject or "Demande par courriel")[:255],
+                   description=demande or None, priority="normal", status="en_cours", assigned_to_id=user.id)
+        db.add(t)
+        await assign_ticket_number(db, t)
+        await db.flush()
+        m.ticket_id = t.id
+    await T.queue_zeko_request(db, t, user.id, demande, "courriel", m.subject, m.id)
+    await db.commit()
+    return {"ticket_id": str(t.id), "number": t.number}
+
+
 class CompanyIn(BaseModel):
     company_id: uuid.UUID | None = None
     later: bool = False            # « Me le rappeler plus tard » : redemande au prochain courriel du fil
@@ -576,6 +614,7 @@ class ClassifyIn(BaseModel):
     contact_id: uuid.UUID | None = None
     remember: bool = True          # retenir l'adresse sur le contact : les prochains courriels iront au bon endroit
     create_contact: bool = False   # expediteur inconnu classe dans une compagnie : creer son contact (nom + signature)
+    remember_company: bool = False  # TASK-047.23 : sans contact, retenir l'adresse sur la compagnie (prochains courriels classés)
 
 
 @router.put("/{mid}/classify")
@@ -608,6 +647,20 @@ async def classify(mid: uuid.UUID, p: ClassifyIn, db: AsyncSession = Depends(get
     if company_id or contact_id:
         m.reviewed_at = mail_store.now()     # TASK-006.23 : classé à la main = vu
     moved = 0
+    if p.remember_company and company_id and not contact_id and m.from_email and m.direction != "out":
+        # TASK-047.23 : l'adresse devient une adresse de la compagnie (Coordonnées) -> by_address et by_domain la retrouvent ;
+        # jamais une adresse « ne pas répondre » (elle servirait d'adresse d'envoi), jamais une adresse déjà connue
+        from app.core.mail_autoreply import NO_REPLY
+        addr = m.from_email.strip().lower()
+        known_c, known_p = await mail_match.by_address(db, addr)
+        if not (known_c or known_p) and not NO_REPLY.search(addr.split("@")[0]):
+            db.add(CommunicationChannel(entity_id=company_id, channel_type=ChannelType.email, value=addr, is_active=True))
+        others = (await db.execute(select(MailMessage).where(MailMessage.id != m.id, func.lower(MailMessage.from_email) == addr,
+                                                             MailMessage.company_id.is_(None), MailMessage.contact_id.is_(None),
+                                                             MailMessage.classified_by.is_distinct_from("manual")))).scalars().all()
+        for o in others:
+            o.company_id, o.classified_by = company_id, "manual"
+            moved += 1
     if p.remember and contact_id and m.from_email:
         known_c, known_p = await mail_match.by_address(db, m.from_email)
         if known_p != contact_id:
@@ -675,6 +728,33 @@ def _read_signature(m) -> dict:
     return out
 
 
+def _company_name_guess(m, addr: str) -> str:
+    """TASK-047.23 : nom proposé pour « Créer la compagnie », PAR LE PROGRAMME (recopié tel qu'écrit, jamais deviné) :
+    1) ligne de la signature avec une forme légale (inc., ltée, enr.…) ; 2) ligne courte de la signature qui contient le
+    nom du domaine (« Hamak Design » pour @hamak.ca) ; 3) le nom du domaine lui-même (rien pour gmail, hotmail…).
+    Philippe le corrige dans la fenêtre avant de créer."""
+    import re
+    dom = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+    label = "" if dom in mail_match.PUBLIC_DOMAINS else dom.split(".")[-2] if dom.count(".") >= 1 else ""
+    # pied de page légal (« Copyright © 2026 Grandstream Networks, Inc. All rights reserved. ») : on garde le nom seulement
+    junk = re.compile(r"(?i)copyright|©|\(c\)|\b(19|20)\d{2}\b|(all rights reserved|tous droits r[ée]serv[ée]s)\.?")
+    lines = [junk.sub(" ", l) for l in _signature_lines(m.body_text)
+             if "@" not in l and "http" not in l.lower() and len(re.sub(r"\D", "", junk.sub(" ", l))) < 7
+             and not re.search(r"(?i)unsubscribe|d[ée]sabonn|d[ée]sinscri|privacy|confidentialit", l)]
+    lines = [" ".join(l.split()).strip(" -–|•*,.") + ("." if re.search(r"(?i)\b(inc|lt[ée]e|ltd|corp|enr|cie)\.\s*$", l.strip()) else "")
+             for l in lines]
+    lines = [l for l in lines if 2 <= len(l) <= 80 and len(l.split()) <= 8]
+    for l in lines:
+        if mail_match._LEGAL.search(mail_match._norm(l)):
+            return l
+    if label and len(label) >= 3:
+        for l in lines:
+            if label.replace("-", " ") in mail_match._norm(l) and len(l.split()) <= 6:
+                return l
+        return " ".join(w.capitalize() for w in re.split(r"[-_]+", label))
+    return ""
+
+
 @router.get("/{mid}/sender")
 async def mail_sender(mid: uuid.UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     """L'expéditeur est-il déjà un contact ? (2026-11-02, Philippe : « un check sur les signatures, à savoir s'il est déjà
@@ -696,7 +776,8 @@ async def mail_sender(mid: uuid.UUID, db: AsyncSession = Depends(get_db), user: 
                                          else await mail_match.by_domain(db, addr.rsplit("@", 1)[-1]))
     co = await db.get(Company, cid) if cid else None
     return {"suggestion": {"first_name": first, "last_name": last, "email": addr, **_read_signature(m),
-                           "company_id": str(co.id) if co else None, "company": co.name if co else None}}
+                           "company_id": str(co.id) if co else None, "company": co.name if co else None,
+                           "new_company": None if co else _company_name_guess(m, addr)}}
 
 
 class AutoReplyIn(BaseModel):

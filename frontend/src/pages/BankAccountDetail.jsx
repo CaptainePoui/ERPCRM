@@ -2,10 +2,12 @@ import { useState, useEffect, useRef } from 'react'
 import EntityLink, { InvoiceLinks } from '../components/EntityLink'
 import ZekoProposals from '../components/ZekoProposals'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
+import { useBack } from '../components/navTrail'
 import api from '../services/api'
 import { useLiveRefresh, BANK_TABLES } from '../services/live'
 import Autocomplete from '../components/Autocomplete'
 import PaymentModal from '../components/PaymentModal'
+import { dropOnZeko } from '../components/ZekoDrops'
 import { useRefs, VendorPicker, CategorySelect, AllocationTable, allocList, allocSum, computeTaxes, TAX_CODES, TAX_MODES } from './purchases/common'
 import { LINE_CLASSES } from './purchases/Receipts'
 import { IconBank, IconCalendar, IconSearch, IconSettings } from '../components/Icons'
@@ -438,72 +440,30 @@ function MatchModal({ tx, onClose, onDone, embedded, initialCompany, onState }) 
 // Depot d'un releve dans la page (TASK-042.2) : apercu (nouvelles lignes, doublons exacts et probables),
 // puis import ; le serveur associe ce qui est sur et confie le reste a l'IA locale (propositions seulement).
 function DropImport({ accountId, onImported }) {
+  // TASK-042.25 (Philippe, 2026-11-27 : un seul point d'entrée, Zéko) : le fichier glissé ici part à Zéko, comme sur
+  // son bouton ; sa carte (en bas à droite) montre le résultat et le suivi des transactions.
   const [over, setOver] = useState(false)
-  const [file, setFile] = useState(null)
-  const [preview, setPreview] = useState(null)
-  const [includeProbable, setIncludeProbable] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState(null)
+  const [sent, setSent] = useState('')
   const [error, setError] = useState('')
   const inputRef = useRef()
-
-  async function send(f, dryRun, incl = includeProbable) {
-    const fd = new FormData()
-    fd.append('file', f); fd.append('dry_run', dryRun ? 'true' : 'false'); fd.append('include_probable', incl ? 'true' : 'false')
-    return (await api.post(`/v1/bank/accounts/${accountId}/statements`, fd)).data
-  }
   async function pick(f) {
     if (!f) return
-    setError(''); setResult(null); setPreview(null); setFile(f); setBusy(true)
-    try { setPreview(await send(f, true)) } catch (e) { setError(errText(e)); setFile(null) }
+    setError(''); setSent(''); setBusy(true)
+    try { await dropOnZeko([f], `/bank/${accountId}`); setSent(f.name) } catch (e) { setError(errText(e)) }
     setBusy(false)
   }
-  async function doImport() {
-    setBusy(true); setError('')
-    try { setResult(await send(file, false)); setPreview(null); setFile(null); await onImported() } catch (e) { setError(errText(e)) }
-    setBusy(false)
-  }
-  const n = (v, one, many) => `${v} ${v > 1 ? many : one}`
   return (
     <div style={{ marginBottom: 14 }}>
-      {!preview && (
-        <div onDragOver={e => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
-          onDrop={e => { e.preventDefault(); setOver(false); pick(e.dataTransfer.files[0]) }}
-          onClick={() => inputRef.current?.click()}
-          style={{ border: `2px dashed ${over ? C.link : C.border}`, background: over ? 'var(--c-tint-blue)' : 'var(--c-surface-2)', borderRadius: 10,
-            padding: '14px 16px', textAlign: 'center', cursor: 'pointer', fontSize: 13, color: C.muted }}>
-          {busy ? 'Lecture du fichier…' : <>Glissez votre relevé ici (OFX, QFX, QBO ou CSV) ou <span style={{ color: C.link }}>choisissez un fichier</span> — les doublons sont écartés, ce qui est sûr est associé, l'IA locale propose le reste.</>}
-          <input ref={inputRef} type="file" accept=".ofx,.qfx,.qbo,.csv,.txt" style={{ display: 'none' }} onChange={e => { pick(e.target.files[0]); e.target.value = '' }} />
-        </div>
-      )}
-      {preview && (
-        <div style={{ border: `1px solid ${C.border}`, borderRadius: 10, padding: '12px 16px', fontSize: 13 }}>
-          <div style={{ fontWeight: 600, marginBottom: 6 }}>{file?.name} — {preview.file_format.toUpperCase()}{preview.period_start ? `, du ${fmtD(preview.period_start)} au ${fmtD(preview.period_end)}` : ''}</div>
-          <div>{n(preview.rows_new, 'nouvelle transaction', 'nouvelles transactions')} · {n(preview.rows_duplicate, 'doublon exact écarté', 'doublons exacts écartés')}
-            {preview.rows_probable_duplicate > 0 && <> · <strong>{n(preview.rows_probable_duplicate, 'doublon probable', 'doublons probables')}</strong> (même date et même montant qu'une ligne déjà importée d'un autre fichier)</>}
-            {preview.rows_zero_skipped > 0 && <> · {preview.rows_zero_skipped} ligne(s) à 0,00 $ ignorée(s)</>}</div>
-          {preview.account_mismatch && <div style={{ color: C.red, marginTop: 4 }}>Attention : le fichier semble venir d'un autre compte (se termine par {preview.file_account_last4}).</div>}
-          {preview.rows_probable_duplicate > 0 && (
-            <div style={{ marginTop: 6, color: C.muted }}>
-              {preview.probable_duplicates.map((d, i) => <div key={i}>{fmtD(d.posted_date)} · {fmtMoney(d.amount)} · {d.description}</div>)}
-              <label style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 4, color: 'var(--c-text)' }}>
-                <input type="checkbox" checked={includeProbable} onChange={async e => { setIncludeProbable(e.target.checked); setPreview(await send(file, true, e.target.checked)) }} />
-                Ce ne sont pas des doublons : les importer aussi
-              </label>
-            </div>
-          )}
-          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 10 }}>
-            <button className="btn-secondary" onClick={() => { setPreview(null); setFile(null) }}>Annuler</button>
-            <button className="btn-primary" disabled={busy || preview.rows_new === 0} onClick={doImport}>{busy ? 'Import…' : `Importer ${preview.rows_new} transaction${preview.rows_new > 1 ? 's' : ''}`}</button>
-          </div>
-        </div>
-      )}
-      {result && (
-        <div style={{ marginTop: 8, background: 'var(--c-tint-green)', border: '1px solid #A7F3D0', borderRadius: 8, padding: '8px 12px', fontSize: 13 }}>
-          {n(result.rows_new, 'transaction importée', 'transactions importées')} · {n(result.rows_auto_matched || 0, 'associée automatiquement (sûre)', 'associées automatiquement (sûres)')}
-          {' '}· {n(result.rows_recognized || 0, 'reconnue', 'reconnues')}{result.rows_sent_to_ai ? ` · ${result.rows_sent_to_ai} confiée(s) à l'IA locale (propositions dans quelques minutes)` : ''}
-        </div>
-      )}
+      <div onDragOver={e => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
+        onDrop={e => { e.preventDefault(); setOver(false); pick(e.dataTransfer.files[0]) }}
+        onClick={() => inputRef.current?.click()}
+        style={{ border: `2px dashed ${over ? C.link : C.border}`, background: over ? 'var(--c-tint-blue)' : 'var(--c-surface-2)', borderRadius: 10,
+          padding: '14px 16px', textAlign: 'center', cursor: 'pointer', fontSize: 13, color: C.muted }}>
+        {busy ? 'Envoi à Zéko…' : <>Glissez votre relevé ici (OFX, QFX, QBO ou CSV) ou <span style={{ color: C.link }}>choisissez un fichier</span> — il part à Zéko, comme sur son bouton : le résultat s'affiche dans sa fenêtre, en bas à droite.</>}
+        <input ref={inputRef} type="file" accept=".ofx,.qfx,.qbo,.csv,.txt" style={{ display: 'none' }} onChange={e => { pick(e.target.files[0]); e.target.value = '' }} />
+      </div>
+      {sent && <div style={{ fontSize: 13, color: C.muted, marginTop: 6 }}>{sent} envoyé à Zéko.</div>}
       {error && <div style={{ color: C.red, fontSize: 13, marginTop: 6 }}>{error}</div>}
     </div>
   )
@@ -1372,9 +1332,20 @@ function DashboardTab({ account, internal }) {
   )
 }
 
+// « ← Retour › compte » en haut à gauche, comme les fiches compagnie et contact (Philippe 2026-11-19)
+function BankBack({ name, goBack }) {
+  return (
+    <div className="detail-breadcrumb" style={{ marginBottom: 12 }}>
+      <button className="back-btn" onClick={goBack}>← Retour</button>
+      <span className="breadcrumb-sep">›</span><span className="breadcrumb-name">{name}</span>
+    </div>
+  )
+}
+
 export default function BankAccountDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
+  const goBack = useBack('/bank')
   const [params, setParams] = useSearchParams()
   const [accounts, setAccounts] = useState([])
   const [loading, setLoading] = useState(true)
@@ -1406,7 +1377,7 @@ export default function BankAccountDetail() {
   const account = accounts.find(a => a.id === id)
   if (!account) return <div className="page"><div className="loading">Compte introuvable.</div></div>
   if (['credit_card', 'reimbursement'].includes(account.account_type)) return <>      {/* TASK-044.10 : compte de la carte de credit */}
-    <CardAccount account={account} accounts={accounts.filter(a => a.is_active || a.id === id)} onEdit={() => setEditing(true)} />
+    <CardAccount top={<BankBack name={account.name} goBack={goBack} />} account={account} accounts={accounts.filter(a => a.is_active || a.id === id)} onEdit={() => setEditing(true)} />
     {editing && <AccountModal initial={account} isNew={false} onClose={() => setEditing(false)} onSaved={async () => { setEditing(false); await load() }} />}
   </>
 
@@ -1421,6 +1392,7 @@ export default function BankAccountDetail() {
 
   return (
     <div className="page">
+      <BankBack name={account.name} goBack={goBack} />
       {/* En-tete du compte */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap', marginBottom: 20 }}>
         <div>

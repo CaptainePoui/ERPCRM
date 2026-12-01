@@ -5,6 +5,7 @@ import DocumentView from '../components/DocumentView'
 import AutoRecurringToggle from '../components/AutoRecurringToggle'
 import { todayIso } from '../utils/date'
 import { askConfirm, showAlert } from '../components/Dialog'
+import DashStrip, { DashFilterBar, money } from '../components/DashStrip'
 
 const FREQ_LABELS = { hebdomadaire: 'Hebdomadaire', mensuel: 'Mensuelle', bimestriel: 'Bimestrielle', trimestriel: 'Trimestrielle', biannuel: 'Biannuelle', annuel: 'Annuelle' }
 
@@ -81,6 +82,46 @@ function RecurringDocument({ rb }) {
   return <DocumentView html={doc.html} pages={doc.pages} />
 }
 
+// TASK-059 : tableau de bord des factures periodiques (calcule sur la liste) ; chaque carte filtre la liste.
+// Revenu mensuel : sous-total ramene a un mois selon la frequence, actives et pas en pause.
+const PER_MONTH = { hebdomadaire: 52 / 12, mensuel: 1, bimestriel: 1 / 2, trimestriel: 1 / 3, biannuel: 1 / 6, annuel: 1 / 12 }
+const plusDays = n => { const d = new Date(); d.setDate(d.getDate() + n); return d.toLocaleDateString('en-CA') }
+const paused = rb => rb.pause_start && rb.pause_start <= todayIso() && (!rb.pause_end || rb.pause_end > todayIso())
+const RB_MATCH = {
+  actives: rb => rb.is_active && !paused(rb),
+  dues: rb => rb.is_active && rb.lines.length > 0 && rb.current_cycle_start <= todayIso(),
+  semaine: rb => rb.is_active && rb.current_cycle_start > todayIso() && rb.current_cycle_start <= plusDays(7),
+  mois: rb => rb.is_active && rb.current_cycle_start > todayIso() && rb.current_cycle_start <= plusDays(30),
+  pause: rb => rb.is_active && !!rb.pause_start && (!rb.pause_end || rb.pause_end > todayIso()),
+  fin: rb => rb.is_active && rb.end_date && rb.end_date >= todayIso() && rb.end_date <= plusDays(60),
+  inactives: rb => !rb.is_active,
+}
+function RecurrenceDashboard({ items, active, onPick }) {
+  const is = key => active?.key === key
+  const pick = (key, label) => onPick(is(key) ? null : { key, label })
+  const of = k => items.filter(RB_MATCH[k])
+  const tot = (rows, f = rb => rb.next_total) => rows.reduce((s, rb) => s + Number(f(rb) || 0), 0)
+  const act = of('actives'), dues = of('dues'), sem = of('semaine'), mois = of('mois'), pau = of('pause'), fin = of('fin'), ina = of('inactives')
+  const mrr = tot(act, rb => rb.subtotal * (PER_MONTH[rb.frequency] || 1))
+  return <DashStrip storageKey="recurrenceDashTab" tabs={[
+    { key: 'resume', label: 'Résumé', cards: [
+      { key: 'actives', label: 'Revenu mensuel récurrent', value: money(mrr), tone: 'green', active: is('actives'), onClick: () => pick('actives', 'Actives'),
+        sub: `${act.length} actives · ${money(mrr * 12)} par année (avant taxes)` },
+      { key: 'dues', label: 'À facturer maintenant', value: money(tot(dues)), tone: dues.length ? 'red' : undefined, active: is('dues'),
+        onClick: () => pick('dues', 'Cycle dû, pas encore facturé'), sub: `${dues.length} cycles dus` },
+      { key: 'semaine', label: 'Dans les 7 prochains jours', value: money(tot(sem)), active: is('semaine'), onClick: () => pick('semaine', 'Dans les 7 prochains jours'),
+        sub: `${sem.length} factures (taxes incluses)` },
+      { key: 'mois', label: 'Dans les 30 prochains jours', value: money(tot(mois)), active: is('mois'), onClick: () => pick('mois', 'Dans les 30 prochains jours'),
+        sub: `${mois.length} factures (taxes incluses)` },
+    ] },
+    { key: 'suivi', label: 'À surveiller', cards: [
+      { key: 'pause', label: 'En pause', value: pau.length, active: is('pause'), onClick: () => pick('pause', 'En pause'), sub: 'pause en cours ou prévue' },
+      { key: 'fin', label: 'Se terminent bientôt', value: fin.length, active: is('fin'), onClick: () => pick('fin', 'Se terminent dans 60 jours'), sub: 'date de fin dans 60 jours' },
+      { key: 'inactives', label: 'Inactives', value: ina.length, active: is('inactives'), onClick: () => pick('inactives', 'Inactives'), sub: 'ne facturent plus' },
+    ] },
+  ]} />
+}
+
 export default function Recurrence({ companyId = null }) {
   const [items, setItems] = useState([])
   const [loading, setLoading] = useState(true)
@@ -110,9 +151,18 @@ export default function Recurrence({ companyId = null }) {
     } catch (e) { showAlert(e.response?.data?.detail || 'Date de fin invalide') }
   }
 
+  // TASK-005.33 (Philippe 2026-11-16) : chaque facture creee par cette facture periodique est « a regler en troc »
+  async function saveBarter(rb, value) {
+    try {
+      await api.put(`/v1/recurring-billing/${rb.id}`, { barter_settlement: value })
+      load()
+    } catch (e) { showAlert(e.response?.data?.detail || 'Changement impossible') }
+  }
+
   const [search, setSearch] = useState('')
+  const [dash, setDash] = useState(null)        // TASK-059
   const q = search.trim().toLowerCase()
-  const shown = items.filter(rb => !q || [rb.company_name, rb.name, rb.site_label].some(v => (v || '').toLowerCase().includes(q)))
+  const shown = items.filter(rb => !dash || RB_MATCH[dash.key](rb)).filter(rb => !q || [rb.company_name, rb.name, rb.site_label].some(v => (v || '').toLowerCase().includes(q)))
 
   async function removeLine(lineId) {
     if (!await askConfirm('Retirer cette ligne de la récurrence ?')) return
@@ -135,6 +185,8 @@ export default function Recurrence({ companyId = null }) {
       <AutoRecurringToggle settingKey="recurring_auto_sales"
         onText="Chaque cycle dû crée sa facture, émise mais « non transmise » : rien n'est envoyé au client tant que vous ne l'envoyez pas (filtre « Non transmises » dans Factures)."
         offText="Les factures se génèrent à la main (« Générer une facture maintenant » sur chaque récurrence)." />
+      {!loading && <RecurrenceDashboard items={items} active={dash} onPick={setDash} />}
+      <DashFilterBar dash={dash} count={shown.length} noun="périodique" onClear={() => setDash(null)} />
       <input className="search-input" placeholder="Rechercher (client, nom, succursale)..." value={search} onChange={e => setSearch(e.target.value)} style={{ marginBottom: 16 }} />
       </>}
 
@@ -163,6 +215,7 @@ export default function Recurrence({ companyId = null }) {
                   onClick={e => { e.stopPropagation(); navigate(`/companies/${rb.company_id}?tab=entente`) }}>{rb.company_name}</span>}
                 {!companyId && rb.name && rb.name !== rb.company_name && <span style={{ fontWeight: 400, color: 'var(--c-muted)' }}> · {rb.name}</span>}
                 {rb.site_label && <span style={{ fontWeight: 400, fontSize: 12, color: 'var(--c-faint)' }}> (succursale {rb.site_label})</span>}
+                {rb.barter_settlement && <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 600, color: 'var(--c-on-amber)', border: '1px solid var(--c-on-amber)', borderRadius: 10, padding: '1px 7px' }}>Troc</span>}
                 {rb.is_telephony && <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 600, color: '#2563EB', border: '1px solid #BFDBFE', background: 'var(--c-tint-blue)', borderRadius: 10, padding: '1px 7px' }}>Téléphonie</span>}
               </div>
               <span style={{ fontSize: 12, color: 'var(--c-muted)', whiteSpace: 'nowrap' }} title="Début du dernier cycle facturé">{rb.last_invoice_date ? `dernière : ${rb.last_invoice_date}` : 'jamais facturée'}</span>
@@ -182,6 +235,11 @@ export default function Recurrence({ companyId = null }) {
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--c-text-2)', marginBottom: 10 }}>
                   Date de fin (optionnelle)
                   <input type="date" defaultValue={rb.end_date || ''} onBlur={e => { if ((e.target.value || null) !== (rb.end_date || null)) saveEndDate(rb, e.target.value) }} />
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--c-text-2)', marginBottom: 10, marginLeft: 24 }}
+                  title="Chaque facture créée sera marquée « À régler en troc » : pas de frais de retard, comptée dans le troc et non dans les retards. Un paiement du client s'y applique quand même.">
+                  <input type="checkbox" checked={!!rb.barter_settlement} onChange={e => saveBarter(rb, e.target.checked)} />
+                  À régler en troc
                 </label>
                 <PauseBox key={`${rb.pause_start}|${rb.pause_end}|${rb.unpaused_next}`} rb={rb} onChanged={load} />
                 {rb.lines.length === 0 ? (

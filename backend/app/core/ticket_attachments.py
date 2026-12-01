@@ -3,6 +3,7 @@
 Fichier dans storage/ticket_attachments/<id>.<ext> (hors du dossier public, inclus dans la sauvegarde) ;
 lu seulement par l'API avec le jeton.
 """
+import re
 import uuid
 from pathlib import Path
 
@@ -11,6 +12,29 @@ MAX_BYTES = 15 * 1024 * 1024
 TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif",
          ".pdf": "application/pdf", ".txt": "text/plain", ".log": "text/plain"}
 EXT_OF = {v: k for k, v in reversed(list(TYPES.items()))}
+
+
+# TASK-006.31 : un fichier placé dans le texte d'un message y laisse un repère « [Image : nom] » ou « [Fichier : nom] »
+# (nom = original_name de la pièce jointe du même message) ; l'écran montre le fichier à cet endroit.
+# Même motif que frontend/src/pages/TicketDetail.jsx (MARKER_RE).
+MARKER_RE = re.compile(r"\[(?:Image|Fichier) : ([^\]\n]+)\]")
+
+
+def strip_markers(body: str | None) -> str:
+    """Le texte sans les repères (courriel au client) ; lignes vides en trop retirées."""
+    out = MARKER_RE.sub("", body or "")
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def remove_marker(body: str, name: str | None) -> str:
+    """Retire le premier repère de ce fichier (pièce jointe supprimée)."""
+    if not name:
+        return body
+    for m in MARKER_RE.finditer(body):
+        if m.group(1).strip() == name:
+            out = body[:m.start()] + body[m.end():]
+            return re.sub(r"\n{3,}", "\n\n", out).strip()
+    return body
 
 
 PHOTO = "photo:"      # TASK-024.2 : l'image est gardée dans les Photos de la compagnie, le ticket n'en garde que le lien

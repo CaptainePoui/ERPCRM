@@ -39,4 +39,8 @@ class User(Base):
     nav_trail: Mapped[str | None] = mapped_column(Text)
     # Privileges (TASK-007.4, 2026-10-25) : son profil, et ses exceptions par section ({section: "aucun"|"voir"|"modifier"})
     privilege_profile_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("privilege_profiles.id", ondelete="SET NULL"), nullable=True)
+    # Poste téléphonique (Admin → Utilisateurs) : son téléphone sonne -> pop-up « appel entrant » ; « appeler » fait sonner
+    # ce poste puis compose le numéro. voip_server_id = serveur VoIP (Admin → Intégrations) ; vide = le premier UCM.
+    voip_extension: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    voip_server_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     privilege_overrides: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")

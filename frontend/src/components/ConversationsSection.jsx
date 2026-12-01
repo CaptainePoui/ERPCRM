@@ -11,10 +11,13 @@ import { currentDevice, openMic } from '../utils/audioDevice'
 const C = { border: 'var(--c-border)', muted: 'var(--c-muted)', faint: 'var(--c-faint)', red: '#DC2626', amber: '#B45309' }
 export const STATUS = { recording: 'Enregistrement en cours…', pending: 'Transcription en attente…', transcribing: 'Transcription en cours…' }
 
+// Mode compact (fiche du ticket, Philippe 2026-11-20) : deux petites icônes dans le titre, liste qui défile
+const ICON_BTN = { padding: '2px 8px', fontSize: 15, lineHeight: '22px' }
+
 export function clock(s) { s = Math.floor(s || 0); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` }
 
 // ── Enregistreur ────────────────────────────────────────────────────────────
-function Recorder({ ticketId, onChanged }) {
+function Recorder({ ticketId, onChanged, compact }) {
   const [state, setState] = useState('idle')      // idle | recording | stopping
   const [secs, setSecs] = useState(0)
   const [naming, setNaming] = useState(false)
@@ -65,9 +68,11 @@ function Recorder({ ticketId, onChanged }) {
   function stop() { clearInterval(r.current.timer); setState('stopping'); r.current.mr.stop() }
 
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
-      {state === 'idle' && <button className="btn-secondary" onClick={begin}>🎙️ Enregistrer la conversation</button>}
-      {state === 'idle' && <Uploader ticketId={ticketId} onChanged={onChanged} />}
+    <div style={{ display: 'flex', alignItems: 'center', gap: compact ? 6 : 10, flexWrap: 'wrap', marginBottom: compact ? 0 : 12 }}>
+      {state === 'idle' && (compact
+        ? <button className="btn-secondary" style={ICON_BTN} title="Enregistrer la conversation" onClick={begin}>🎙️</button>
+        : <button className="btn-secondary" onClick={begin}>🎙️ Enregistrer la conversation</button>)}
+      {state === 'idle' && <Uploader ticketId={ticketId} onChanged={onChanged} compact={compact} />}
       {state === 'recording' && <button className="btn-secondary" style={{ color: C.red, borderColor: '#FCA5A5' }} onClick={stop}>⏹ Arrêter · {clock(secs)}</button>}
       {state === 'stopping' && <span style={{ fontSize: 13, color: C.muted }}>Envoi de la fin…</span>}
       {notice && <span style={{ fontSize: 12, color: C.amber }}>{notice}</span>}
@@ -90,7 +95,7 @@ const localInput = (ms, tz) => {
 }
 const mimeOf = f => AUDIO_EXT[(f.name.split('.').pop() || '').toLowerCase()] || f.type || 'audio/webm'
 
-function Uploader({ ticketId, onChanged }) {
+function Uploader({ ticketId, onChanged, compact }) {
   const [files, setFiles] = useState(null)       // [{ file, when, state, error }]
   const [sending, setSending] = useState(false)
   const input = useRef(null)
@@ -130,7 +135,9 @@ function Uploader({ ticketId, onChanged }) {
 
   return (
     <>
-      <button className="btn-secondary" onClick={() => input.current.click()}>📤 Téléverser un enregistrement</button>
+      {compact
+        ? <button className="btn-secondary" style={ICON_BTN} title="Téléverser un enregistrement" onClick={() => input.current.click()}>📤</button>
+        : <button className="btn-secondary" onClick={() => input.current.click()}>📤 Téléverser un enregistrement</button>}
       <input ref={input} type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac,.amr,.wma,.webm" multiple hidden onChange={pick} />
       {files && (
         <div className="modal-overlay">
@@ -189,7 +196,7 @@ function RecordingLine({ conv, showTicket }) {
   )
 }
 
-export default function ConversationsSection({ ticketId, companyId, contactId }) {
+export default function ConversationsSection({ ticketId, companyId, contactId, compact }) {
   const [rows, setRows] = useState([])
   const params = ticketId ? { ticket_id: ticketId } : companyId ? { company_id: companyId } : { contact_id: contactId }
   const key = JSON.stringify(params)
@@ -201,6 +208,19 @@ export default function ConversationsSection({ ticketId, companyId, contactId })
     const t = setInterval(load, 10000)
     return () => clearInterval(t)
   }, [busy, load])
+  if (compact) return (
+    <div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div className="tkt-section-title" style={{ margin: 0 }}>Enregistrements{rows.length ? ` (${rows.length})` : ''}</div>
+        {ticketId && <Recorder ticketId={ticketId} onChanged={load} compact />}
+      </div>
+      {rows.length > 0 && (
+        <div style={{ maxHeight: 260, overflowY: 'auto', marginTop: 8, paddingRight: 4 }}>
+          {rows.map(c => <RecordingLine key={c.id} conv={c} showTicket={!ticketId} />)}
+        </div>
+      )}
+    </div>
+  )
   return (
     <div>
       {ticketId && <Recorder ticketId={ticketId} onChanged={load} />}

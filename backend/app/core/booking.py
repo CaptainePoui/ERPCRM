@@ -84,8 +84,10 @@ async def _assigned_blocks(db, user_id, start_utc: datetime, end_utc: datetime, 
     """RDV dont le ticket est assigne a ce technicien (heures seulement)."""
     from app.core import google_calendar as g
     from app.models.ticket import Ticket
-    ids = set((await db.execute(select(Ticket.google_calendar_event_id).where(
-        Ticket.assigned_to_id == user_id, Ticket.google_calendar_event_id.is_not(None)))).scalars().all())
+    from app.models.appointment import Appointment
+    ids = set((await db.execute(select(Appointment.google_event_id).join(Ticket, Ticket.id == Appointment.ticket_id).where(
+        Ticket.assigned_to_id == user_id, Appointment.google_event_id.is_not(None),
+        Appointment.status == "confirme"))).scalars().all())
     ids.discard(exclude_event_id)
     if not ids:
         return []
