@@ -124,7 +124,7 @@ async def _from_card_receipt(db, t: BankTransaction) -> None:
     if inv:
         t.ai_company_id, t.ai_confidence = inv.company_id, 95
         t.ai_note = (f"Reçu de paiement par carte dans les courriels ({r.paid_at}) : {r.company_name or ''}, facture "
-                     f"{r.invoice_number}, {r.amount:.2f} $" + (f" — {r.note}" if r.note else ""))[:500]
+                     f"{inv.number}, {r.amount:.2f} $" + (f" — {r.note}" if r.note else ""))[:500]
     else:
         t.ai_company_id = t.ai_confidence = None
         t.ai_note = ("Paiement par carte (Elavon) : aucun reçu « Merchant Email Receipt » de ce montant dans les courriels"

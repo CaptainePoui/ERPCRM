@@ -149,7 +149,9 @@ def parse_result(x: dict, notice, text: str) -> None:
 
 
 async def match_notices(db) -> int:
-    """Relie chaque avis lu au depot Interac du meme montant (3 jours pres), s'il est unique ; le depot
+    """Relie chaque avis lu au depot Interac du meme montant (1 jour avant a 10 jours apres l'envoi -- TASK-042.26 : un
+    virement recu a service@ attend d'etre depose a la main, ex. Cardiovasculaire envoye le 27 nov., depose le 1er dec.),
+    s'il est unique ; le depot
     prend alors le nom de l'expediteur comme beneficiaire -> regles, comparaison des noms et IA s'appliquent."""
     from sqlalchemy import select
     from app.models.bank_account import BankTransaction, InteracNotice
@@ -162,7 +164,7 @@ async def match_notices(db) -> int:
         cands = [t for t in (await db.execute(select(BankTransaction).where(
             BankTransaction.amount == nt.amount,
             BankTransaction.posted_date >= nt.sent_date - timedelta(days=1),
-            BankTransaction.posted_date <= nt.sent_date + timedelta(days=3)))).scalars().all()
+            BankTransaction.posted_date <= nt.sent_date + timedelta(days=10)))).scalars().all()
             if t.id not in taken and "interac" in f"{t.description} {t.payee or ''}".lower()]
         if len(cands) != 1:
             continue
@@ -177,4 +179,97 @@ async def match_notices(db) -> int:
     await db.flush()
     if n:
         await bm.apply_rules(db)
+    return n
+
+
+async def _client_of_sender(db, sender: str | None):
+    """Le client d'un expediteur Interac : sa regle de la banque (beneficiaire -> client), sinon ses depots deja associes
+    qui vont TOUS au meme client, au moins 2 fois (meme regle que la banque, bank_matching._rules_from_history)."""
+    from sqlalchemy import select
+    from app.models.bank_account import BankPayeeRule, BankTransaction
+    from app.core.bank_matching import payee_key
+    k = payee_key(sender)
+    if not k:
+        return None
+    rule = (await db.execute(select(BankPayeeRule).where(BankPayeeRule.payee_key == k))).scalar_one_or_none()
+    if rule and rule.company_id:
+        return rule.company_id
+    hist = [cid for p, cid in (await db.execute(select(BankTransaction.payee, BankTransaction.company_id).where(
+        BankTransaction.status == "matched", BankTransaction.amount > 0, BankTransaction.company_id.is_not(None),
+        BankTransaction.payee.is_not(None)))).all() if payee_key(p) == k]
+    return hist[0] if len(hist) >= 2 and len(set(hist)) == 1 else None
+
+
+async def prepare_pending(db) -> int:
+    """TASK-042.26 (Philippe 2026-12-02 : « vu que je reçois le courriel Interac avant de déposer, est-ce que ça serait pas
+    mieux qu'il prépare la future entrée d'argent et la future association ») : des qu'un avis recent est lu, un paiement
+    « en attente » du client est cree sur ses factures (le n° ecrit dans le message du virement, sinon la regle de la
+    periode a la date d'envoi). La facture montre « En attente de confirmation » ; elle n'est payee que lorsque le depot
+    arrive : la passe sure relie le depot a ce paiement (meme client, meme montant, 10 jours) et le confirme.
+    Rien si le client n'est pas connu, si la repartition n'est pas sure, ou si une facture a deja un paiement en attente."""
+    import re
+    import uuid
+    from types import SimpleNamespace
+    from sqlalchemy import select
+    from app.models.bank_account import InteracNotice
+    from app.models.client_payment import ClientPayment, PaymentAllocation
+    from app.models.invoice import Invoice
+    from app.models.payment import PaymentMethod
+    from app.core.bank_matching import invoice_balances, payee_key, period_plan
+    from app.core.company_tree import family_ids
+    method = (await db.execute(select(PaymentMethod).where(PaymentMethod.code == "interac"))).scalar_one_or_none()
+    if not method:
+        return 0
+    done = {(payee_key(a), b, c) for a, b, c in (await db.execute(select(
+        InteracNotice.sender_name, InteracNotice.amount, InteracNotice.sent_date).where(
+        (InteracNotice.client_payment_id.is_not(None)) | (InteracNotice.bank_transaction_id.is_not(None))))).all()}
+    todo = (await db.execute(select(InteracNotice).where(
+        InteracNotice.status == "parsed", InteracNotice.bank_transaction_id.is_(None), InteracNotice.client_payment_id.is_(None),
+        InteracNotice.amount > 0, InteracNotice.sent_date >= date.today() - timedelta(days=10))
+        .order_by(InteracNotice.received_at))).scalars().all()
+    n = 0
+    for nt in todo:
+        key = (payee_key(nt.sender_name), nt.amount, nt.sent_date)
+        if key in done:                 # rappel du meme virement (« Vos fonds vous attendent »)
+            continue
+        cid = await _client_of_sender(db, nt.sender_name)
+        if not cid:
+            continue
+        fam = await family_ids(db, cid)
+        allocs = []
+        nums = list(dict.fromkeys("INV-" + d for d in re.findall(r"(?<!\d)(\d{6})(?!\d)", nt.message or "")))
+        if nums:
+            invs = [i for i in (await db.execute(select(Invoice).where(Invoice.number.in_(nums)))).scalars().all()
+                    if i.company_id in fam and i.status not in ("brouillon", "annulee")]
+            settled = await invoice_balances(db, [i.id for i in invs])
+            left = Decimal(nt.amount)
+            for i in sorted(invs, key=lambda i: (i.issue_date or date.min, i.number)):
+                take = min(left, max(Decimal(i.total) - Decimal(settled.get(i.id, 0)), Decimal(0)))
+                if take > 0:
+                    allocs.append((i.id, take))
+                    left -= take
+            if left != 0:
+                allocs = []             # le n° ecrit ne fait pas le montant : regle de la periode
+        if not allocs:
+            plan = await period_plan(db, SimpleNamespace(amount=Decimal(nt.amount), posted_date=nt.sent_date, company_id=cid), cid, fam)
+            if plan is None or plan["credit"] > 0 or not plan["allocations"]:
+                continue
+            allocs = [(uuid.UUID(a["invoice_id"]), Decimal(str(a["amount"]))) for a in plan["allocations"]]
+        busy = (await db.execute(select(PaymentAllocation.id).join(ClientPayment, ClientPayment.id == PaymentAllocation.payment_id)
+                                 .where(PaymentAllocation.invoice_id.in_([i for i, _ in allocs]),
+                                        ClientPayment.status.in_(("pending", "processing"))))).first()
+        if busy:
+            continue
+        cp = ClientPayment(company_id=cid, status="pending", source="interac_email", method_code=method.code,
+                           method_name=method.name, amount=Decimal(nt.amount), received_at=nt.sent_date,
+                           transaction_ref=(nt.reference or None),
+                           notes=f"Virement Interac de {nt.sender_name} du {nt.sent_date} (avis par courriel) : en attente du dépôt")
+        db.add(cp)
+        await db.flush()
+        for iid, amt in allocs:
+            db.add(PaymentAllocation(payment_id=cp.id, invoice_id=iid, amount_allocated=amt))
+        nt.client_payment_id = cp.id
+        done.add(key)
+        n += 1
+    await db.flush()
     return n

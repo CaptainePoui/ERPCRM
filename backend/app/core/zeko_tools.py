@@ -158,6 +158,19 @@ TOOLS = [
              "vers": {"type": "string", "enum": ["poste", "boite_vocale", "groupe_appel", "numero_externe", "aucun"]},
              "destination": {"type": "string"}, "delai_secondes": {"type": "integer"}}}}},
         ["personne"]),
+    _fn("associer_depot", "Associe un dépôt NON CLASSÉ du relevé bancaire au paiement d'un client (ex. un chèque déposé dont la "
+        "personne te donne la photo, un virement). Facture(s) : les numéros écrits sur le chèque ou dans le message passent en "
+        "premier ; sans numéro, donne date_cheque (la date imprimée sur le chèque, pas celle du dépôt : un chèque peut rester "
+        "des jours dans la boîte aux lettres) et la facture est choisie selon cette date. Le surplus va en crédit au client. "
+        "Si une photo du chèque est dans la conversation, elle est aussi rangée dans les documents du client. Le programme te "
+        "rend la question exacte à poser telle quelle ; après un oui clair, rappelle-le avec les mêmes valeurs.",
+        {**_CLIENT, "montant": {"type": "number", "description": "montant du dépôt"},
+         "date_depot": {"type": "string", "description": "AAAA-MM-JJ, seulement s'il y a plusieurs dépôts non classés de ce montant"},
+         "factures": {"type": "array", "items": {"type": "string"}, "description": "numéros de facture écrits (ex. 112266 ou INV-112266)"},
+         "date_cheque": {"type": "string", "description": "AAAA-MM-JJ, date imprimée sur le chèque"},
+         "mode": {"type": "string", "enum": ["cheque", "interac", "virement", "cash"], "description": "cheque pour un chèque"},
+         "ranger_cheque": {"type": "boolean", "description": "false pour NE PAS ranger la photo dans la fiche"}},
+        ["client", "montant"]),
     _fn("ranger_image", "Range une image collée dans CETTE conversation dans la fiche d'un client : « photo » (onglet Photos "
         "de la fiche) ou « document » (documents de la fiche). Appelle-le dès qu'on te demande de ranger, mettre ou classer "
         "une image. Si la personne a nommé le client, c'est rangé tout de suite ; sinon il te rend la question exacte à poser "
@@ -198,7 +211,7 @@ LABELS = {"ouvrir_page": "ouvre la page", "lire_date": "lit la date", "agenda": 
           "paiements_carte": "lit les reçus de carte dans les courriels", "demander_ia_externe": "demande à l'IA externe", "chercher": "cherche dans ERPCRM", "fiche_client": "lit la fiche du client", "fiche_contact": "lit la fiche de la personne",
           "tickets_client": "lit les tickets du client", "lire_ticket": "lit un ticket", "conversations": "relit les conversations enregistrées", "equipements": "lit les équipements",
           "telephonie": "lit la téléphonie", "changer_nom_client": "change le nom d'un client",
-          "ajouter_ancienne_info": "garde une ancienne coordonnée", "ranger_image": "range l'image dans la fiche",
+          "ajouter_ancienne_info": "garde une ancienne coordonnée", "ranger_image": "range l'image dans la fiche", "associer_depot": "associe un dépôt de la banque",
           "revue_courriels": "regarde les courriels reçus", "creer_regle_courriel": "crée une règle des courriels"}
 
 
@@ -323,7 +336,7 @@ TOOL_PRIVILEGES = {
     "changer_nom_client": [("clients", "modifier")], "ajouter_ancienne_info": [("clients", "modifier")],
     "telephonie": [("telephonie", "voir")], "agenda": [("agenda", "voir")], "mettre_agenda": [("agenda", "modifier")],
     "creer_poste": [("telephonie", "modifier"), ("clients", "modifier")], "regler_poste": [("telephonie", "modifier")],
-    "ranger_image": [("clients", "modifier")],
+    "ranger_image": [("clients", "modifier")], "associer_depot": [("banque", "modifier")],
     "revue_courriels": [("courriels", "voir")], "creer_regle_courriel": [("courriels", "modifier")],
     "lire_date": [], "ouvrir_page": [], "demander_ia_externe": [],
 }
@@ -340,7 +353,7 @@ def allowed_tools(privs: dict, tools: list) -> list:
 # consigne. Ces outils ne s'exécutent qu'après un oui de la personne à une question qui décrit CE changement (vérifié par
 # endpoints/zeko.py _confirmed) ; sinon le programme rédige la question et Zéko la pose telle quelle.
 CONFIRM = {"retenir", "oublier", "changer_regle_banque", "changer_nom_client", "ajouter_ancienne_info", "creer_poste", "regler_poste",
-           "ranger_image", "creer_regle_courriel"}
+           "ranger_image", "creer_regle_courriel", "associer_depot"}
 _RENVOI_QUAND = {"toujours": "toujours", "occupe": "si occupé", "sans_reponse": "sans réponse", "non_connecte": "non connecté"}
 _RENVOI_VERS = {"poste": "le poste", "boite_vocale": "la boîte vocale", "groupe_appel": "le groupe", "numero_externe": "le numéro", "aucun": "aucun renvoi"}
 
@@ -405,6 +418,16 @@ async def confirm_question(name: str, args: dict, db, user_id=None) -> str:
         quoi = "cette image" if img["total"] == 1 else f"l'image n° {img['n']}"
         ou = "les photos" if a.get("genre") == "photo" else "les documents"
         q = f"Je mets {quoi} dans {ou} de {who}" + (f" (titre : « {a['titre']} »)" if a.get("titre") else "")
+    elif name == "associer_depot":
+        plan = await _depot_plan(db, a)
+        if isinstance(plan, str):
+            return _out(plan)
+        extra = {}
+        if a.get("ranger_cheque") is not False and a.get("_images"):
+            img = pick_image(a)
+            if not img.get("erreur"):
+                extra = {"_image": img["nom"]}
+        q = _depot_question(plan) + (f" et je range la photo du chèque dans les documents de {plan['client'].name}" if extra else "")
     elif name == "creer_regle_courriel":
         rule = await _mail_rule(a, co_name and co)
         if isinstance(rule, str):
@@ -506,6 +529,8 @@ def _attachment_text(name: str, ctype: str, data: bytes) -> str:
 
 
 async def _run(name, args, db, user_id=None) -> str:
+    if name == "associer_depot":
+        return _out(await _associer_depot(args, db, user_id))
     if name in ("chercher_courriels", "lire_courriel"):
         from sqlalchemy import and_
         from datetime import datetime, time, timezone
@@ -1199,6 +1224,111 @@ async def _ranger_image(args, db, user_id):
     db.add(d)
     await db.commit()
     return {"fait": f"classée dans les documents de {comp.name}", "ouvert": comp.name, "chemin": chemin}
+
+
+_MODES = {"cheque": "chèque", "interac": "Interac", "virement": "virement", "cash": "comptant"}
+
+
+async def _depot_plan(db, a: dict):
+    """TASK-042.26 : le depot non classe vise et sa repartition (dict), ou ce qui manque (texte). Rien n'est change ici.
+    Factures nommees d'abord (celles du client, avec un solde, la plus ancienne d'abord, surplus en credit) ; sinon la
+    regle de la periode a la date du cheque (Philippe 2026-12-02 : « il faut regarder les dates sur les chèques pour bien
+    associer les paiements »), a defaut celle du depot."""
+    import re
+    from datetime import date, timedelta
+    from decimal import Decimal, InvalidOperation
+    from types import SimpleNamespace
+    from app.models.bank_account import BankTransaction
+    from app.core.company_tree import family_ids
+    from app.core.bank_matching import invoice_balances, period_plan
+    comp = await _resolve_company(db, str(a.get("client") or ""))
+    if not isinstance(comp, Company):
+        return comp
+    try:
+        amount = Decimal(str(a.get("montant"))).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return "donne le montant du dépôt"
+    q = select(BankTransaction).where(BankTransaction.status == "unclassified", BankTransaction.amount == amount)
+    day = _day(a.get("date_depot"))
+    q = q.where(BankTransaction.posted_date == day) if day else q.where(BankTransaction.posted_date >= date.today() - timedelta(days=120))
+    txs = (await db.execute(q.order_by(BankTransaction.posted_date))).scalars().all()
+    if not txs:
+        return f"aucun dépôt non classé de {amount:.2f} $" + (f" le {day}" if day else " depuis 4 mois")
+    if len(txs) > 1:
+        return (f"plusieurs dépôts non classés de {amount:.2f} $ ({', '.join(str(t.posted_date) for t in txs)}) : "
+                "demande la date du dépôt (date_depot)")
+    tx = txs[0]
+    fam = await family_ids(db, comp.id)
+    nums = []
+    for f in a.get("factures") or []:
+        d = re.sub(r"\D", "", str(f))
+        if d and f"INV-{d}" not in nums:
+            nums.append(f"INV-{d}")
+    if nums:
+        invs = (await db.execute(select(Invoice).where(Invoice.number.in_(nums)))).scalars().all()
+        found = {i.number: i for i in invs}
+        missing = [n for n in nums if n not in found]
+        if missing:
+            return f"facture introuvable : {', '.join(missing)}"
+        other = [i.number for i in invs if i.company_id not in fam]
+        if other:
+            return f"{', '.join(other)} n'est pas une facture de {comp.name}"
+        settled = await invoice_balances(db, [i.id for i in invs])
+        left, allocs = amount, []
+        for i in sorted(invs, key=lambda i: (i.issue_date or date.min, i.number)):
+            bal = Decimal(i.total) - Decimal(settled.get(i.id, 0))
+            take = min(left, max(bal, Decimal(0)))
+            if take <= 0:
+                continue
+            allocs.append({"invoice_id": str(i.id), "number": i.number, "amount": float(take)})
+            left -= take
+        if not allocs:
+            return f"{', '.join(nums)} : plus rien à payer (déjà payée{'s' if len(nums) > 1 else ''})"
+        credit = left
+    else:
+        when = _day(a.get("date_cheque")) or tx.posted_date
+        plan = await period_plan(db, SimpleNamespace(amount=amount, posted_date=when, company_id=comp.id), comp.id, fam)
+        if plan is None:
+            return (f"plusieurs façons de répartir {amount:.2f} $ sur les factures de {comp.name} : demande le numéro de "
+                    "facture écrit sur le chèque")
+        allocs, credit = plan["allocations"], Decimal(str(plan["credit"]))
+    return {"client": comp, "tx": tx, "allocations": allocs, "credit": credit, "mode": a.get("mode") if a.get("mode") in _MODES else None}
+
+
+def _depot_parts(plan: dict) -> str:
+    parts = [f"{x['number']} ({x['amount']:.2f} $)" for x in plan["allocations"]]
+    if plan["credit"] > 0:
+        parts.append(f"{plan['credit']:.2f} $ en crédit")
+    return ", ".join(parts) + (f", payé par {_MODES[plan['mode']]}" if plan["mode"] else "")
+
+
+def _depot_question(plan: dict) -> str:
+    tx = plan["tx"]
+    return f"J'associe le dépôt de {tx.amount:.2f} $ du {tx.posted_date} ({tx.description}) à {plan['client'].name} : " + _depot_parts(plan)
+
+
+async def _associer_depot(args, db, user_id):
+    """Apres le oui : la meme repartition, recalculee (le depot doit etre encore non classe), enregistree comme une
+    association faite dans l'ecran Banque (bank.match_transaction) ; puis la photo du cheque dans la fiche."""
+    from app.api.v1.endpoints import bank
+    from app.core import privileges as P
+    plan = await _depot_plan(db, args)
+    if isinstance(plan, str):
+        return f"{ECHEC}{plan}"
+    comp, tx = plan["client"], plan["tx"]
+    await bank.match_transaction(tx.id, bank.MatchIn(
+        allocations=[bank.AllocIn(invoice_id=uuid.UUID(x["invoice_id"]), amount=x["amount"]) for x in plan["allocations"]],
+        company_id=comp.id, method_code=plan["mode"], remember_payee=False), db, None)
+    fait = f"dépôt de {tx.amount:.2f} $ du {tx.posted_date} associé à {comp.name} : " + _depot_parts(plan)
+    if args.get("_image"):
+        if P.allows(await P.for_user_id(db, user_id), "clients", "modifier"):
+            nums = ", ".join(x["number"] for x in plan["allocations"])
+            r = await _ranger_image({"client": comp.name, "genre": "document", "_image": args["_image"],
+                                     "titre": f"Chèque {tx.amount:.2f} $ déposé le {tx.posted_date}" + (f" ({nums})" if nums else "")}, db, user_id)
+            fait += "; photo du chèque : " + (r["fait"] if isinstance(r, dict) else str(r))
+        else:
+            fait += "; photo du chèque non rangée (privilège Clients : modifier)"
+    return {"fait": fait, "ouvert": comp.name, "chemin": f"/companies/{comp.id}"}
 
 
 async def _user(db, user_id):

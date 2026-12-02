@@ -883,6 +883,41 @@ async def link_contact(company_id: uuid.UUID, payload: ContactCompanyLink, db: A
     return {"ok": True, "contact_company_id": str(cc.id)}
 
 
+class BillingContactIn(BaseModel):
+    ajouter: list[str] = []          # adresses : pastille ajoutee (contact relie ou cree au besoin)
+    enlever: list[uuid.UUID] = []    # contacts : pastille enlevee
+
+
+@router.get("/{company_id}/billing-contact")
+async def billing_contact_status(company_id: uuid.UUID, emails: str | None = None, db: AsyncSession = Depends(get_db),
+                                 _: User = Depends(get_current_user)):
+    """TASK-042.26 / 005.35 : adresses proposees pour une facture (« defauts ») et, pour les adresses donnees (separees par
+    des virgules), l'etat de chacune et les contacts « comptes payables » laisses hors de la liste."""
+    from app.core import billing_contact
+    if not await db.get(Company, company_id):
+        raise HTTPException(status_code=404, detail="Compagnie introuvable")
+    return await billing_contact.check(db, company_id, [e for e in (emails or "").split(",") if e.strip()])
+
+
+@router.post("/{company_id}/billing-contact")
+async def billing_contact_apply(company_id: uuid.UUID, payload: BillingContactIn, db: AsyncSession = Depends(get_db),
+                                current_user: User = Depends(get_current_user)):
+    """TASK-042.26 / 005.35 : pastille « comptes payables » ajoutee aux adresses choisies, enlevee aux contacts choisis."""
+    from app.core import billing_contact
+    done = []
+    try:
+        for e in payload.ajouter:
+            done.append(await billing_contact.apply(db, company_id, e, "ajouter"))
+        for cid in payload.enlever:
+            done.append(await billing_contact.remove(db, company_id, cid))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if done:
+        _log(db, company_id, current_user, "billing_contact", description=("Comptes payables : " + " ; ".join(done))[:500])
+    await db.commit()
+    return {"ok": True, "fait": done}
+
+
 @router.patch("/{company_id}/contacts/{contact_id}")
 async def update_contact_link(company_id: uuid.UUID, contact_id: uuid.UUID, payload: ContactCompanyUpdate, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     result = await db.execute(select(ContactCompany).options(

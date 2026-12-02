@@ -471,7 +471,8 @@ async def get_invoice(invoice_id: uuid.UUID, db: AsyncSession = Depends(get_db),
 
 
 class SendInvoicePayload(BaseModel):
-    to_email: str
+    to_email: str | None = None
+    to_emails: list[str] = []        # TASK-005.35 : plusieurs destinataires (« 2 personnes et plus »)
 
 
 async def email_invoice(db: AsyncSession, inv: Invoice, to_email: str) -> None:
@@ -502,8 +503,18 @@ async def email_invoice(db: AsyncSession, inv: Invoice, to_email: str) -> None:
 async def send_invoice(invoice_id: uuid.UUID, payload: SendInvoicePayload, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     """Envoie la facture par courriel (pixel de suivi integre -- TASK envoi facture)."""
     inv = await _get_inv(invoice_id, db)
+    to = []
+    for e in [payload.to_email or "", *payload.to_emails]:
+        for x in e.replace(";", ",").split(","):
+            x = x.strip()
+            if x and x.lower() not in [t.lower() for t in to]:
+                if "@" not in x or " " in x:
+                    raise HTTPException(status_code=400, detail=f"Adresse invalide : {x}")
+                to.append(x)
+    if not to:
+        raise HTTPException(status_code=400, detail="Aucune adresse")
     try:
-        await email_invoice(db, inv, payload.to_email)
+        await email_invoice(db, inv, ", ".join(to))
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
     await db.commit()

@@ -1265,7 +1265,7 @@ async def unmatch_transaction(tx_id: uuid.UUID, db: AsyncSession = Depends(get_d
     tx.client_payment_id, tx.status, tx.matched_at = None, "unclassified", None
     if cp and tx.payment_created:
         await db.delete(cp)
-    elif cp and cp.source == "portal":
+    elif cp and cp.source in ("portal", "interac_email"):     # TASK-042.26 : l'avis Interac redevient en attente
         cp.status = "pending"
     tx.payment_created = False
     await db.flush()

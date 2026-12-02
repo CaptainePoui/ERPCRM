@@ -509,7 +509,7 @@ async def _turn(s, messages, tool_list, ext, user_id, cid, save, keep_errors=Fal
                 else:
                     if x["name"] == "mettre_agenda":
                         args = _asked(messages, args) if args.get("oui") is True else _said(messages, args)
-                    if x["name"] == "ranger_image":             # TASK-006.19 : les images du dernier message qui en a
+                    if x["name"] in ("ranger_image", "associer_depot"):   # TASK-006.19 / 042.26 : les images du dernier message qui en a
                         args = {**args, "_images": await _last_images(s, cid)}
                     if x["name"] == "ranger_image" and _named(messages, args.get("client")):
                         # Philippe 2026-11-02 : « je lui ai demandé clairement… qu'il me réponde où il l'a classée, c'est
@@ -639,7 +639,7 @@ def _confirmed(messages, name, args):
             return q["valeurs"]
     said = next((m["content"] for m in reversed(between) if m["role"] == "assistant" and (m.get("content") or "").strip()), "")
     if said.rstrip().endswith("?"):
-        if name in ("ranger_image", "creer_regle_courriel"):   # image exacte / anciens : seulement la question du programme
+        if name in ("ranger_image", "creer_regle_courriel", "associer_depot"):   # image exacte / anciens / depot : seulement la question du programme
             return None
         vals = [v for k, v in (args or {}).items() if isinstance(v, str) and len(v.strip()) > 2 and k not in ("note", "action", "genre")]
         if vals and all(_plain(v).strip() in _plain(said) for v in vals):

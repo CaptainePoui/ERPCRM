@@ -703,27 +703,36 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
 }
 
 function SendInvoiceModal({ invoiceId, companyId, onClose, onSent }) {
-  const [email, setEmail] = useState('')
+  // TASK-005.35 : une ligne par adresse (« il faut être capable de pouvoir l'envoyer à 2 personnes et plus »)
+  const [emails, setEmails] = useState([''])
   const [loadingEmail, setLoadingEmail] = useState(true)
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
+  const [ask, setAsk] = useState(null)      // questions sur la pastille « Comptes payables », une case par ligne
 
   useEffect(() => {
-    api.get(`/v1/companies/${companyId}`).then(r => {
-      // TASK-005.30 : le courriel de facturation de la compagnie d'abord, sinon le contact principal
-      const contacts = r.data.contacts || []
-      const primary = contacts.find(c => c.is_primary && c.email) || contacts.find(c => c.email)
-      if (r.data.billing_email) setEmail(r.data.billing_email)
-      else if (primary) setEmail(primary.email)
+    // adresses proposées : courriel de facturation de la compagnie, sinon tous les contacts « Comptes payables »,
+    // sinon le principal, sinon le premier
+    api.get(`/v1/companies/${companyId}/billing-contact`).then(r => {
+      if (r.data.defauts?.length) setEmails(r.data.defauts)
     }).finally(() => setLoadingEmail(false))
   }, [companyId])
 
-  async function send() {
-    if (!email.trim()) return
+  const list = () => emails.map(e => e.trim()).filter(Boolean)
+  const setAt = (i, v) => setEmails(emails.map((e, k) => (k === i ? v : e)))
+
+  async function doSend(items) {
     setSending(true)
     setError('')
     try {
-      const r = await api.post(`/v1/invoices/${invoiceId}/send`, { to_email: email.trim() })
+      const chosen = (items || []).filter(x => x.on)
+      if (chosen.length) {
+        await api.post(`/v1/companies/${companyId}/billing-contact`, {
+          ajouter: chosen.filter(x => x.kind === 'ajouter').map(x => x.courriel),
+          enlever: chosen.filter(x => x.kind === 'enlever').map(x => x.contact_id),
+        })
+      }
+      const r = await api.post(`/v1/invoices/${invoiceId}/send`, { to_emails: list() })
       onSent(r.data)
     } catch (e) {
       setError(e.response?.data?.detail || 'Erreur envoi courriel')
@@ -731,25 +740,80 @@ function SendInvoiceModal({ invoiceId, companyId, onClose, onSent }) {
     }
   }
 
+  async function send() {
+    if (!list().length) return
+    setSending(true)
+    setError('')
+    try {
+      const r = await api.get(`/v1/companies/${companyId}/billing-contact`, { params: { emails: list().join(',') } })
+      const items = [
+        ...r.data.adresses.filter(a => a.etat !== 'deja').map(a => ({ ...a, kind: 'ajouter', on: true })),
+        ...r.data.hors_liste.map(a => ({ ...a, kind: 'enlever', on: true })),
+      ]
+      if (!items.length) return doSend([])
+      setAsk(items)
+      setSending(false)
+    } catch (e) {
+      setError(e.response?.data?.detail || 'Erreur')
+      setSending(false)
+    }
+  }
+
+  function label(x) {
+    if (x.kind === 'enlever') return <>Enlever la pastille <b>Comptes payables</b> de <b>{x.nom || x.courriel}</b> ({x.courriel}) : il ne reçoit plus les factures</>
+    if (x.etat === 'aucun_contact') return <>Aucun contact n'a l'adresse <b>{x.courriel}</b> : créer un contact « Comptes payables » avec cette adresse</>
+    if (x.etat === 'autre_fiche') return <><b>{x.nom || x.courriel}</b> ({x.courriel}{x.compagnies?.length ? `, ${x.compagnies.join(', ')}` : ''}) n'est pas un contact de ce client : le relier avec la pastille <b>Comptes payables</b></>
+    return <>Le contact <b>{x.nom || x.courriel}</b> ({x.courriel}) n'a pas la pastille <b>Comptes payables</b> : l'ajouter</>
+  }
+
   return (
     <div className="modal-overlay">
       <div className="modal-box" onClick={e => e.stopPropagation()}>
         <h3 className="modal-title">Envoyer la facture</h3>
         {error && <div style={{ color: '#DC2626', marginBottom: 12, fontSize: 13 }}>{error}</div>}
-        <div className="form-group">
-          <label>Courriel du destinataire</label>
-          <input
-            type="email"
-            autoFocus
-            value={email}
-            onChange={e => setEmail(e.target.value)}
-            placeholder={loadingEmail ? 'Chargement...' : 'courriel@exemple.com'}
-          />
-        </div>
-        <div className="modal-actions">
-          <button className="btn-secondary" onClick={onClose}>Annuler</button>
-          <button className="btn-primary" onClick={send} disabled={sending || !email.trim()}>{sending ? '...' : 'Envoyer'}</button>
-        </div>
+        {!ask && <>
+          <div className="form-group">
+            <label>Courriel{emails.length > 1 ? 's' : ''} du destinataire{emails.length > 1 ? 's' : ''}</label>
+            {emails.map((e, i) => (
+              <div key={i} style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                <input
+                  type="email"
+                  autoFocus={i === 0}
+                  value={e}
+                  onChange={ev => setAt(i, ev.target.value)}
+                  placeholder={loadingEmail ? 'Chargement...' : 'courriel@exemple.com'}
+                  style={{ flex: 1, minWidth: 260 }}
+                />
+                {emails.length > 1 && (
+                  <button type="button" className="btn-secondary" title="Retirer cette adresse"
+                          onClick={() => setEmails(emails.filter((_, k) => k !== i))}>✕</button>
+                )}
+              </div>
+            ))}
+            <button type="button" className="btn-secondary" style={{ alignSelf: 'flex-start' }}
+                    onClick={() => setEmails([...emails, ''])}>+ Ajouter une adresse</button>
+          </div>
+          <div className="modal-actions">
+            <button className="btn-secondary" onClick={onClose}>Annuler</button>
+            <button className="btn-primary" onClick={send} disabled={sending || !list().length}>{sending ? '...' : 'Envoyer'}</button>
+          </div>
+        </>}
+        {ask && <>
+          <div style={{ fontSize: 14, marginBottom: 4 }}>Avant d'envoyer, voulez-vous mettre à jour qui reçoit les factures de ce client ?</div>
+          {ask.map((x, i) => (
+            <label key={i} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 14, lineHeight: 1.45, cursor: 'pointer' }}>
+              <input type="checkbox" checked={x.on} style={{ marginTop: 3 }}
+                     onChange={ev => setAsk(ask.map((y, k) => (k === i ? { ...y, on: ev.target.checked } : y)))} />
+              <span>{label(x)}</span>
+            </label>
+          ))}
+          <div className="modal-actions" style={{ flexWrap: 'wrap' }}>
+            <button className="btn-secondary" onClick={() => setAsk(null)} disabled={sending}>Retour</button>
+            <button className="btn-primary" onClick={() => doSend(ask)} disabled={sending}>
+              {sending ? '...' : ask.some(x => x.on) ? 'Mettre à jour et envoyer' : 'Envoyer seulement'}
+            </button>
+          </div>
+        </>}
       </div>
     </div>
   )

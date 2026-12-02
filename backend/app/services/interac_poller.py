@@ -51,10 +51,11 @@ async def run_interac_once() -> dict:
                 parsed += 1
     async with AsyncSessionLocal() as db:
         matched = await im.match_notices(db)
+        prepared = await im.prepare_pending(db)     # TASK-042.26 : paiement en attente avant meme le depot
         await db.commit()
-    if new or matched:
-        log.info("Avis Interac : %d nouveaux, %d lus, %d relies a un depot", len(new), parsed, matched)
-    return {"new": len(new), "parsed": parsed, "matched": matched, "interac_in_mailbox": total}
+    if new or matched or prepared:
+        log.info("Avis Interac : %d nouveaux, %d lus, %d relies a un depot, %d paiements en attente", len(new), parsed, matched, prepared)
+    return {"new": len(new), "parsed": parsed, "matched": matched, "prepared": prepared, "interac_in_mailbox": total}
 
 
 async def run_interac_poller():

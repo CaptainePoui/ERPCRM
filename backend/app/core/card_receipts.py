@@ -84,15 +84,11 @@ def invoice_numbers(text: str, main: str | None) -> list[str]:
     return nums
 
 
-async def guess_invoices(db, r, text: str) -> tuple[list[str], str | None]:
-    """Recu sans n° de facture (Philippe 2026-10-22 : « s'il n'y a pas de # de facture on cherche une ou une
-    association de factures ») : le client par son nom exact ou par le courriel du recu (un seul), puis la seule
-    facon exacte de payer le montant avec ses plus vieilles factures ouvertes (meme regle que les depots)."""
+async def receipt_client_ids(db, r, text: str) -> set:
+    """Le client du recu : son nom exact (champ « Company »), sinon le courriel du recu (« E-Mail »)."""
     from app.models.company import Company
     from app.models.contact import Contact
     from app.models.contact_company import ContactCompany
-    from app.core.company_tree import family_ids
-    from app.core.bank_matching import exact_options
     text = re.sub(r"<[^>]+>", "\n", text or "")
     ids = set()
     if r.company_name:
@@ -102,17 +98,71 @@ async def guess_invoices(db, r, text: str) -> tuple[list[str], str | None]:
     if not ids and "@" in mail:
         ids = set((await db.execute(select(ContactCompany.company_id).join(Contact, Contact.id == ContactCompany.contact_id).where(
             (func.lower(Contact.email) == mail) | (func.lower(ContactCompany.email) == mail)))).scalars().all())
+    return ids
+
+
+async def checked_numbers(db, r, text: str, nums: list[str]) -> tuple[list[str], str | None]:
+    """TASK-042.26 (Philippe 2026-12-02 : « on ne peut plus se fier au numéro de facture de Zoho parce que je suis
+    rendu à facturer que dans ERPCRM » ; « dans les dépôts de carte de crédit on voit le nom de la compagnie ») :
+    les n° de facture du recu viennent de Zoho et ne suivent plus ceux d'ERPCRM (INV-112295 de Zoho = MRST,
+    INV-112295 d'ERPCRM = Oxygene). Ils ne servent que s'ils sont tous des factures du client du recu ; sinon le
+    client du recu (nom ou courriel) et le montant choisissent les factures (regle de la periode)."""
+    from app.models.invoice import Invoice
+    from app.core.company_tree import family_ids
+    ids = await receipt_client_ids(db, r, text)
     if len(ids) != 1:
-        return [], ("Reçu sans n° de facture : client introuvable" if not ids else "Reçu sans n° de facture : plusieurs clients possibles")
+        return [], ("Client du reçu introuvable (nom ou courriel) ; le n° de facture de Zoho ne suffit plus" if not ids
+                    else "Plusieurs clients possibles pour le nom ou le courriel du reçu")
+    fam = set(await family_ids(db, next(iter(ids))))
+    owners = dict((await db.execute(select(Invoice.number, Invoice.company_id).where(Invoice.number.in_(nums)))).all())
+    if all(owners.get(n) in fam for n in nums):
+        return nums, None
+    return await guess_invoices(db, r, text, ids, prefix=f"N° de facture de Zoho {', '.join(nums)} pas à ce client dans ERPCRM")
+
+
+async def _linked_by_client(db, r, text: str):
+    """(depot, facture) : le seul depot ELAVON du montant exact du recu, 0 a 5 jours apres, deja associe au client du
+    recu (sa famille). Le n° de facture de Zoho ne compte pas (TASK-042.26) ; None sinon."""
+    from app.models.bank_account import BankTransaction
+    from app.models.client_payment import ClientPayment, PaymentAllocation
+    from app.core.company_tree import family_ids
+    if not r.amount or not r.paid_at:
+        return None
+    ids = await receipt_client_ids(db, r, text)
+    if len(ids) != 1:
+        return None
+    fam = set(await family_ids(db, next(iter(ids))))
+    rows = (await db.execute(select(BankTransaction, ClientPayment.id).join(ClientPayment, ClientPayment.id == BankTransaction.client_payment_id)
+                             .where(BankTransaction.status == "matched", BankTransaction.amount == r.amount,
+                                    BankTransaction.posted_date >= r.paid_at, BankTransaction.posted_date <= r.paid_at + timedelta(days=5),
+                                    ClientPayment.company_id.in_(fam)))).all()
+    rows = [(t, pid) for t, pid in rows if "elavon" in f"{t.description} {t.payee or ''}".lower()]
+    if len(rows) != 1:
+        return None
+    t, pid = rows[0]
+    inv = (await db.execute(select(PaymentAllocation.invoice_id).where(PaymentAllocation.payment_id == pid)
+                            .order_by(PaymentAllocation.created_at))).scalars().first()
+    return t, inv
+
+
+async def guess_invoices(db, r, text: str, ids: set | None = None,
+                         prefix: str = "Reçu sans n° de facture") -> tuple[list[str], str | None]:
+    """Recu sans n° de facture (Philippe 2026-10-22 : « s'il n'y a pas de # de facture on cherche une ou une
+    association de factures ») : le client par son nom exact ou par le courriel du recu (un seul), puis la seule
+    facon exacte de payer le montant avec ses plus vieilles factures ouvertes (meme regle que les depots)."""
+    if ids is None:
+        ids = await receipt_client_ids(db, r, text)
+    if len(ids) != 1:
+        return [], (f"{prefix} : client introuvable" if not ids else f"{prefix} : plusieurs clients possibles")
     # TASK-042.21/042.22 (2026-11-13) : le recu dit qui a paye et combien ; la regle normale (periode) choisit les factures
     from types import SimpleNamespace
     from app.core.bank_matching import period_plan
     cid = next(iter(ids))
     plan = await period_plan(db, SimpleNamespace(amount=Decimal(r.amount), posted_date=r.paid_at, company_id=cid), cid)
     if plan is None:
-        return [], "Reçu sans n° de facture : plusieurs combinaisons de factures font ce montant"
+        return [], f"{prefix} : plusieurs combinaisons de factures font ce montant"
     if plan["credit"] > 0 or not plan["allocations"]:
-        return [], "Reçu sans n° de facture : le montant ne couvre pas de factures ouvertes au complet (surplus)"
+        return [], f"{prefix} : le montant ne couvre pas de factures ouvertes au complet (surplus)"
     return [a["number"] for a in plan["allocations"]], None
 
 
@@ -224,10 +274,18 @@ async def match(db) -> int:
                                 .where(CardReceipt.status.in_(("parsed", "a_verifier")), CardReceipt.amount > 0))).all()
     nums = {r.id: invoice_numbers(m.body_text or m.body_html or "", r.invoice_number) for r, m in pending}
     for r, m in pending:
-        if not nums[r.id]:
-            nums[r.id], why = await guess_invoices(db, r, m.body_text or m.body_html or "")
-            if why:
-                r.status, r.note = "a_verifier", why
+        body = m.body_text or m.body_html or ""
+        t = await _linked_by_client(db, r, body)
+        if t:       # TASK-042.26 : le depot de ce montant est deja associe a ce client (a la main ou par la regle)
+            r.status, r.note, r.bank_transaction_id, r.invoice_id = "linked", None, t[0].id, t[1]
+            nums[r.id] = []
+            continue
+        if nums[r.id]:
+            nums[r.id], why = await checked_numbers(db, r, body, nums[r.id])
+        else:
+            nums[r.id], why = await guess_invoices(db, r, body)
+        if why:
+            r.status, r.note = "a_verifier", why
     recs = [r for r, _ in pending if nums[r.id]]
     if not recs:
         return 0
@@ -278,7 +336,7 @@ async def match(db) -> int:
         for r in c:
             r.status, r.note = status, note
             r.bank_transaction_id = t.id
-            inv = (await db.execute(select(Invoice.id).where(Invoice.number == r.invoice_number))).scalar_one_or_none()
+            inv = (await db.execute(select(Invoice.id).where(Invoice.number == nums[r.id][0]))).scalar_one_or_none()   # TASK-042.26
             r.invoice_id = inv
         if status in ("matched", "linked"):
             n += 1

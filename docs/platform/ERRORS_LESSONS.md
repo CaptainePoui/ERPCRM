@@ -1651,3 +1651,19 @@ Document canonique — `docs/platform/`, dépôt ERPCRM. Erreurs significatives 
 **Pourquoi c'était difficile à voir** : l'ordre varie d'un processus à l'autre ; le même ticket passait dans un essai à part et plantait dans le serveur ; redémarrer ne réglait rien.
 
 **Leçon** : quand une même table (ici `contacts`) est chargée par plusieurs `selectinload`, chaque chemin doit charger les mêmes relations que celles lues plus loin, ou la lecture doit passer par un seul chemin. Pour un bug « ça passe ici, ça plante là », comparer le chemin exact (même session, même ordre) et chercher les objets atteints par plusieurs chemins.
+
+---
+
+## TASK-042.26 — Essai « annulé à la fin » qui a enregistré deux associations bancaires (2026-12-02)
+
+**Date** : 2026-12-02
+
+**On croyait** : qu'appeler `card_receipts.match(db)` dans une session puis faire `db.rollback()` était un essai à blanc.
+
+**Preuve** : dépôts Elavon 211,09 $ (MRST) et 193,67 $ (KIKO) « matched » à 10:15:30 UTC, encaissements `bank_import` créés à la même seconde, après le « ROLLBACK » affiché par le script.
+
+**Cause réelle** : `_settle()` appelle `bank.match_transaction()` / `bank.create_split()`, qui font eux-mêmes `await db.commit()` (endpoint réutilisé comme fonction). Un rollback à la fin n'annule rien de ce qui a déjà été validé.
+
+**Correction** : résultat vérifié identique à ce que la lecture automatique aurait fait seule (client du reçu + règle de la période : MRST → INV-112270, KIKO → INV-112298) ; gardé, signalé à Philippe.
+
+**Leçon (à ne pas refaire)** : avant un essai « annulé », chercher `commit` dans toute la chaîne appelée (`grep -n "db.commit" endpoints/bank.py`) ; tout ce qui passe par `match_transaction`/`create_split` écrit pour de vrai. Tester les fonctions en lecture seule une par une (ex. `checked_numbers`, `_linked_by_client`), jamais `match()` complet.
