@@ -180,7 +180,7 @@ function CompanySpecialties({ companyId, onOpenContacts }) {
   return (
     <div className="ifield-full">
       <div className="ifield-label">Spécialités de ses contacts</div>
-      {rows.length === 0 ? <span style={{ color: 'var(--c-faint)', fontSize: 13 }}>Aucune (elles viennent des spécialisations de ses contacts)</span> : (
+      {rows.length === 0 ? <span style={{ color: 'var(--c-faint)', fontSize: 13 }}>Aucune (elles viennent des pastilles contact de ses contacts)</span> : (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
           {rows.map(s => (
             <span key={s.id} onClick={onOpenContacts} title={s.contacts.map(c => c.name).join(', ')}
@@ -486,6 +486,7 @@ function StatementModal({ companyId, onClose }) {
           <input value={to} onChange={e => setTo(e.target.value)} placeholder="courriel de facturation du client" style={{ width: '100%' }} />
         </div>
         {msg && <div style={{ fontSize: 13, marginTop: 6, color: msg.startsWith('Envoyé') ? 'var(--c-on-green)' : '#DC2626' }}>{msg}</div>}
+        <StatementOpens companyId={companyId} />
         <div className="modal-actions">
           <button className="btn-secondary" onClick={onClose}>Fermer</button>
           <button className="btn-secondary" onClick={preview} disabled={!data}>Voir le PDF</button>
@@ -494,6 +495,15 @@ function StatementModal({ companyId, onClose }) {
       </div>
     </div>
   )
+}
+
+// États de compte envoyés : ouverts par le client ? (pixel invisible, 2026-12-04)
+function StatementOpens({ companyId }) {
+  const [opens, setOpens] = useState(null)
+  useEffect(() => { api.get(`/v1/track/statement/${companyId}/opens`).then(r => setOpens(r.data)).catch(() => {}) }, [companyId])
+  if (!opens || !opens.length) return null
+  return <div style={{ fontSize: 12, marginTop: 6, color: '#059669' }} title={opens.map(o => new Date(o.opened_at).toLocaleString('fr-CA')).join('\n')}>
+    👁 États de compte ouverts {opens.length} fois · dernière fois le {new Date(opens[0].opened_at).toLocaleString('fr-CA')}</div>
 }
 
 function TransactionsTab({ companyId, companyName, filter, setFilter, onOpenInvoice, onOpenPayment }) {
@@ -645,7 +655,7 @@ export default function CompanyDetail({ isNew }) {
   const [tab, setTabState] = useState(initialTab)
   function setTab(i) {
     setTabState(i)
-    setSearchParams(prev => { const next = new URLSearchParams(prev); next.set('tab', TAB_SLUGS[i]); next.delete('facture'); return next }, { replace: true })
+    setSearchParams(prev => { const next = new URLSearchParams(prev); next.set('tab', TAB_SLUGS[i]); next.delete('facture'); next.delete('sub'); return next }, { replace: true })   // sous-onglet propre à chaque onglet
   }
   // TASK-002.13 : onglets selon les pastilles (+ ceux qui ont des données), calculés par le serveur ; tous en attendant
   const [tabInfo, setTabInfo] = useState(null)

@@ -16,6 +16,7 @@ class PortalUser(Base):
     contact_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("contacts.id", ondelete="CASCADE"), nullable=False)
     company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False)
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
+    has_password: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")   # TASK-017.3 : sinon connexion par code
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # Delegated permissions (bitfield-style booleans)
     can_view_invoices: Mapped[bool] = mapped_column(Boolean, default=True)

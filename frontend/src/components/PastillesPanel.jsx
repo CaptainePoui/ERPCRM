@@ -147,7 +147,7 @@ export default function PastillesPanel() {
   return (
     <div>
       <div className="adm-panel-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-        <span className="adm-count">Pastilles des compagnies et des contacts</span>
+        <span className="adm-count">Pastilles entreprise</span>
         {editing === null && <button className="btn-primary" onClick={() => start(null)}>+ Nouvelle pastille</button>}
       </div>
       <p style={{ color: 'var(--c-muted)', fontSize: 13, margin: '8px 0 16px' }}>

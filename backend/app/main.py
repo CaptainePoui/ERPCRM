@@ -113,9 +113,15 @@ app.include_router(tickets.router, prefix="/api/v1/tickets", tags=["tickets"])
 app.include_router(zeko_drops_router.router, prefix="/api/v1/zeko/drops", tags=["zeko"])   # TASK-006.9
 app.include_router(zeko_router.router, prefix="/api/v1/zeko", tags=["zeko"])
 app.include_router(zeko_public_router.router, prefix="/api/v1/public/zeko", tags=["zeko"])   # TASK-026.9, sans connexion
+from app.api.v1.endpoints import devis_public as devis_public_router
+from app.api.v1.endpoints import security as security_router
+app.include_router(security_router.router, prefix="/api/v1/security", tags=["security"])   # TASK-017.2 (Administration)
+app.include_router(devis_public_router.router, prefix="/api/v1/public/devis", tags=["devis"])   # TASK-005.40, sans connexion
 app.include_router(maintenance.router, prefix="/api/v1/maintenance", tags=["maintenance"])
 app.include_router(equipment.router, prefix="/api/v1/equipment", tags=["equipment"])
 app.include_router(telephony.router, prefix="/api/v1/telephony", tags=["telephony"])
+from app.api.v1.endpoints import telephony_builder  # TASK-063 : constructeur (brouillon, verrou, Appliquer)
+app.include_router(telephony_builder.router, prefix="/api/v1/telephony", tags=["telephony"])
 app.include_router(purchase_orders.router, prefix="/api/v1/purchase-orders", tags=["purchase-orders"])
 app.include_router(admin.router, prefix="/api/v1/admin", tags=["admin"])
 app.include_router(portal.router, prefix="/api/v1/portal", tags=["portal"])

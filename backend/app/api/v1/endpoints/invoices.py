@@ -477,23 +477,39 @@ class SendInvoicePayload(BaseModel):
 
 async def email_invoice(db: AsyncSession, inv: Invoice, to_email: str) -> None:
     """Envoie la facture par courriel et la marque transmise (brouillon -> envoyée). Partagé par le bouton « Envoyer » et
-    la fermeture d'un ticket avec « ✓ Fermer » (TASK-006.48). Ne fait pas le commit. Courriel pas parti -> RuntimeError."""
-    ok = await send_invoice_email(
-        to_email=to_email,
-        invoice_id=str(inv.id),
-        invoice_number=inv.number,
-        company_name=inv.company.name,
-        due_date=inv.due_date.strftime('%Y-%m-%d'),
-        lines=[{"description": l.description, "qty": l.qty, "unit_price": l.unit_price, "line_total": l.line_total}
-               for l in sorted(inv.lines, key=lambda l: l.sort_order or 0)],
-        total=inv.total,
-    )
+    la fermeture d'un ticket avec « ✓ Fermer » (TASK-006.48). Ne fait pas le commit. Courriel pas parti -> RuntimeError.
+    TASK-005.36 (2026-12-04) : la facture elle-meme (PDF, deja « envoyée » et non « brouillon ») est jointe au courriel."""
+    was_draft = inv.status == "brouillon"
+    if was_draft:
+        inv.status = "envoyee"                 # le PDF joint montre l'etat que recoit le client
+    try:
+        try:
+            _inv, pdf_bytes = await _invoice_pdf_bytes(inv.id, db)
+            pdf = (pdf_bytes, f"facture-{inv.number}.pdf")
+        except Exception:                      # PDF impossible : le courriel part quand meme, sans piece jointe
+            pdf = None
+        ok = await send_invoice_email(
+            to_email=to_email,
+            invoice_id=str(inv.id),
+            invoice_number=inv.number,
+            company_name=inv.company.name,
+            due_date=inv.due_date.strftime('%Y-%m-%d'),
+            lines=[{"description": l.description, "qty": l.qty, "unit_price": l.unit_price, "line_total": l.line_total}
+                   for l in sorted(inv.lines, key=lambda l: l.sort_order or 0)],
+            total=inv.total,
+            pdf=pdf,
+        )
+    except Exception:
+        if was_draft:
+            inv.status = "brouillon"
+        raise
     if ok is False:
+        if was_draft:
+            inv.status = "brouillon"
         raise RuntimeError("Le courriel de la facture n'a pas pu partir")
     inv.transmission_status = "courriel"
     inv.transmitted_at, inv.transmitted_to = datetime.now(timezone.utc), to_email[:500]   # TASK-005.32
-    if inv.status == "brouillon":
-        inv.status = "envoyee"
+    if was_draft:
         await db.flush()
         from app.core.client_credit import on_issued
         await on_issued(db, inv)     # TASK-005.13 / 042.2 : l'echange (troc), puis le credit du client, paient la facture emise

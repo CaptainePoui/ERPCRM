@@ -8,10 +8,10 @@ import uuid
 
 from sqlalchemy import exists, select
 
-ALWAYS = ["general"]
+ALWAYS = ["general", "portail"]     # TASK-017.3 : Portail client toujours là (activer = courriel ou cellulaire)
 OPTIONAL = {"telephonie": "Téléphonie", "courriels": "Courriels", "textos": "Textos", "provisionnement": "Provisionnement",
             "conversations": "Conversations"}
-ORDER = ["general", "telephonie", "courriels", "textos", "provisionnement", "conversations"]     # ordre de ContactDetail.jsx CONTACT_TABS
+ORDER = ["general", "telephonie", "courriels", "textos", "portail", "provisionnement", "conversations"]     # ordre de ContactDetail.jsx CONTACT_TABS
 # Philippe 2026-11-04 : « pourquoi Yoann a provisioning, il doit apparaître quand tu es hébergé (nouvelle pastille) » ->
 # Provisionnement seulement si le contact a un poste, ou si une pastille (la sienne, ou celle d'une de ses compagnies,
 # p. ex. « Hébergé ») l'apporte ; jamais par défaut.

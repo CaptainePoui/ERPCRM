@@ -50,6 +50,7 @@ class DIDOut(BaseModel):
     after_message_destination: str | None
     site_id: uuid.UUID | None
     schedule_id: uuid.UUID | None
+    sipv_tenant_did_id: uuid.UUID | None = None   # TASK-063 : « Ouvrir le plan » ouvre le plan de CE numéro
     model_config = {"from_attributes": True}
 
 class DIDCreate(BaseModel):
@@ -113,7 +114,7 @@ def _build_did(d: DID) -> DIDOut:
         destination=d.destination,
         after_message_destination_type=d.after_message_destination_type,
         after_message_destination=d.after_message_destination,
-        site_id=d.site_id, schedule_id=d.schedule_id,
+        site_id=d.site_id, schedule_id=d.schedule_id, sipv_tenant_did_id=d.sipv_tenant_did_id,
     )
 
 def _build_ext(e: Extension) -> ExtOut:
@@ -344,9 +345,7 @@ async def delete_prompt(prompt_id: uuid.UUID, _: User = Depends(get_current_user
     try:
         await sipv_client.delete_prompt(str(prompt_id))
     except httpx.HTTPStatusError as e:
-        if e.response.status_code == 400:
-            raise HTTPException(status_code=400, detail=e.response.json().get("detail", "Phrase encore utilisée"))
-        raise HTTPException(status_code=502, detail="SIPV injoignable")
+        raise sipv_client.refused(e) or HTTPException(status_code=502, detail="SIPV injoignable")
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="SIPV injoignable")
 
@@ -471,7 +470,7 @@ async def delete_schedule(sched_id: uuid.UUID, _: User = Depends(get_current_use
     try:
         await sipv_client.delete_schedule(str(sched_id))
     except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"SIPV injoignable : {e}")
+        raise sipv_client.refused(e) or HTTPException(status_code=502, detail=f"SIPV injoignable : {e}")
 
 
 @router.post("/schedules/{sched_id}/rules", status_code=status.HTTP_201_CREATED)
@@ -934,3 +933,43 @@ async def wallpaper_image(wallpaper_id: uuid.UUID, original: bool = False, _: Us
     if code != 200:
         raise HTTPException(status_code=code, detail="Image introuvable")
     return Response(content=body, media_type=ctype, headers={"Cache-Control": "no-cache"})
+
+
+# ── Carte des appels : moteur de configuration (TASK-063, étape 4 ; calcul et règles dans SIPV, TASK-S065) ──
+def _flow_error(e: httpx.HTTPError) -> HTTPException:
+    return sipv_client.refused(e) or HTTPException(status_code=502, detail="SIPV injoignable")
+
+
+@router.get("/company/{company_id}/flows")
+async def company_flows(company_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    tenant_id = await _company_tenant_id_required(company_id, db)
+    try:
+        return await sipv_client.get_flow_roots(tenant_id)
+    except httpx.HTTPError as e:
+        raise _flow_error(e)
+
+
+@router.get("/company/{company_id}/flows/did/{did_id}")
+async def company_did_flow(company_id: uuid.UUID, did_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    tenant_id = await _company_tenant_id_required(company_id, db)
+    try:
+        return await sipv_client.get_did_flow(str(did_id), tenant_id)
+    except httpx.HTTPError as e:
+        raise _flow_error(e)
+
+
+@router.get("/company/{company_id}/usages/{kind}/{resource_id}")
+async def company_usages(company_id: uuid.UUID, kind: str, resource_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    tenant_id = await _company_tenant_id_required(company_id, db)
+    try:
+        return await sipv_client.get_usages(kind, str(resource_id), tenant_id)
+    except httpx.HTTPError as e:
+        raise _flow_error(e)
+
+
+@router.get("/flows/catalog")
+async def flow_catalog(_: User = Depends(get_current_user)):
+    try:
+        return await sipv_client.get_flow_catalog()
+    except httpx.HTTPError as e:
+        raise _flow_error(e)

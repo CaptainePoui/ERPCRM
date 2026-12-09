@@ -3,6 +3,7 @@ import api from '../services/api'
 import './Portal.css'
 import { parseDay } from '../utils/date'
 import { askConfirm } from '../components/Dialog'
+import DocumentView from '../components/DocumentView'
 
 const PORTAL_KEY = 'portal_session'
 
@@ -12,6 +13,11 @@ function getSession() {
 
 export default function Portal() {
   const [session, setSession] = useState(() => getSession())
+  // TASK-017.2 : le n° du devis / de la facture dans un courriel mène ici (?devis=… / ?facture=…), après la connexion au besoin
+  const [focus] = useState(() => {
+    const q = new URLSearchParams(window.location.search)
+    return q.get('devis') ? { tab: 'devis', id: q.get('devis') } : q.get('facture') ? { tab: 'invoices', id: q.get('facture') } : null
+  })
 
   function handleLogin(sess) {
     localStorage.setItem(PORTAL_KEY, JSON.stringify(sess))
@@ -27,12 +33,13 @@ export default function Portal() {
   }
 
   if (!session) return <PortalLogin onLogin={handleLogin} />
-  return <PortalDashboard session={session} onLogout={handleLogout} />
+  return <PortalDashboard session={session} onLogout={handleLogout} focus={focus}
+    onPerms={perms => setSession(s => { const n = { ...s, permissions: perms }; localStorage.setItem(PORTAL_KEY, JSON.stringify(n)); return n })} />
 }
 
 // ── InvoicesTab ──────────────────────────────────────────────────────────────
 
-function InvoicesTab({ invoices, onRefresh, fmt, fmtDate }) {
+function InvoicesTab({ invoices, onRefresh, fmt, fmtDate, highlight }) {
   const [selected, setSelected] = useState({})  // { invoice_id: amount }
   const [paymentRequests, setPaymentRequests] = useState(null)
   const [methods, setMethods] = useState([])
@@ -98,6 +105,7 @@ function InvoicesTab({ invoices, onRefresh, fmt, fmtDate }) {
   }
 
   function downloadPdf(invId, invNumber) {
+    track('facture_pdf', invId, invNumber)     // TASK-017.3
     const token = localStorage.getItem('portal_token')
     const a = document.createElement('a')
     a.href = `/api/v1/portal/invoices/${invId}/pdf`
@@ -154,7 +162,8 @@ function InvoicesTab({ invoices, onRefresh, fmt, fmtDate }) {
             const isSelectable = inv.balance > 0.01
             const isSelected = !!selected[inv.id]
             return (
-              <tr key={inv.id} style={{ opacity: isSelectable ? 1 : 0.6 }}>
+              <tr key={inv.id} ref={el => { if (el && highlight === inv.id) el.scrollIntoView({ block: 'center' }) }}
+                style={{ opacity: isSelectable ? 1 : 0.6, ...(highlight === inv.id ? { background: '#FEF9C3', outline: '2px solid #EAB308' } : {}) }}>
                 <td>
                   {isSelectable && (
                     <input type="checkbox" checked={isSelected} onChange={() => toggleInvoice(inv)}
@@ -265,16 +274,42 @@ function InvoicesTab({ invoices, onRefresh, fmt, fmtDate }) {
 
 // ── Login ─────────────────────────────────────────────────────────────────────
 
+// TASK-017.2 (Philippe, 2026-12-04) : connexion par code de 6 chiffres reçu par courriel ou texto, aucun mot de passe à
+// retenir ; « Se connecter avec un mot de passe » reste offert pour les accès qui en ont un.
 function PortalLogin({ onLogin }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [code, setCode] = useState('')
+  const [step, setStep] = useState('email')          // email | code | password
+  const [info, setInfo] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
-  async function submit(e) {
+  async function askCode(channel) {
+    if (!email.trim()) { setError('Entrez votre courriel ou votre cellulaire'); return }
+    setError(''); setInfo(''); setLoading(true)
+    try {
+      const r = await api.post('/v1/portal/login/code', { email: email.trim(), channel })
+      setInfo(r.data.message); setCode(''); setStep('code')
+    } catch (err) {
+      setError(err.response?.data?.detail || 'Le code n\'a pas pu être envoyé')
+    } finally { setLoading(false) }
+  }
+
+  async function verify(e) {
     e.preventDefault()
-    setError('')
-    setLoading(true)
+    setError(''); setLoading(true)
+    try {
+      const r = await api.post('/v1/portal/login/verify', { email: email.trim(), code })
+      onLogin(r.data)
+    } catch (err) {
+      setError(err.response?.data?.detail || 'Code invalide')
+    } finally { setLoading(false) }
+  }
+
+  async function submitPassword(e) {
+    e.preventDefault()
+    setError(''); setLoading(true)
     try {
       const r = await api.post('/v1/portal/login', { email, password })
       onLogin(r.data)
@@ -283,17 +318,40 @@ function PortalLogin({ onLogin }) {
     } finally { setLoading(false) }
   }
 
+  const link = { background: 'none', border: 'none', color: 'var(--brand, #1d4ed8)', cursor: 'pointer', fontSize: 13, padding: 0, marginTop: 14 }
   return (
     <div className="portal-login-wrap">
       <div className="portal-login-card">
         <div className="portal-logo">Simple IP</div>
         <h2 className="portal-login-title">Portail client</h2>
-        <form onSubmit={submit}>
-          {error && <div className="portal-error">{error}</div>}
-          <div className="form-group"><label>Courriel</label><input type="email" value={email} onChange={e => setEmail(e.target.value)} autoFocus required /></div>
-          <div className="form-group"><label>Mot de passe</label><input type="password" value={password} onChange={e => setPassword(e.target.value)} required /></div>
-          <button type="submit" className="portal-login-btn" disabled={loading}>{loading ? 'Connexion...' : 'Se connecter'}</button>
-        </form>
+        {error && <div className="portal-error">{error}</div>}
+        {step === 'email' && (
+          <form onSubmit={e => { e.preventDefault(); askCode('email') }}>
+            <div className="form-group"><label>Courriel ou cellulaire</label><input type="text" inputMode="email" autoComplete="username" value={email} onChange={e => setEmail(e.target.value)} autoFocus required /></div>
+            <button type="submit" className="portal-login-btn" disabled={loading}>{loading ? '…' : email.includes('@') || !email ? '📧 Envoyez-moi un code par courriel' : '📱 Envoyez-moi un code par texto'}</button>
+            {email.includes('@') && <button type="button" className="portal-login-btn" disabled={loading} onClick={() => askCode('sms')}
+              style={{ marginTop: 8, background: 'transparent', color: 'var(--brand, #1d4ed8)', border: '1px solid currentColor' }}>📱 Envoyez-moi plutôt un code par texto</button>}
+            <button type="button" style={link} onClick={() => { setError(''); setStep('password') }}>Se connecter avec un mot de passe</button>
+          </form>
+        )}
+        {step === 'code' && (
+          <form onSubmit={verify}>
+            {info && <div style={{ fontSize: 14, marginBottom: 12, color: 'var(--c-muted, #475569)' }}>{info}</div>}
+            <div className="form-group"><label>Code à 6 chiffres</label>
+              <input inputMode="numeric" autoComplete="one-time-code" maxLength={7} value={code} onChange={e => setCode(e.target.value)} autoFocus required
+                style={{ fontSize: 22, letterSpacing: 6, textAlign: 'center' }} /></div>
+            <button type="submit" className="portal-login-btn" disabled={loading || code.replace(/\D/g, '').length !== 6}>{loading ? '…' : 'Se connecter'}</button>
+            <button type="button" style={link} onClick={() => { setError(''); setInfo(''); setStep('email') }}>← Demander un autre code</button>
+          </form>
+        )}
+        {step === 'password' && (
+          <form onSubmit={submitPassword}>
+            <div className="form-group"><label>Courriel</label><input type="email" value={email} onChange={e => setEmail(e.target.value)} autoFocus required /></div>
+            <div className="form-group"><label>Mot de passe</label><input type="password" value={password} onChange={e => setPassword(e.target.value)} required /></div>
+            <button type="submit" className="portal-login-btn" disabled={loading}>{loading ? 'Connexion...' : 'Se connecter'}</button>
+            <button type="button" style={link} onClick={() => { setError(''); setStep('email') }}>← Recevoir un code à la place</button>
+          </form>
+        )}
       </div>
     </div>
   )
@@ -326,6 +384,11 @@ const portalApi = {
     const token = localStorage.getItem('portal_token')
     return api.post(path, formData, { headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'multipart/form-data' } })
   },
+}
+
+// TASK-017.3 : journal de ce que le client regarde (jamais bloquant)
+function track(what, object_id, label) {
+  portalApi.post('/v1/portal/track', { what, object_id: object_id || null, label: label || null }).catch(() => {})
 }
 
 const TABS_MAP = {
@@ -421,20 +484,29 @@ function AccessLocksTab() {
   )
 }
 
-function PortalDashboard({ session, onLogout }) {
+function PortalDashboard({ session, onLogout, focus, onPerms }) {
   const perms = session.permissions || {}
-  const tabs = Object.entries(TABS_MAP).filter(([key]) => perms[key]).map(([, v]) => v)
+  const tabs = Object.entries(TABS_MAP).filter(([key]) => perms[key] || (key === 'can_view_tickets' && perms.can_create_tickets)).map(([, v]) => v)   // TASK-017.4 : créer = voir ses tickets
+  if (perms.can_view_devis) tabs.splice(1, 0, { label: 'Devis', key: 'devis' })     // TASK-017.2
   if (TELEPHONY_MANAGER_PERMS.some(k => perms[k])) {
     tabs.push({ label: 'Gestion téléphonique', key: 'telephony' })
   }
   if (perms.can_unlock_access) tabs.push({ label: 'Accès bloqués', key: 'access' })   // TASK-001.2
-  const [tab, setTab] = useState(tabs[0]?.key || '')
+  const [tab, setTab] = useState(() => (focus && tabs.some(t => t.key === focus.tab)) ? focus.tab : (tabs[0]?.key || ''))
+  useEffect(() => { if (tab) track(tab) }, [tab])     // TASK-017.3
+  // permissions relues (ex. l'onglet Devis, ajouté après la connexion)
+  useEffect(() => {
+    portalApi.get('/v1/portal/me').then(r => {
+      onPerms(r.data.permissions)
+      if (focus && focus.tab === 'devis' && r.data.permissions.can_view_devis) setTab('devis')
+    }).catch(() => {})
+  }, [])   // eslint-disable-line react-hooks/exhaustive-deps
   const [data, setData] = useState({})
   const [loading, setLoading] = useState(false)
   const [showNewTicket, setShowNewTicket] = useState(false)
 
   useEffect(() => {
-    if (!tab || tab === 'telephony' || tab === 'access') return // ces onglets gèrent leurs propres lectures
+    if (!tab || tab === 'telephony' || tab === 'access' || tab === 'devis') return // ces onglets gèrent leurs propres lectures
     setLoading(true)
     portalApi.get(`/v1/portal/${tab}`)
       .then(r => setData(p => ({ ...p, [tab]: r.data })))
@@ -477,8 +549,11 @@ function PortalDashboard({ session, onLogout }) {
             }}
             fmt={fmt}
             fmtDate={fmtDate}
+            highlight={focus?.tab === 'invoices' ? focus.id : null}
           />
         )}
+
+        {tab === 'devis' && <DevisTab fmt={fmt} fmtDate={fmtDate} openId={focus?.tab === 'devis' ? focus.id : null} />}
 
         {!loading && tab === 'tickets' && (
           <div>
@@ -1442,6 +1517,98 @@ function NewTicketModal({ onClose, onCreated }) {
           <button className="btn-secondary" onClick={onClose}>Annuler</button>
           <button className="btn-primary" onClick={save} disabled={saving || !title.trim()}>{saving ? '...' : 'Envoyer'}</button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+
+// TASK-017.2 : devis de la compagnie (contacts dont la spécialisation le permet) -- voir, accepter, refuser
+function DevisTab({ fmt, fmtDate, openId }) {
+  const [rows, setRows] = useState(null)
+  const [open, setOpen] = useState(openId)
+  const [doc, setDoc] = useState(null)
+  const [reason, setReason] = useState('')
+  const [refusing, setRefusing] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [busy, setBusy] = useState(false)
+  const load = () => portalApi.get('/v1/portal/devis').then(r => setRows(r.data)).catch(() => setRows([]))
+  useEffect(() => { load() }, [])
+  useEffect(() => {
+    setDoc(null); setRefusing(false); setReason(''); setMsg('')
+    if (open) portalApi.get(`/v1/portal/devis/${open}`).then(r => { setDoc(r.data); track('devis_doc', r.data.id, r.data.number) }).catch(e => setMsg(e.response?.data?.detail || 'Devis introuvable'))
+  }, [open])
+  async function answer(kind) {
+    setBusy(true); setMsg('')
+    try {
+      if (kind === 'accept') {
+        if (!await askConfirm(`Accepter le devis ${doc.number} (${fmt(doc.total)}) ? La facture vous sera envoyée par courriel.`)) return
+        const r = await portalApi.post(`/v1/portal/devis/${open}/accept`, {})
+        setMsg(`Merci ! Devis accepté. ${r.data.invoice_sent ? `La facture ${r.data.invoice_number} vous a été envoyée par courriel.` : `La facture ${r.data.invoice_number} vous sera envoyée sous peu.`}`)
+      } else {
+        await portalApi.post(`/v1/portal/devis/${open}/refuse`, { reason: reason.trim() || null })
+        setMsg('Votre réponse est enregistrée. Merci !')
+      }
+      load(); portalApi.get(`/v1/portal/devis/${open}`).then(r => setDoc(r.data))
+    } catch (e) { setMsg(e.response?.data?.detail || 'Erreur') } finally { setBusy(false) }
+  }
+  const STATUS = { envoye: 'À répondre', accepte: 'Accepté', refuse: 'Refusé', expire: 'Expiré' }
+  if (!rows) return <div className="portal-empty">Chargement…</div>
+  return (
+    <div>
+      {rows.length === 0 ? <div className="portal-empty">Aucun devis.</div> : (
+        <table className="portal-table">
+          <thead><tr><th>Devis</th><th>Date</th><th>Valide jusqu'au</th><th>Total</th><th>État</th></tr></thead>
+          <tbody>{rows.map(d => (
+            <tr key={d.id} onClick={() => setOpen(d.id)} style={{ cursor: 'pointer', ...(open === d.id ? { background: '#FEF9C3' } : {}) }}>
+              <td style={{ fontWeight: 600 }}>{d.number}</td><td>{fmtDate(d.issue_date)}</td><td>{fmtDate(d.valid_until)}</td>
+              <td>{fmt(d.total)}</td><td style={{ fontWeight: 600, color: d.can_answer ? '#B45309' : 'inherit' }}>{d.can_answer ? 'À répondre' : (STATUS[d.status] || d.status)}</td>
+            </tr>))}</tbody>
+        </table>
+      )}
+      {open && (
+        <div style={{ marginTop: 18 }}>
+          {msg && <div style={{ margin: '8px 0', fontSize: 14, fontWeight: 600 }}>{msg}</div>}
+          {doc && (
+            <>
+              {doc.closed ? <div style={{ fontSize: 14, color: '#475569', marginBottom: 10 }}>{doc.closed}</div> : (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap', marginBottom: 12 }}>
+                  <button className="btn-primary" disabled={busy} onClick={() => answer('accept')} style={{ background: '#059669', borderColor: '#059669' }}>✓ Accepter le devis</button>
+                  {!refusing ? <button className="btn-secondary" disabled={busy} onClick={() => setRefusing(true)}>✕ Refuser</button> : (
+                    <div style={{ flex: 1, minWidth: 260 }}>
+                      <textarea rows={2} value={reason} onChange={e => setReason(e.target.value)} placeholder="Pourquoi ? (facultatif)" style={{ width: '100%', boxSizing: 'border-box' }} />
+                      <button className="btn-secondary" disabled={busy} onClick={() => answer('refuse')} style={{ color: '#B91C1C', borderColor: '#B91C1C' }}>Confirmer le refus</button>
+                    </div>
+                  )}
+                </div>
+              )}
+              <DocumentView html={doc.html} />
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// TASK-017.2 : « Ce n'est pas vous ? Annuler la demande » (lien du courriel / texto du code)
+export function PortalCancel() {
+  const token = window.location.pathname.split('/').pop()
+  const [state, setState] = useState('ask')       // ask | done | error
+  async function cancel() {
+    try { await api.post(`/v1/portal/login/cancel/${token}`); setState('done') } catch { setState('error') }
+  }
+  return (
+    <div className="portal-login-wrap">
+      <div className="portal-login-card">
+        <div className="portal-logo">Simple IP</div>
+        {state === 'ask' && <>
+          <h2 className="portal-login-title">Code de connexion</h2>
+          <p style={{ fontSize: 14 }}>Vous n'avez pas demandé ce code de connexion au portail ? Annulez-le : il ne pourra plus servir et nous serons avertis.</p>
+          <button className="portal-login-btn" onClick={cancel}>Annuler la demande</button>
+        </>}
+        {state === 'done' && <p style={{ fontSize: 14 }}>C'est fait : le code est annulé et nous avons été avertis. Merci. Vous n'avez rien d'autre à faire.</p>}
+        {state === 'error' && <p style={{ fontSize: 14 }}>Ce lien ne fonctionne pas. S'il y a un problème, répondez à ce courriel ou appelez-nous.</p>}
       </div>
     </div>
   )

@@ -36,6 +36,14 @@ class Devis(Base):
     # Facture generee a partir de ce devis (une fois accepte), null tant que non converti
     invoice_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True)
 
+    # TASK-005.40 : reponse du client (bouton du courriel ou du portail) ; la cloche montre la reponse tant que le devis
+    # n'a pas ete ouvert (bell_seen_at)
+    responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    response_by: Mapped[str | None] = mapped_column(String(255))
+    response_ip: Mapped[str | None] = mapped_column(String(64))
+    refusal_reason: Mapped[str | None] = mapped_column(Text)
+    bell_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     company: Mapped["Company"] = relationship("Company")
@@ -49,7 +57,7 @@ class DevisLine(Base):
     devis_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("devis.id", ondelete="CASCADE"), nullable=False)
     catalogue_item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("catalogue_items.id", ondelete="SET NULL"))
 
-    description: Mapped[str] = mapped_column(String(500), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)          # TASK-005.38 : nom + description
     qty: Mapped[Decimal] = mapped_column(Numeric(12, 4), default=Decimal("1.0"))
     unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"))
     line_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"))

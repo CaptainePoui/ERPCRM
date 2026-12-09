@@ -308,8 +308,8 @@ async def delete_contact(contact_id: uuid.UUID, db: AsyncSession = Depends(get_d
             raise HTTPException(status_code=400, detail="Ce contact a un poste SIP encore actif dans SIPV — désactivez-le d'abord (décocher « Synchroniser avec SIPV »)")
         try:
             await sipv_client.delete_extension(ext["id"])
-        except httpx.HTTPError:
-            raise HTTPException(status_code=502, detail="SIPV injoignable — impossible de supprimer le poste")
+        except httpx.HTTPError as e:
+            raise sipv_client.refused(e) or HTTPException(status_code=502, detail="SIPV injoignable — impossible de supprimer le poste")
     # Supprime l'Entity (pas juste le Contact) -- Contact.id EST entities.id
     # (cle partagee), le cascade sur entities nettoie aussi statuses/
     # communication_channels/addresses de ce contact (voir app/models/entity.py).

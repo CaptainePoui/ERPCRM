@@ -25,8 +25,9 @@ log = logging.getLogger(__name__)
 
 CHANNEL = "erpcrm_changes"
 DEBOUNCE_S = 0.3
-SKIP = {"entity_logs", "alembic_version", "zeko_invocations", "backup_run_logs", "cdr_report_run_logs", "email_opens",
-        "telephony_locks"}
+# telephony_locks n'est plus ignoré (TASK-063 étape 3) : la carte des appels doit voir tout de suite qu'un technicien a pris
+# la main ; seuls les écrans qui écoutent cette table (la carte des appels) réagissent.
+SKIP = {"entity_logs", "alembic_version", "zeko_invocations", "backup_run_logs", "cdr_report_run_logs", "email_opens"}
 
 _pending: set[str] = set()
 _flush_task: asyncio.Task | None = None

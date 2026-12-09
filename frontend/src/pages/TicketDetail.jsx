@@ -9,7 +9,7 @@ import { AssistModal } from '../components/AssistTab'
 import './Tickets.css'
 import { parseDay } from '../utils/date'
 import HistoryButton from '../components/HistoryButton'
-import { askConfirm, showAlert } from '../components/Dialog'
+import { askChoice, askConfirm, showAlert } from '../components/Dialog'
 import { askNotificationPermission } from '../components/ticketReminder'
 import { ZekoText, streamZeko, zekoReducer, ZekoThinking, useEnterSends, isSendKey, EnterToggle, BUSY_RING } from '../components/ZekoChat'
 import ConversationsSection from '../components/ConversationsSection'
@@ -79,7 +79,7 @@ function parseDuration(txt) {
 
 const isClosed = t => ['ferme', 'facture'].includes(t?.status)
 
-const STOP_LABELS = { pause: 'pause', fermeture: 'fermeture du ticket', autre_ticket: 'pause au démarrage d’un autre ticket', attente_client: 'en attente du client', navigateur_ferme: 'aucun écran ouvert — pause à la dernière présence' }
+const STOP_LABELS = { pause: 'pause', fermeture: 'fermeture du ticket', autre_ticket: 'pause au démarrage d’un autre ticket', attente_client: 'en attente du client', navigateur_ferme: 'aucun écran ouvert — pause à la dernière présence', bascule_pr: 'bouton PR (le temps continue dans une nouvelle période)' }
 
 export default function TicketDetail() {
   const { id } = useParams()
@@ -186,6 +186,19 @@ export default function TicketDetail() {
   }
   async function pauseTimer() {
     applyTicket((await api.post(`/v1/tickets/${id}/timer/pause`)).data)
+  }
+
+  // Bouton PR — relations publiques (TASK-006.58, Philippe 2026-12-09) : questions du client, prévente… le chrono
+  // continue, mais ce temps n'est jamais facturé ; il est compté à part pour les statistiques.
+  async function togglePr() {
+    if (!ticket.pr_mode) {
+      const c = await askChoice('PR — relations publiques : à partir de maintenant, le temps du ticket compte comme PR (jamais facturé, compté à part pour les statistiques). Mettre aussi le temps déjà fait sur ce ticket en PR ?',
+        [['cancel', 'Annuler'], ['now', 'Non, à partir de maintenant'], ['all', 'Oui, tout le temps du ticket']])
+      if (c === 'cancel' || !c) return
+      applyTicket((await api.post(`/v1/tickets/${id}/pr`, { on: true, include_past: c === 'all' })).data)
+    } else {
+      applyTicket((await api.post(`/v1/tickets/${id}/pr`, { on: false })).data)
+    }
   }
 
   async function saveTime() {
@@ -519,7 +532,7 @@ export default function TicketDetail() {
         {zrBanner}
 
         {/* ── Le chrono du ticket : LE temps du ticket ── */}
-        <div style={{ background: '#1E293B', color: '#fff', padding: '10px 20px', borderRadius: 10, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', marginBottom: 10 }}>
+        <div style={{ background: ticket.pr_mode ? '#4C1D95' : '#1E293B', color: '#fff', padding: '10px 20px', borderRadius: 10, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', marginBottom: 10, transition: 'background .2s' }}>
           {editTime ? (
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <input autoFocus value={editTime.value} onChange={e => setEditTime(x => ({ ...x, value: e.target.value }))}
@@ -564,6 +577,12 @@ export default function TicketDetail() {
                 </span>)}
               {offers.length > 0 && <span style={{ color: '#86EFAC' }}>Offert : {fmtHM(ticket.offered_seconds)}</span>}
               {ticket.invoiced_seconds > 0 && <span style={{ color: '#94A3B8' }}>Déjà facturé : {fmtHM(ticket.invoiced_seconds)}</span>}
+              {ticket.pr_mode && <span style={{ fontWeight: 800, color: '#E9D5FF' }}>PR en cours — ce temps n'est pas facturé</span>}
+              {ticket.pr_seconds > 0 && <span style={{ color: '#D8B4FE' }} title="Relations publiques : questions du client, prévente (jamais facturé)">PR : {fmtHM(ticket.pr_seconds)}</span>}
+              {!closed && <button onClick={togglePr} title="PR — relations publiques : questions du client, prévente, informations sur les appareils (temps jamais facturé, compté pour les statistiques)"
+                style={{ ...btn, fontSize: 12, padding: '5px 12px', background: ticket.pr_mode ? '#A855F7' : 'transparent', border: '1px solid #C084FC', color: ticket.pr_mode ? '#fff' : '#D8B4FE', fontWeight: 800 }}>
+                {ticket.pr_mode ? 'PR ✓ (arrêter)' : 'PR'}
+              </button>}
               {!closed && <button onClick={() => setShowDonner(true)} style={{ ...btn, fontSize: 12, padding: '5px 12px', background: 'transparent', border: '1px solid #86EFAC', color: '#86EFAC' }}>🎁 Donner du temps</button>}
               <button onClick={() => setShowTimeLog(v => !v)} style={{ ...btn, fontSize: 12, padding: '5px 10px', background: 'transparent', border: '1px solid #475569', color: '#CBD5E1' }}>
                 Historique du temps
@@ -644,7 +663,7 @@ export default function TicketDetail() {
               <div key={x.id} style={{ display: 'flex', gap: 12, padding: '4px 0', borderBottom: '1px solid var(--c-surface-3)', alignItems: 'center' }}>
                 <span style={{ color: 'var(--c-muted)', minWidth: 130 }}>{fmtWhen(type === 'p' ? x.started_at : x.created_at)}</span>
                 {type === 'p'
-                  ? <span>Chrono {x.user_name ? `de ${x.user_name}` : ''} : {x.ended_at
+                  ? <span>{x.kind === 'pr' && <strong style={{ color: '#A855F7' }}>PR · </strong>}Chrono {x.user_name ? `de ${x.user_name}` : ''} : {x.ended_at
                       ? <>jusqu'à {new Date(x.ended_at).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' })} ({fmtHM((new Date(x.ended_at) - new Date(x.started_at)) / 1000)}, {STOP_LABELS[x.stop_source] || x.stop_source})</>
                       : <strong style={{ color: '#059669' }}>en cours</strong>}</span>
                   : x.kind === 'correction'

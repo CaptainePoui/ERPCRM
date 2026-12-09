@@ -3,7 +3,7 @@ import { NavLink, useNavigate, useLocation } from 'react-router-dom'
 import api from '../services/api'
 import {
   IconBuilding, IconUser, IconPackage, IconReceipt, IconTicket, IconFileText,
-  IconClipboard, IconUsers, IconCheck, IconCalendar, IconServer, IconSettings, IconRefresh, IconBank, IconFlag, IconCart, IconMail, IconSearch, IconSms, IconChart,
+  IconClipboard, IconUsers, IconCheck, IconCalendar, IconServer, IconShield, IconSettings, IconRefresh, IconBank, IconFlag, IconCart, IconMail, IconSearch, IconSms, IconChart,
 } from './Icons'
 import './Layout.css'
 import { playReminder, showNotification, fmtSince } from './ticketReminder'
@@ -61,6 +61,7 @@ const NAV = [
   { to: '/tasks',            label: 'Tâches',     Icon: IconCheck, sec: 'agenda' },
   { to: '/agenda',           label: 'Agenda',     Icon: IconCalendar, sec: 'agenda' },
   { to: '/reports',          label: 'Rapports',   Icon: IconChart, sec: 'rapports' },   // TASK-006.44
+  { to: '/securite',         label: 'Sécurité',   Icon: IconShield, sec: 'administration' },   // TASK-017.2
   { to: '/server',           label: 'Serveur',    Icon: IconServer, sec: 'serveur' },
   { to: '/admin',            label: 'Admin',      Icon: IconSettings, sec: 'administration' },
 ]

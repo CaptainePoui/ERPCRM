@@ -212,7 +212,7 @@ _INVOICE_TMPL = """\
 <body>
 <div class="wrap">
   <div class="header">
-    <h2>Facture #{{ invoice_number }}</h2>
+    <h2>Facture #{% if doc_url %}<a href="{{ doc_url }}" style="color:#fff">{{ invoice_number }}</a>{% else %}{{ invoice_number }}{% endif %}</h2>
     <div class="sub">{{ company_name }}</div>
   </div>
   <div class="body">
@@ -273,7 +273,7 @@ _DEVIS_TMPL = """\
 <body>
 <div class="wrap">
   <div class="header">
-    <h2>Devis #{{ devis_number }}</h2>
+    <h2>Devis #{% if doc_url %}<a href="{{ doc_url }}" style="color:#fff">{{ devis_number }}</a>{% else %}{{ devis_number }}{% endif %}</h2>
     <div class="sub">{{ company_name }}</div>
   </div>
   <div class="body">
@@ -298,6 +298,14 @@ _DEVIS_TMPL = """\
       <div class="lbl">Total</div>
       <div class="val">{{ '%.2f'|format(total) }} $</div>
     </div>
+    {% if response_url %}
+    <!-- TASK-005.40 : réponse en un clic (page de confirmation, lien signé pour cette adresse) -->
+    <table role="presentation" cellspacing="0" cellpadding="0" style="margin: 8px auto 14px;"><tr>
+      <td style="padding: 0 6px;"><a href="{{ response_url }}?choix=accepter" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;font-weight:bold;font-size:15px;padding:12px 26px;border-radius:6px;">✓ Accepter le devis</a></td>
+      <td style="padding: 0 6px;"><a href="{{ response_url }}?choix=refuser" style="display:inline-block;background:#ffffff;color:#b91c1c;text-decoration:none;font-weight:bold;font-size:15px;padding:11px 24px;border-radius:6px;border:1px solid #b91c1c;">✕ Refuser le devis</a></td>
+    </tr></table>
+    {% endif %}
+    <p style="font-size: 13px; color: #555; text-align: center; margin: 4px 0 0;">Répondez à ce courriel pour toute question ou pour mieux cibler le devis.</p>
   </div>
   <div class="footer">
     Merci de votre intérêt · Simple IP · support@simpleip.tel
@@ -675,8 +683,11 @@ async def send_invoice_email(
     due_date: str,
     lines: list[dict],
     total: float,
+    pdf: tuple[bytes, str] | None = None,
 ) -> bool:
+    from app.core.devis_flow import public_url
     ctx = dict(
+        doc_url=public_url(f"/portal?facture={invoice_id}"),     # TASK-017.2 : le n° mène à la facture au portail
         invoice_number=invoice_number,
         company_name=company_name,
         due_date=due_date,
@@ -685,7 +696,9 @@ async def send_invoice_email(
     )
     html = _render(_INVOICE_TMPL, ctx)
     subject = f"Facture #{invoice_number} — {company_name}"
-    return await _send(to_email, subject, html, tracking_entity_type="invoice", tracking_entity_id=invoice_id, function="invoices")
+    attachment = (pdf[1], pdf[0], "pdf") if pdf else None       # TASK-005.36 : la facture elle-meme jointe
+    return await _send(to_email, subject, html, tracking_entity_type="invoice", tracking_entity_id=invoice_id, function="invoices",
+                       attachment=attachment)
 
 
 async def send_devis_email(
@@ -696,17 +709,24 @@ async def send_devis_email(
     valid_until: str,
     lines: list[dict],
     total: float,
+    pdf: tuple[bytes, str] | None = None,
+    response_url: str | None = None,
 ) -> bool:
+    from app.core.devis_flow import public_url
     ctx = dict(
+        doc_url=public_url(f"/portal?devis={devis_id}"),         # TASK-017.2 : le n° mène au devis au portail
         devis_number=devis_number,
         company_name=company_name,
         valid_until=valid_until,
-        lines=lines,
+        lines=[{**l, "description": str(l["description"]).partition(" — ")[0]} for l in lines],   # nom de l'article (le PDF a le détail)
         total=total,
+        response_url=response_url,
     )
     html = _render(_DEVIS_TMPL, ctx)
     subject = f"Devis #{devis_number} — {company_name}"
-    return await _send(to_email, subject, html, tracking_entity_type="devis", tracking_entity_id=devis_id, function="devis")
+    attachment = (pdf[1], pdf[0], "pdf") if pdf else None       # TASK-005.36 : (contenu, nom) -> (nom, contenu, type)
+    return await _send(to_email, subject, html, tracking_entity_type="devis", tracking_entity_id=devis_id, function="devis",
+                       attachment=attachment)
 
 
 async def send_task_email(

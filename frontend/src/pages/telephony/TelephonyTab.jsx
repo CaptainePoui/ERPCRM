@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, Fragment } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import RebootButton from '../../components/RebootButton'
 import PushConfigButton from '../../components/PushConfigButton'
 import FactoryResetButton from '../../components/FactoryResetButton'
@@ -7,6 +7,7 @@ import api, { getToken } from '../../services/api'
 import Autocomplete from '../../components/Autocomplete'
 import QuickNewContact from '../../components/QuickNewContact'
 import ParkingLotsSection from './ParkingLotsSection'
+import CallFlowMap from './CallFlowMap'
 import CdrReportsSection from '../../components/CdrReportsSection'
 import ProvisioningTemplates from '../../components/ProvisioningTemplates'
 import { askConfirm, showAlert } from '../../components/Dialog'
@@ -61,7 +62,14 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
   const [schedules, setSchedules] = useState([])
   const [showNewSchedule, setShowNewSchedule] = useState(false)
   const [prompts, setPrompts] = useState([])
-  const [subTab, setSubTab] = useState(initialSubTab || 'numeros')
+  // Sous-onglet gardé dans l'adresse (?sub=…) : un F5 reste sur le même sous-onglet (Philippe, 2026-12-07)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const OLD_SUBTABS = { acheminement: 'postes', horaires: 'audio' }   // anciennes adresses (?sub=) encore valides
+  const [subTab, setSubTabState] = useState(() => { const v = searchParams.get('sub') || initialSubTab || 'numeros'; return OLD_SUBTABS[v] || v })
+  const setSubTab = key => {
+    setSubTabState(key)
+    setSearchParams(prev => { const next = new URLSearchParams(prev); next.set('sub', key); return next }, { replace: true })
+  }
 
   useEffect(() => {
     Promise.all([
@@ -161,9 +169,35 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
     if (!draggingDidId) return
     updateDidFields(draggingDidId, { destination_type, destination: destination || null })
   }
-  function leaveDidGroup() {
-    if (!draggingDidId) return
-    updateDidFields(draggingDidId, { destination_type: null, destination: null })
+  // Groupes de numéros (TASK-063, Philippe 2026-12-09) : de vrais groupes qui partagent UN plan des appels (avant :
+  // un « groupe » = la même destination recopiée sur chaque numéro). Entrer = prendre le plan du groupe (son plan est
+  // mis de côté) ; sortir = reprendre son plan d'avant, sinon une copie du plan du groupe — jamais « aucune destination ».
+  const [numberGroups, setNumberGroups] = useState([])
+  const [renameGroup, setRenameGroup] = useState(null)   // { id, name }
+  const loadNumberGroups = () => api.get(`/v1/telephony/company/${companyId}/number-groups`).then(r => setNumberGroups(r.data)).catch(() => setNumberGroups([]))
+  useEffect(() => { loadNumberGroups() }, [companyId])   // eslint-disable-line react-hooks/exhaustive-deps
+  const reloadDids = () => api.get(`/v1/telephony/company/${companyId}/dids`).then(r => setDids(r.data))
+  const groupOf = d => numberGroups.find(g => g.members.some(m => m.tenant_did_id === d.sipv_tenant_did_id)) || null
+  const hasOwnPlan = d => !!(d.destination_type && (d.destination || d.destination_type === 'hangup'))
+  const fmtNum = n => { const x = (n || '').replace(/\D/g, '').replace(/^1(?=\d{10}$)/, ''); return x.length === 10 ? `${x.slice(0, 3)}-${x.slice(3, 6)}-${x.slice(6)}` : n }
+  async function groupDrop(target) {
+    const dragged = dids.find(d => d.id === draggingDidId)
+    if (!dragged || !dragged.sipv_tenant_did_id || !target.sipv_tenant_did_id || dragged.id === target.id) return
+    const g = groupOf(target)
+    const name = g ? `« ${g.name} »` : `du ${fmtNum(target.number)}`
+    if (hasOwnPlan(dragged) && !await askConfirm(`Le ${fmtNum(dragged.number)} va suivre le plan ${name}. Son plan actuel est mis de côté et lui reviendra s'il sort du groupe. Continuer ?`)) return
+    try {
+      if (g) await api.post(`/v1/telephony/company/${companyId}/number-groups/${g.id}/members`, { did_id: dragged.sipv_tenant_did_id })
+      else await api.post(`/v1/telephony/company/${companyId}/number-groups`, { receiver_id: target.sipv_tenant_did_id, joiner_id: dragged.sipv_tenant_did_id })
+    } catch (e) { showAlert(e.response?.data?.detail || 'Groupe impossible') }
+    await Promise.all([loadNumberGroups(), reloadDids()])
+  }
+  async function leaveDidGroup() {
+    const dragged = dids.find(d => d.id === draggingDidId)
+    if (!dragged || !groupOf(dragged)) return
+    try { await api.delete(`/v1/telephony/company/${companyId}/number-groups/members/${dragged.sipv_tenant_did_id}`) }
+    catch (e) { showAlert(e.response?.data?.detail || 'Sortie du groupe impossible') }
+    await Promise.all([loadNumberGroups(), reloadDids()])
   }
   async function removeExt(id) { if (!await askConfirm('Supprimer cette extension ?')) return; await api.delete(`/v1/telephony/extensions/${id}`); setExts(p => p.filter(e => e.id !== id)) }
 
@@ -209,11 +243,31 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
     return [...byExt.values()].sort((a, b) => a.extension.localeCompare(b.extension, undefined, { numeric: true }))
   })()
 
+  // Où va un numéro, en une ligne (le détail est dans le plan des appels)
+  function planLabel(d) {
+    if (!d.destination_type || (!d.destination && d.destination_type !== 'hangup')) return 'Aucune destination'
+    const v = d.destination
+    if (d.destination_type === 'extension') { const x = mergedExtensions.find(e => e.extension === v); return x ? `Poste ${x.extension} — ${x.name}` : `Poste ${v}` }
+    if (d.destination_type === 'ivr') { const x = ivrs.find(i => String(i.id) === String(v)); return x ? `Réceptionniste ${x.name}` : 'Réceptionniste' }
+    if (d.destination_type === 'voicemail') return `Messagerie ${v}`
+    if (d.destination_type === 'queue') { const x = queues.find(q => q.queue_name === v || String(q.id) === String(v)); return x ? `File ${x.name}` : "File d'attente" }
+    if (d.destination_type === 'message') return 'Message enregistré'
+    if (d.destination_type === 'hangup') return 'Raccrocher'
+    return DID_DESTINATION_TYPES.find(o => o.value === d.destination_type)?.label || d.destination_type
+  }
+  function openPlan(d) {
+    setSearchParams(prev => { const next = new URLSearchParams(prev); next.set('sub', 'carte'); if (d.sipv_tenant_did_id) next.set('did', d.sipv_tenant_did_id); return next }, { replace: true })
+    setSubTabState('carte')
+  }
+
   const TEL_SUB_TABS = [
     { key: 'numeros', label: 'Numéros' },
+    { key: 'carte', label: 'Plan des appels' },  // TASK-063 : constructeur (nom choisi par Philippe le 2026-12-07)
     { key: 'postes', label: 'Postes' },
-    { key: 'acheminement', label: "Acheminement d'appels" },
-    { key: 'horaires', label: 'Horaires & Audio' },
+    // 2026-12-09 (Philippe) : plus d'« Acheminement d'appels » — groupes d'appel et de diffusion dans Postes, Parcage à
+    // part (comme Urgence & Sécurité) ; les horaires vont dans le Plan des appels, l'onglet Audio garde le reste.
+    { key: 'parcage', label: 'Parcage' },
+    { key: 'audio', label: 'Audio' },
     { key: 'appareils', label: 'Provisionnement' },
     { key: 'urgence', label: 'Urgence & Sécurité' },
     { key: 'avance', label: 'Avancé' },
@@ -236,6 +290,13 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
         ))}
       </div>
 
+      {subTab === 'carte' && (<>
+        <CallFlowMap companyId={companyId} />
+        {/* Horaires : ici en attendant qu'ils fassent partie du plan lui-même (congés / horaires / défaut, TASK-063) */}
+        <SchedulesSection companyId={companyId} schedules={schedules} onRefresh={loadSchedules}
+          mergedExtensions={mergedExtensions} ringGroups={ringGroups} ivrs={ivrs} queues={queues} />
+      </>)}
+
       {subTab === 'numeros' && (<>
       {/* DIDs */}
       <div>
@@ -244,12 +305,11 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
           <button className="btn-primary" style={{ fontSize: 12, padding: '5px 12px' }} onClick={() => setShowNewDid(true)}>+ Ajouter</button>
         </div>
         {dids.length === 0 ? <div className="empty-tab">Aucun DID enregistré.</div> : (() => {
-          // Groupe = DID qui partagent Destination/Horaire/Succursale. Ces 3
-          // colonnes ne s'affichent qu'une fois par groupe (rowSpan, centre),
-          // avec les valeurs de celui qui recoit -- pas dupliquees par DID.
+          // Groupe = vrai groupe de numéros (un seul plan). Plan et succursale s'affichent une fois par groupe (rowSpan).
           const groupMap = new Map()
           for (const d of dids) {
-            const key = d.destination_type && d.destination ? `${d.destination_type}|${d.destination}` : `solo:${d.id}`
+            const g = groupOf(d)
+            const key = g ? `grp:${g.id}` : `solo:${d.id}`
             if (!groupMap.has(key)) groupMap.set(key, [])
             groupMap.get(key).push(d)
           }
@@ -262,23 +322,15 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
           const destinationOptions = type => destinationSelectOptions(type, { mergedExtensions, ringGroups, ivrs, queues })
 
           function onDropOnRow(targetGroupDids) {
-            if (!draggingDidId) return
-            if (targetGroupDids.some(d => d.id === draggingDidId)) return
-            const head = targetGroupDids[0]
-            // Meme si le DID receveur n'a pas encore de destination, on en cree
-            // une par defaut pour que le groupe se forme visuellement tout de
-            // suite -- sinon glisser sur un DID vide ne fait "rien voir".
-            const destination_type = head.destination_type || 'extension'
-            const destination = head.destination || null
-            updateDidFields(draggingDidId, { destination_type, destination })
-            if (!head.destination_type) updateDidFields(head.id, { destination_type, destination })
+            if (!draggingDidId || targetGroupDids.some(d => d.id === draggingDidId)) return
+            groupDrop(targetGroupDids[0])
           }
 
           return (
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
               <thead>
                 <tr style={{ background: 'var(--c-surface-2)' }}>
-                  {['','Numéro','Note','Destination','Horaire','Adresse 911','Actif',''].map((h, i) => (
+                  {['','Numéro','Note','Plan des appels','Adresse 911','Actif',''].map((h, i) => (
                     <th key={i} style={{ textAlign: 'left', padding: '8px 12px', borderBottom: '1px solid var(--c-border)', fontSize: 12, fontWeight: 600, color: 'var(--c-muted)' }}>{h}</th>
                   ))}
                 </tr>
@@ -317,79 +369,20 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
                           onBlur={e => updateDidField(d.id, 'notes', e.target.value || null)} />
                       </td>
                       {i === 0 && (
+                        // Plan des appels (TASK-063, Philippe 2026-12-07) : la destination et l'horaire se décident
+                        // seulement dans le plan ; ici on voit où va le numéro et on ouvre son plan.
                         <td rowSpan={n} style={{ padding: '8px 12px', verticalAlign: 'middle', borderLeft: n > 1 ? '2px solid var(--c-tint-blue)' : undefined }}>
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <div style={{ display: 'flex', gap: 4 }}>
-                              <select value={head.destination_type || ''} style={{ fontSize: 12, padding: '3px 4px' }}
-                                onChange={e => updateGroupFields(groupDids, { destination_type: e.target.value || null, destination: null, after_message_destination_type: null, after_message_destination: null })}>
-                                {DID_DESTINATION_TYPES.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                              </select>
-                              {head.destination_type === 'message' ? (
-                                <select value={head.destination || ''} style={{ fontSize: 12, padding: '3px 4px', width: 130 }}
-                                  onChange={e => updateGroupFields(groupDids, { destination: e.target.value || null })}>
-                                  <option value="">— Choisir une phrase —</option>
-                                  {prompts.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                                </select>
-                              ) : head.destination_type && (() => {
-                                const opts = destinationOptions(head.destination_type)
-                                return opts ? (
-                                  <select value={head.destination || ''} style={{ fontSize: 12, padding: '3px 4px', width: 130 }}
-                                    onChange={e => updateGroupFields(groupDids, { destination: e.target.value || null })}>
-                                    <option value="">— Choisir —</option>
-                                    {opts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                                  </select>
-                                ) : (
-                                  <input type="text" defaultValue={head.destination || ''} placeholder="valeur"
-                                    style={{ fontSize: 12, padding: '3px 6px', width: 90 }}
-                                    onBlur={e => updateGroupFields(groupDids, { destination: e.target.value || null })} />
-                                )
-                              })()}
+                          {groupOf(head) && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                              <span style={{ fontSize: 12, fontWeight: 800, color: 'var(--brand)' }}>Groupe : {groupOf(head).name}</span>
+                              <button onClick={() => setRenameGroup({ id: groupOf(head).id, name: groupOf(head).name })}
+                                style={{ fontSize: 11, background: 'none', border: 'none', color: 'var(--c-muted)', cursor: 'pointer', padding: 0 }}>✎ Renommer</button>
                             </div>
-                            {head.destination_type === 'message' && (
-                              head.after_message_destination_type ? (
-                                <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-                                  <span style={{ fontSize: 10, color: 'var(--c-muted)' }}>puis</span>
-                                  <select value={head.after_message_destination_type} style={{ fontSize: 12, padding: '3px 4px' }}
-                                    onChange={e => updateGroupFields(groupDids, { after_message_destination_type: e.target.value || null, after_message_destination: null })}>
-                                    {DID_DESTINATION_TYPES.filter(o => o.value && o.value !== 'message').map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                                  </select>
-                                  {(() => {
-                                    const opts = destinationOptions(head.after_message_destination_type)
-                                    return opts ? (
-                                      <select value={head.after_message_destination || ''} style={{ fontSize: 12, padding: '3px 4px', width: 110 }}
-                                        onChange={e => updateGroupFields(groupDids, { after_message_destination: e.target.value || null })}>
-                                        <option value="">— Choisir —</option>
-                                        {opts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                                      </select>
-                                    ) : (
-                                      <input type="text" defaultValue={head.after_message_destination || ''} placeholder="valeur"
-                                        style={{ fontSize: 12, padding: '3px 6px', width: 80 }}
-                                        onBlur={e => updateGroupFields(groupDids, { after_message_destination: e.target.value || null })} />
-                                    )
-                                  })()}
-                                  <button type="button" title="Retirer la 2e destination (raccrocher après le message)"
-                                    onClick={() => updateGroupFields(groupDids, { after_message_destination_type: null, after_message_destination: null })}
-                                    style={{ fontSize: 11, color: '#DC2626', background: 'none', border: 'none', cursor: 'pointer' }}>✕</button>
-                                </div>
-                              ) : (
-                                <button type="button"
-                                  onClick={() => updateGroupFields(groupDids, { after_message_destination_type: 'extension' })}
-                                  style={{ fontSize: 11, color: 'var(--brand)', background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left', padding: 0 }}>
-                                  + Ajouter une destination
-                                </button>
-                              )
-                            )}
+                          )}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: head.destination_type && head.destination ? 'var(--c-text)' : 'var(--c-faint)' }}>{planLabel(head)}</span>
+                            <button className="btn-secondary" style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => openPlan(head)}>Ouvrir le plan</button>
                           </div>
-                        </td>
-                      )}
-                      {i === 0 && (
-                        <td rowSpan={n} style={{ padding: '8px 12px', verticalAlign: 'middle' }}>
-                          <select value={head.schedule_id || ''} style={{ fontSize: 12, padding: '3px 4px' }}
-                            onChange={e => e.target.value === '__new__' ? setShowNewSchedule(true) : updateGroupFields(groupDids, { schedule_id: e.target.value || null })}>
-                            <option value="">— Aucun —</option>
-                            {schedules.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                            <option value="__new__">+ Nouvel horaire...</option>
-                          </select>
                         </td>
                       )}
                       {i === 0 && (
@@ -415,11 +408,11 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
                     onDragLeave={() => setDragOverGroupKey(k => k === '__leave__' ? null : k)}
                     onDrop={e => { e.preventDefault(); leaveDidGroup(); setDragOverGroupKey(null) }}
                     style={{ background: dragOverGroupKey === '__leave__' ? 'var(--c-tint-red)' : 'var(--c-surface-2)' }}>
-                    <td colSpan={8} style={{
+                    <td colSpan={7} style={{
                       padding: '8px 12px', textAlign: 'center', fontSize: 11,
                       color: dragOverGroupKey === '__leave__' ? '#DC2626' : 'var(--c-faint)',
                     }}>
-                      Déposer ici pour retirer ce DID de son groupe
+                      Déposer ici pour sortir ce numéro de son groupe (il reprend son plan d'avant, sinon une copie du plan du groupe)
                     </td>
                   </tr>
                 )}
@@ -431,7 +424,7 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
 
       </>)}
 
-      {subTab === 'horaires' && (<>
+      {subTab === 'audio' && (<>
       {/* Langue des annonces vocales de la compagnie (messagerie, parcage...) -- réglage de compagnie, pas du téléphone
           (l'écran du téléphone prend la langue de son modèle de provisionnement), TASK-051 2026-10-14 */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 20 }}>
@@ -444,9 +437,6 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
           <option value="en">Anglais</option>
         </select>
       </div>
-      <SchedulesSection companyId={companyId} schedules={schedules} onRefresh={loadSchedules}
-        mergedExtensions={mergedExtensions} ringGroups={ringGroups} ivrs={ivrs} queues={queues} />
-
       <MohSelectionSection companyId={companyId} sipvEnabled={sipvEnabled} sipExts={sipExts} />
 
       <PromptsSection companyId={companyId} prompts={prompts} sipExts={sipExts} onRefresh={loadPrompts} />
@@ -545,7 +535,7 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
 
       </>)}
 
-      {subTab === 'acheminement' && (<>
+      {subTab === 'postes' && (<>
       <RingGroupsSection companyId={companyId} ringGroups={ringGroups} ringGroupsLoading={ringGroupsLoading}
         sipExts={sipExts} onRefresh={loadRingGroups} />
 
@@ -555,13 +545,15 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
       <PickupGroupSection companyId={companyId} sipExts={sipExts} onRefresh={loadSipExtensions} />
       </>)}
 
-      {subTab === 'acheminement' && (<>
+      {subTab === 'postes' && (<>
 
       <PagingGroupsSection companyId={companyId} pagingGroups={pagingGroups} pagingGroupsLoading={pagingGroupsLoading}
         sipExts={sipExts} onRefresh={loadPagingGroups} />
+      </>)}
 
+      {subTab === 'parcage' && (<>
       <ParkingLotsSection companyId={companyId} parkingLots={parkingLots} parkingLotsLoading={parkingLotsLoading}
-        sipExts={sipExts} onRefresh={loadParkingLots} onGoToAudio={() => setSubTab('horaires')} />
+        sipExts={sipExts} onRefresh={loadParkingLots} onGoToAudio={() => setSubTab('audio')} />
 
       </>)}
 
@@ -603,6 +595,22 @@ function TelephonyTab({ companyId, companyName, sipvEnabled, initialSubTab }) {
       <CdrReportsSection companyId={companyId} />
       </>)}
 
+      {renameGroup && (
+        <div className="modal-overlay">
+          <div className="modal-box" style={{ width: 'min(440px, 92vw)' }}>
+            <div className="modal-title">Nom du groupe de numéros</div>
+            <input className="ifield" autoFocus value={renameGroup.name} onChange={e => setRenameGroup(g => ({ ...g, name: e.target.value }))} style={{ width: '100%' }} />
+            <div className="modal-actions">
+              <button className="btn-secondary" onClick={() => setRenameGroup(null)}>Annuler</button>
+              <button className="btn-primary" disabled={!renameGroup.name.trim()} onClick={async () => {
+                try { await api.put(`/v1/telephony/company/${companyId}/number-groups/${renameGroup.id}`, { name: renameGroup.name.trim() }) }
+                catch (e) { showAlert(e.response?.data?.detail || 'Renommer impossible') }
+                setRenameGroup(null); loadNumberGroups()
+              }}>Enregistrer</button>
+            </div>
+          </div>
+        </div>
+      )}
       {showNewDid && (
         <NewDIDModal companyId={companyId} onClose={() => setShowNewDid(false)}
           onCreated={d => { setDids(p => [...p, d]); setShowNewDid(false) }} />
@@ -1585,7 +1593,7 @@ function SchedulesSection({ companyId, schedules, onRefresh, mergedExtensions, r
 
   async function updateSchedule(id, patch) { await api.put(`/v1/telephony/schedules/${id}`, patch); onRefresh() }
   async function removeSchedule(id) {
-    if (!await askConfirm('Supprimer cet horaire ? Les DID qui l\'utilisent perdront leur horaire.')) return
+    if (!await askConfirm('Supprimer cet horaire ? (refusé s\'il est encore utilisé — la liste s\'affiche)')) return  // TASK-S065
     await api.delete(`/v1/telephony/schedules/${id}`); onRefresh()
   }
   async function updateRule(ruleId, patch) { await api.put(`/v1/telephony/schedules/rules/${ruleId}`, patch); onRefresh() }

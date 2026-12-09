@@ -10,6 +10,7 @@ import { downloadFile } from '../utils/download'
 import HistoryButton from '../components/HistoryButton'
 import PaymentModal from '../components/PaymentModal'
 import DocumentView from '../components/DocumentView'
+import DocLineEditor from '../components/DocLineEditor'
 import { askConfirm, askChoice, showAlert } from '../components/Dialog'
 
 const STATUS_LABELS = {
@@ -88,8 +89,8 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
   useEffect(() => { api.get('/v1/settings/timezones').then(r => setTz(r.data.current)).catch(() => {}) }, [])
   const [loading, setLoading] = useState(true)
   const [catalogue, setCatalogue] = useState([])
+  const [catAll, setCatAll] = useState({})   // image et description de l'article de chaque ligne (TASK-005.38)
   const [addingLine, setAddingLine] = useState(false)
-  const [editingLine, setEditingLine] = useState(null)
   const [editingLines, setEditingLines] = useState(false)   // TASK-005.20 : lignes seulement en « Modifier »
   const [openPayment, setOpenPayment] = useState(null)      // fiche du paiement (cheques)
   const [moreOpen, setMoreOpen] = useState(false)           // menu « ⋯ Autres actions »
@@ -130,6 +131,7 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
       }
       setInv(r.data)
       setCatalogue(c.data.filter(i => i.is_active))
+      setCatAll(Object.fromEntries(c.data.map(i => [i.id, i])))
       setPayments(p.data)
       setPaymentMethods(m.data.filter(x => x.is_active))
       setLoading(false)
@@ -491,41 +493,33 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
           <button className="btn-secondary" style={{ marginLeft: 8, padding: '5px 12px', fontSize: 12 }} onClick={() => setEditingLines(false)}>Terminé</button>
         </div>
 
+        {/* TASK-005.38 (2026-12-04, comme le devis) : chaque ligne déjà modifiable -- image, nom, description, qté, prix */}
         <table className="inv-lines-table">
           <thead>
             <tr>
-              <th>Description</th>
-              <th style={{ textAlign: 'right', width: 80 }}>Qté</th>
+              <th style={{ width: 72 }}></th>
+              <th>Article &amp; description</th>
+              <th style={{ textAlign: 'right', width: 90 }}>Qté</th>
               <th style={{ textAlign: 'right', width: 120 }}>Prix unit.</th>
               <th style={{ textAlign: 'right', width: 120 }}>Total</th>
-              {editable && <th style={{ width: 60 }}></th>}
+              {editable && <th style={{ width: 44 }}></th>}
             </tr>
           </thead>
           <tbody>
             {inv.lines.map(line => (
-              <tr key={line.id} className={editable ? 'inv-line-row' : ''}>
-                {editingLine === line.id
-                  ? <EditLineRow line={line} onSave={async (data) => {
-                      const priceChanged = data.unit_price !== line.unit_price
-                      const r = await api.put(`/v1/invoices/${id}/lines/${line.id}`, data)
-                      setInv(r.data)
-                      setEditingLine(null)
-                      if (line.catalogue_item_id && priceChanged) {
-                        setPricePrompt({ catalogue_item_id: line.catalogue_item_id, newPrice: data.unit_price })
-                      }
-                    }} onCancel={() => setEditingLine(null)} />
-                  : <>
-                      <td onClick={() => editable && setEditingLine(line.id)}>{line.description}{line.is_taxable === false && <em style={{ color: 'var(--c-faint)', fontSize: 12 }}> (non taxable)</em>}</td>
-                      <td style={{ textAlign: 'right' }} onClick={() => editable && setEditingLine(line.id)}>{line.qty}</td>
-                      <td style={{ textAlign: 'right' }} onClick={() => editable && setEditingLine(line.id)}>{fmt(line.unit_price)}</td>
-                      <td style={{ textAlign: 'right', fontWeight: 600 }}>{fmt(line.line_total)}</td>
-                      {editable && <td style={{ textAlign: 'center' }}><button className="inv-del-btn" onClick={() => deleteLine(line.id)}>✕</button></td>}
-                    </>
-                }
-              </tr>
+              <DocLineEditor key={line.id} line={line} item={catAll[line.catalogue_item_id]} editable={editable}
+                onDelete={() => deleteLine(line.id)}
+                onSave={async (data) => {
+                  const r = await api.put(`/v1/invoices/${id}/lines/${line.id}`, data)
+                  setInv(r.data)
+                  if (data.unit_price !== undefined && line.catalogue_item_id && Number(data.unit_price) !== Number(catAll[line.catalogue_item_id]?.price)) {
+                    setPricePrompt({ catalogue_item_id: line.catalogue_item_id, newPrice: data.unit_price })
+                  }
+                  return true
+                }} />
             ))}
             {inv.lines.length === 0 && (
-              <tr><td colSpan={editable ? 5 : 4} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: 16 }}>Aucune ligne</td></tr>
+              <tr><td colSpan={editable ? 6 : 5} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: 16 }}>Aucune ligne</td></tr>
             )}
           </tbody>
         </table>
@@ -654,7 +648,8 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
         <PricePromptModal
           onClientOnly={() => setPricePrompt(null)}
           onUpdateCatalogue={async () => {
-            await api.put(`/v1/catalogue/${pricePrompt.catalogue_item_id}`, { price: pricePrompt.newPrice })
+            const r = await api.put(`/v1/catalogue/${pricePrompt.catalogue_item_id}`, { price: pricePrompt.newPrice })
+            setCatAll(c => ({ ...c, [r.data.id]: { ...c[r.data.id], price: r.data.price } }))
             setPricePrompt(null)
           }}
         />
@@ -911,28 +906,6 @@ function ApplyCreditModal({ credit, invoice, openCredits, onClose, onSaved }) {
   )
 }
 
-function EditLineRow({ line, onSave, onCancel }) {
-  const [desc, setDesc] = useState(line.description)
-  const [qty, setQty] = useState(line.qty)
-  const [price, setPrice] = useState(line.unit_price)
-
-  return (
-    <>
-      <td><input value={desc} onChange={e => setDesc(e.target.value)} className="inv-inline-input" autoFocus /></td>
-      <td><input type="number" value={qty} onChange={e => setQty(parseFloat(e.target.value) || 0)} className="inv-inline-input" style={{ textAlign: 'right' }} /></td>
-      <td><input type="number" step="0.01" value={price} onChange={e => setPrice(parseFloat(e.target.value) || 0)} className="inv-inline-input" style={{ textAlign: 'right' }} /></td>
-      <td style={{ textAlign: 'right', fontWeight: 600 }}>{new Intl.NumberFormat('fr-CA', { style: 'currency', currency: 'CAD' }).format(qty * price)}</td>
-      <td style={{ display: 'flex', gap: 4 }}>
-        <button className="ifield-save" onClick={() => onSave({ description: desc, qty, unit_price: price })}>✓</button>
-        <button className="ifield-cancel" onClick={onCancel}>✕</button>
-      </td>
-    </>
-  )
-}
-
-// Notes modifiables meme sur une facture emise (2026-10-08, Philippe : « j'essaie d'ecrire dans les notes de la
-// facture et je ne suis pas capable ») : elles ne changent ni les montants ni les taxes. Enregistrees quand on sort du
-// champ (avant : une requete par lettre tapee, des caracteres pouvaient se perdre).
 function NotesBox({ value, onSave }) {
   const [text, setText] = useState(value)
   const [state, setState] = useState('')

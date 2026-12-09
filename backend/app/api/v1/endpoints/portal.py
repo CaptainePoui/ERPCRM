@@ -1,7 +1,7 @@
 import uuid
 import httpx
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, status, Form, File, UploadFile, Response
+from fastapi import APIRouter, Depends, HTTPException, status, Form, File, UploadFile, Response, Request
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 from decimal import Decimal
@@ -59,6 +59,7 @@ class PortalUserOut(BaseModel):
     email: str | None          # celui de la fiche contact (jamais copie)
     full_name: str
     is_active: bool
+    has_password: bool = False  # TASK-017.3 : sinon connexion par code seulement
     can_view_invoices: bool
     can_view_tickets: bool
     can_create_tickets: bool
@@ -88,7 +89,7 @@ class PortalUserOut(BaseModel):
 class PortalUserCreate(BaseModel):
     contact_id: uuid.UUID                  # courriel et nom : ceux de la fiche contact
     company_id: uuid.UUID
-    password: str
+    password: str | None = None            # TASK-017.2 : connexion par code ; vide = aucun mot de passe utilisable
     can_view_invoices: bool = True
     can_view_tickets: bool = True
     can_create_tickets: bool = False
@@ -158,7 +159,7 @@ async def _reload(db, uid) -> PortalUser:
 def _out(u: PortalUser) -> PortalUserOut:
     return PortalUserOut(
         id=u.id, contact_id=u.contact_id, company_id=u.company_id,
-        email=u.email, full_name=u.full_name, is_active=u.is_active,
+        email=u.email, full_name=u.full_name, is_active=u.is_active, has_password=bool(u.has_password),
         can_view_invoices=u.can_view_invoices, can_view_tickets=u.can_view_tickets,
         can_create_tickets=u.can_create_tickets, can_view_equipment=u.can_view_equipment,
         notes=u.notes, created_at=u.created_at, last_login=u.last_login,
@@ -180,6 +181,8 @@ async def get_portal_user(token: str = Depends(portal_oauth2), db: AsyncSession 
     if not u or not u.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Accès portail refusé")
     audit.set_portal_user(u.id)      # journal des actions (TASK-049) : ce client du portail
+    from app.core import portal_perms
+    await portal_perms.apply(db, u)  # TASK-017.4 : privilèges = pastilles contact (reflet à jour à chaque requête)
     return u
 
 
@@ -207,13 +210,238 @@ async def get_portal_user_media(
     if not u or not u.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Accès portail refusé")
     audit.set_portal_user(u.id)      # journal des actions (TASK-049) : ce client du portail
+    from app.core import portal_perms
+    await portal_perms.apply(db, u)  # TASK-017.4 : privilèges = pastilles contact (reflet à jour à chaque requête)
     return u
 
 
 # ── Portal Auth ───────────────────────────────────────────────────────────────
 
+# ── TASK-017.2 : connexion par code (texto ou courriel), « ce n'est pas moi », devis au portail ─────────────────────
+
+async def devis_allowed(db, u: PortalUser) -> bool:
+    """TASK-017.4 : une pastille contact du contact (dans la compagnie de son accès) donne « Devis »."""
+    from app.core import portal_perms
+    return (await portal_perms.compute(db, u.contact_id, u.company_id))["devis"]
+
+
+async def _token_response(db, u: PortalUser) -> PortalTokenResponse:
+    audit.set_portal_user(u.id)
+    from app.core import portal_perms
+    await portal_perms.apply(db, u)
+    await db.commit()
+    token = create_access_token({"sub": str(u.id), "type": "portal", "company_id": str(u.company_id)}, expires_minutes=60 * 24 * 7)
+    return PortalTokenResponse(access_token=token, portal_user_id=str(u.id), company_id=str(u.company_id), full_name=u.full_name,
+                               permissions={**_perms(u), "can_view_devis": await devis_allowed(db, u)})
+
+
+class CodeRequest(BaseModel):
+    email: str
+    channel: str = "email"          # email | sms
+
+
+@router.post("/login/code")
+async def portal_login_code(p: CodeRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.core import ip_block, portal_code
+    ip = await ip_block.refuse_if_blocked(db, request)
+    try:
+        return {"message": await portal_code.request_code(db, p.email, p.channel, ip)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class CodeVerify(BaseModel):
+    email: str
+    code: str
+
+
+@router.post("/login/verify", response_model=PortalTokenResponse)
+async def portal_login_verify(p: CodeVerify, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.core import ip_block, portal_code
+    ip = await ip_block.refuse_if_blocked(db, request)
+    try:
+        u = await portal_code.verify_code(db, p.email, p.code, ip)
+    except ValueError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    return await _token_response(db, u)
+
+
+@router.post("/login/cancel/{token}")
+async def portal_login_cancel(token: str, db: AsyncSession = Depends(get_db)):
+    """« Ce n'est pas moi » (lien du courriel / texto du code) : code annulé, alerte au propriétaire."""
+    from app.core import portal_code
+    if not await portal_code.cancel(db, token):
+        raise HTTPException(status_code=404, detail="Lien inconnu")
+    return {"ok": True}
+
+
+class TrackIn(BaseModel):
+    what: str                       # onglet (invoices, devis, tickets…) ou document (facture, devis, facture_pdf…)
+    object_id: str | None = None
+    label: str | None = None
+
+
+@router.post("/track")
+async def portal_track(p: TrackIn, request: Request, u: PortalUser = Depends(get_portal_user), db: AsyncSession = Depends(get_db)):
+    """TASK-017.3 : ce que le client regarde au portail (pour voir ce qui est utile)."""
+    from app.core import ip_block, portal_code
+    await portal_code.log_event(db, u.id, "view", what=p.what[:40], object_id=(p.object_id or "")[:64] or None,
+                                label=(p.label or "")[:255] or None, ip=ip_block.client_ip(request), geo=False)
+    await db.commit()
+    return {"ok": True}
+
+
+@router.get("/users/{user_id}/activity")
+async def portal_user_activity(user_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-017.3 : connexions et ce qui a été vu (les 500 plus récents) + résumé par onglet / document."""
+    from app.models.portal_security import PortalEvent
+    rows = (await db.execute(select(PortalEvent).where(PortalEvent.portal_user_id == user_id)
+                             .order_by(PortalEvent.created_at.desc()).limit(500))).scalars().all()
+    summary = (await db.execute(select(PortalEvent.what, func.count(), func.max(PortalEvent.created_at))
+                                .where(PortalEvent.portal_user_id == user_id, PortalEvent.kind == "view")
+                                .group_by(PortalEvent.what).order_by(func.count().desc()))).all()
+    ev = lambda e: {"at": e.created_at, "method": e.method, "what": e.what, "object_id": e.object_id, "label": e.label,
+                    "ip": e.ip, "geo": e.geo}
+    return {"logins": [ev(e) for e in rows if e.kind == "login"], "views": [ev(e) for e in rows if e.kind == "view"],
+            "summary": [{"what": w, "count": n, "last": last} for w, n, last in summary]}
+
+
+@router.post("/users/{user_id}/reset-password")
+async def portal_reset_password(user_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-017.3 : efface le mot de passe (le client se connecte avec un code) et l'en avise par courriel, sinon par texto."""
+    import secrets
+    from html import escape
+    from app.core import devis_flow, sms
+    from app.core.email import _send
+    u = await db.get(PortalUser, user_id)
+    if not u:
+        raise HTTPException(status_code=404, detail="Accès portail introuvable")
+    contact = await db.get(Contact, u.contact_id)
+    u.hashed_password, u.has_password = hash_password(secrets.token_urlsafe(32)), False
+    await db.commit()
+    url = devis_flow.public_url("/portal")
+    told = None
+    if contact and (contact.email or "").strip():
+        ok = await _send(contact.email, "Votre mot de passe du portail Simple IP a été réinitialisé", tracking_entity_type="portal", tracking_entity_id=u.id, html_body=(
+                         f"<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:20px auto;color:#1e293b\">"
+                         f"<p>Bonjour {escape(contact.first_name or '')},</p><p>Le mot de passe de votre accès au portail client a été réinitialisé.</p>"
+                         f"<p>Pour vous connecter, entrez votre courriel sur <a href=\"{url}\">{url}</a> et cliquez sur « Envoyez-moi un code » : "
+                         f"vous recevrez un code de 6 chiffres par courriel ou par texto. Aucun mot de passe à retenir.</p></div>"))
+        told = contact.email if ok is not False else None
+    elif contact and (contact.mobile or "").strip():
+        ok, _why = await sms.send(db, contact.mobile, f"Simple IP : le mot de passe de votre portail client a été réinitialisé. "
+                                                      f"Connectez-vous avec un code : {url}")
+        told = contact.mobile if ok else None
+    return {"ok": True, "told": told}
+
+
+@router.post("/users/{user_id}/invite")
+async def invite_portal_user(user_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Courriel d'invitation : l'adresse du portail et comment se connecter (code par courriel ou texto) -- TASK-017.2."""
+    from html import escape
+    from app.core import devis_flow
+    from app.core.email import _send
+    u = await db.get(PortalUser, user_id)
+    if not u:
+        raise HTTPException(status_code=404, detail="Accès portail introuvable")
+    contact = await db.get(Contact, u.contact_id)
+    co = await db.get(Company, u.company_id)
+    url = devis_flow.public_url("/portal")
+    if contact and not (contact.email or "").strip() and (contact.mobile or "").strip():     # TASK-017.3 : cellulaire seulement
+        from app.core import sms
+        ok, why = await sms.send(db, contact.mobile, f"Simple IP : un accès à votre portail client a été créé. Ouvrez {url}, "
+                                                     f"entrez votre numéro de cellulaire et recevez un code par texto.")
+        if not ok:
+            raise HTTPException(status_code=502, detail=f"Le texto d'invitation n'a pas pu partir : {why}")
+        return {"ok": True, "to": contact.mobile}
+    if not contact or not contact.email:
+        raise HTTPException(status_code=400, detail="Ce contact n'a ni courriel ni cellulaire")
+    sms_line = (f"<li>ou par <strong>texto</strong> au cellulaire inscrit à votre dossier.</li>" if (contact.mobile or "").strip() else "")
+    html = (f"<div style=\"font-family:Arial,sans-serif;max-width:560px;margin:20px auto;color:#1e293b\">"
+            f"<h2 style=\"margin:0 0 12px\">Votre accès au portail client Simple IP</h2>"
+            f"<p>Bonjour {escape(contact.first_name or '')},</p>"
+            f"<p>Un accès au portail client a été créé pour vous ({escape(co.name if co else '')}). Vous y trouverez vos factures, "
+            f"vos devis, vos tickets et plus encore.</p>"
+            f"<p style=\"margin:22px 0\"><a href=\"{url}\" style=\"background:#1d4ed8;color:#fff;text-decoration:none;font-weight:bold;"
+            f"padding:12px 24px;border-radius:6px\">Ouvrir le portail</a></p>"
+            f"<p><strong>Pour vous connecter</strong>, il n'y a aucun mot de passe à retenir : entrez votre courriel "
+            f"(<strong>{escape(contact.email)}</strong>) et cliquez sur « Envoyez-moi un code ». Vous recevrez un code de 6 chiffres :</p>"
+            f"<ul><li>par <strong>courriel</strong>,</li>{sms_line}</ul>"
+            f"<p>Le code est valide 10 minutes. Si vous recevez un code que vous n'avez pas demandé, cliquez sur « Annuler la demande » : "
+            f"nous serons avertis.</p>"
+            f"<p style=\"font-size:13px;color:#64748b\">Adresse du portail : {url}</p></div>")
+    if await _send(contact.email, "Votre accès au portail client Simple IP", html,
+                   tracking_entity_type="portal", tracking_entity_id=u.id) is False:      # ouverture suivie (2026-12-04)
+        raise HTTPException(status_code=502, detail="Le courriel d'invitation n'a pas pu partir")
+    return {"ok": True, "to": contact.email}
+
+
+@router.get("/devis")
+async def portal_devis(u: PortalUser = Depends(get_portal_user), db: AsyncSession = Depends(get_db)):
+    from app.models.devis import Devis
+    if not await devis_allowed(db, u):
+        raise HTTPException(status_code=403, detail="Accès refusé")
+    rows = (await db.execute(select(Devis).where(Devis.company_id == u.company_id, Devis.status != "brouillon")
+                             .order_by(Devis.issue_date.desc()))).scalars().all()
+    from app.core import devis_flow
+    return [{"id": str(d.id), "number": d.number, "status": d.status, "issue_date": d.issue_date, "valid_until": d.valid_until,
+             "total": float(d.total), "can_answer": devis_flow.answerable(d) is None} for d in rows]
+
+
+async def _portal_devis(db, u: PortalUser, devis_id: uuid.UUID):
+    from app.core import devis_flow
+    if not await devis_allowed(db, u):
+        raise HTTPException(status_code=403, detail="Accès refusé")
+    d = await devis_flow.load(db, devis_id)
+    if not d or d.company_id != u.company_id or d.status == "brouillon":
+        raise HTTPException(status_code=404, detail="Devis introuvable")
+    return d
+
+
+@router.get("/devis/{devis_id}")
+async def portal_devis_view(devis_id: uuid.UUID, u: PortalUser = Depends(get_portal_user), db: AsyncSession = Depends(get_db)):
+    from app.core import devis_flow
+    from app.core.doc_pdf import devis_html
+    d = await _portal_devis(db, u, devis_id)
+    return {"id": str(d.id), "number": d.number, "status": d.status, "total": float(d.total), "valid_until": d.valid_until,
+            "closed": devis_flow.answerable(d), "html": await devis_html(d.id, db)}
+
+
+class PortalRefuse(BaseModel):
+    reason: str | None = None
+
+
+@router.post("/devis/{devis_id}/accept")
+async def portal_devis_accept(devis_id: uuid.UUID, request: Request, u: PortalUser = Depends(get_portal_user), db: AsyncSession = Depends(get_db)):
+    from app.core import devis_flow, ip_block
+    d = await _portal_devis(db, u, devis_id)
+    try:
+        return await devis_flow.accept(db, d, u.email, ip_block.client_ip(request))
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@router.post("/devis/{devis_id}/refuse")
+async def portal_devis_refuse(devis_id: uuid.UUID, p: PortalRefuse, request: Request, u: PortalUser = Depends(get_portal_user),
+                              db: AsyncSession = Depends(get_db)):
+    from app.core import devis_flow, ip_block
+    d = await _portal_devis(db, u, devis_id)
+    try:
+        await devis_flow.refuse(db, d, u.email, ip_block.client_ip(request), p.reason)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"ok": True}
+
+
 @router.post("/login", response_model=PortalTokenResponse)
-async def portal_login(payload: PortalLoginRequest, db: AsyncSession = Depends(get_db)):
+async def portal_login(payload: PortalLoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.core import ip_block
+    await ip_block.refuse_if_blocked(db, request)
+    # TASK-017.3 : courriel ou cellulaire
+    from app.core.portal_code import find_user as _find
+    _u = await _find(db, payload.email)
+    if _u and _u.email and "@" not in (payload.email or ""):
+        payload.email = _u.email
     # courriel de la fiche contact (lie, jamais copie) ; un meme courriel ne sert qu'a un seul acces portail
     rows = (await db.execute(select(PortalUser).join(Contact, Contact.id == PortalUser.contact_id)
                              .where(func.lower(Contact.email) == (payload.email or "").strip().lower()))).unique().scalars().all()
@@ -233,11 +461,17 @@ async def portal_login(payload: PortalLoginRequest, db: AsyncSession = Depends(g
         raise HTTPException(status_code=403, detail="Compte portail désactivé")
     audit.set_portal_user(u.id)      # la connexion est inscrite au nom du client
     u.last_login = datetime.now(timezone.utc)
+    from app.core import portal_code
+    await portal_code.log_event(db, u.id, "login", method="password", ip=ip_block.client_ip(request))    # TASK-017.3
+    await db.commit()
+    from app.core import portal_perms
+    await portal_perms.apply(db, u)
     await db.commit()
     token = create_access_token({"sub": str(u.id), "type": "portal", "company_id": str(u.company_id)}, expires_minutes=60 * 24 * 7)
     return PortalTokenResponse(
         access_token=token, portal_user_id=str(u.id),
-        company_id=str(u.company_id), full_name=u.full_name, permissions=_perms(u),
+        company_id=str(u.company_id), full_name=u.full_name,
+        permissions={**_perms(u), "can_view_devis": await devis_allowed(db, u)},
     )
 
 # ── TASK-001.2 : le gestionnaire du client débloque les accès de SA compagnie ─────────────────────────────────────
@@ -266,9 +500,9 @@ async def portal_unlock_access(access_id: uuid.UUID, u: PortalUser = Depends(get
 
 
 @router.get("/me")
-async def portal_me(u: PortalUser = Depends(get_portal_user)):
+async def portal_me(u: PortalUser = Depends(get_portal_user), db: AsyncSession = Depends(get_db)):
     return {"id": str(u.id), "company_id": str(u.company_id), "full_name": u.full_name,
-            "email": u.email, "permissions": _perms(u)}
+            "email": u.email, "permissions": {**_perms(u), "can_view_devis": await devis_allowed(db, u)}}
 
 
 @router.get("/rdv-prefill")
@@ -488,11 +722,12 @@ async def portal_invoice_pdf(invoice_id: uuid.UUID, u: PortalUser = Depends(get_
 
 @router.get("/tickets")
 async def portal_tickets(u: PortalUser = Depends(get_portal_user), db: AsyncSession = Depends(get_db)):
-    if not u.can_view_tickets:
+    if not u.can_view_tickets and not u.can_create_tickets:
         raise HTTPException(status_code=403, detail="Accès tickets non autorisé")
-    result = await db.execute(
-        select(Ticket).where(Ticket.company_id == u.company_id).order_by(Ticket.created_at.desc())
-    )
+    q = select(Ticket).where(Ticket.company_id == u.company_id)
+    if not u.can_view_tickets:                 # TASK-017.4 : créer pour tout le monde -> il voit au moins SES tickets
+        q = q.where(Ticket.contact_id == u.contact_id)
+    result = await db.execute(q.order_by(Ticket.created_at.desc()))
     tickets = result.scalars().all()
     return [{"id": str(t.id), "title": t.title, "status": t.status, "priority": t.priority, "created_at": t.created_at}
             for t in tickets]
@@ -504,7 +739,7 @@ async def portal_create_ticket(body: dict, u: PortalUser = Depends(get_portal_us
     title = body.get("title", "").strip()
     if not title:
         raise HTTPException(status_code=400, detail="Titre requis")
-    t = Ticket(company_id=u.company_id, title=title, description=body.get("description"), priority="normal")
+    t = Ticket(company_id=u.company_id, contact_id=u.contact_id, title=title, description=body.get("description"), priority="normal")   # TASK-017.4 : qui l'a créé
     db.add(t)
     from app.core.numbering import assign_ticket_number
     await assign_ticket_number(db, t)
@@ -966,9 +1201,7 @@ async def telephony_delete_prompt(prompt_id: str, u: PortalUser = Depends(get_po
     try:
         await sipv_client.delete_prompt(prompt_id)
     except httpx.HTTPStatusError as e:
-        if e.response.status_code == 400:
-            raise HTTPException(status_code=400, detail=e.response.json().get("detail", "Phrase encore utilisée"))
-        raise HTTPException(status_code=502, detail="SIPV injoignable")
+        raise sipv_client.refused(e) or HTTPException(status_code=502, detail="SIPV injoignable")
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="SIPV injoignable")
 
@@ -1149,22 +1382,43 @@ async def list_portal_users(company_id: uuid.UUID | None = None, contact_id: uui
         q = q.where(PortalUser.company_id == company_id)
     if contact_id:
         q = q.where(PortalUser.contact_id == contact_id)
-    result = await db.execute(q)
-    return [_out(u) for u in result.unique().scalars().all()]
+    from app.core import portal_perms
+    rows = (await db.execute(q)).unique().scalars().all()
+    for u in rows:
+        await portal_perms.apply(db, u)       # TASK-017.4 : reflet des pastilles contact
+    await db.commit()
+    return [_out(await _reload(db, u.id)) for u in rows]
+
+
+@router.get("/users/{user_id}/perms")
+async def portal_user_perms(user_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-017.4 : ce que les pastilles contact donnent à cet accès, et quelle pastille donne quoi."""
+    from app.core import portal_perms
+    u = await db.get(PortalUser, user_id)
+    if not u:
+        raise HTTPException(status_code=404, detail="Accès portail introuvable")
+    r = await portal_perms.compute(db, u.contact_id, u.company_id)
+    return {"items": [{"key": k, "label": portal_perms.LABELS[k], "by": r["keys"][k]} for k in portal_perms.KEYS],
+            "create_tickets": True, "poste": r["poste"]}
 
 @router.post("/users", response_model=PortalUserOut, status_code=status.HTTP_201_CREATED)
 async def create_portal_user(payload: PortalUserCreate, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
-    from app.core.portal_access import check_email_free
+    from app.core.portal_access import check_identity_free
     contact = await db.get(Contact, payload.contact_id)
     if not contact:
         raise HTTPException(status_code=404, detail="Contact introuvable")
     if (await db.execute(select(PortalUser.id).where(PortalUser.contact_id == contact.id))).first():
         raise HTTPException(status_code=400, detail="Ce contact a déjà un accès portail")
-    await check_email_free(db, contact.email, contact.id)
+    await check_identity_free(db, contact)          # TASK-017.3 : courriel ou cellulaire
     data = payload.model_dump()
-    pw = data.pop("password")
-    u = PortalUser(**data, hashed_password=hash_password(pw))
+    import secrets
+    given = data.pop("password")
+    pw = given or secrets.token_urlsafe(32)     # TASK-017.2 : sans mot de passe, on se connecte par code
+    u = PortalUser(**data, hashed_password=hash_password(pw), has_password=bool(given))
     db.add(u)
+    await db.flush()
+    from app.core import portal_perms
+    await portal_perms.apply(db, u)        # TASK-017.4 : les privilèges viennent des pastilles contact, pas du formulaire
     await db.commit()
     return _out(await _reload(db, u.id))
 
@@ -1176,9 +1430,15 @@ async def update_portal_user(user_id: uuid.UUID, payload: PortalUserUpdate, db: 
         raise HTTPException(status_code=404, detail="Utilisateur portail introuvable")
     data = payload.model_dump(exclude_unset=True)
     if "password" in data:
-        u.hashed_password = hash_password(data.pop("password"))
+        pw = data.pop("password")
+        if pw:
+            u.hashed_password, u.has_password = hash_password(pw), True
     for k, v in data.items():
+        if k.startswith("can_"):
+            continue                          # TASK-017.4 : privilèges = pastilles contact (une seule source)
         setattr(u, k, v)
+    from app.core import portal_perms
+    await portal_perms.apply(db, u)
     await db.commit()
     return _out(await _reload(db, u.id))
 

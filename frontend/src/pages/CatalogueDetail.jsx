@@ -5,6 +5,10 @@ import api from '../services/api'
 import './CatalogueDetail.css'
 import HistoryButton from '../components/HistoryButton'
 
+// connaissance etait affichee « Matériel » (Philippe 2026-12-04, Travaux d'interconnexions)
+// Philippe 2026-12-04 : « toutes les connaissances sont des services » (service au taux horaire)
+const TYPE_LABELS = { service: 'Service', materiel: 'Matériel', connaissance: 'Service · Connaissance' }
+
 const API_BASE = '/api'   // photos servies sous /api/uploads : visibles au bureau comme a l'exterieur
 
 function InlineField({ label, value, onSave, type = 'text', multiline, options }) {
@@ -96,7 +100,7 @@ export default function CatalogueDetail() {
           <div>
             <h1 className="page-title" style={{ marginBottom: 2 }}>{item.name}</h1>
             <p className="page-sub">
-              <span className={`cat-type-badge ${item.type}`}>{item.type === 'service' ? 'Service' : 'Matériel'}</span>
+              <span className={`cat-type-badge ${item.type}`}>{TYPE_LABELS[item.type] || item.type}</span>
               {' '}{item.price.toFixed(2)} $ CAD
             </p>
           </div>

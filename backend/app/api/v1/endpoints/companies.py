@@ -879,6 +879,9 @@ async def link_contact(company_id: uuid.UUID, payload: ContactCompanyLink, db: A
     contact_name = f"{ct_obj.first_name} {ct_obj.last_name}" if ct_obj else str(payload.contact_id)
     _log(db, company_id, current_user, "contact_linked",
          description=f"Contact « {contact_name} » lié")
+    from app.core import portal_perms                      # TASK-017.4
+    await db.flush()
+    await portal_perms.sync_contact(db, payload.contact_id)
     await db.commit()
     return {"ok": True, "contact_company_id": str(cc.id)}
 
@@ -938,6 +941,10 @@ async def update_contact_link(company_id: uuid.UUID, contact_id: uuid.UUID, payl
         await db.flush()
         for fid in payload.function_ids:
             db.add(ContactCompanyFunction(contact_company_id=cc.id, function_id=fid))
+    if payload.function_ids is not None or payload.is_active is not None:    # TASK-017.4 : privilèges du portail
+        from app.core import portal_perms
+        await db.flush()
+        await portal_perms.sync_contact(db, contact_id)
     await db.commit()
     return {"ok": True}
 
@@ -1184,8 +1191,8 @@ async def delete_company_ring_group(company_id: uuid.UUID, rg_id: uuid.UUID, db:
     await acquire_telephony_lock(db, company_id, "tech", user.id, user.full_name)
     try:
         await sipv_client.delete_ring_group(str(rg_id))
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="SIPV injoignable")
+    except httpx.HTTPError as e:
+        raise _forward_sipv_error(e)  # TASK-S065 : refus « encore utilisé par … » affiché tel quel
 
 
 def _forward_sipv_error(e: httpx.HTTPError) -> HTTPException:
@@ -1236,8 +1243,8 @@ async def update_company_parking_lot(company_id: uuid.UUID, lot_id: uuid.UUID, p
 async def delete_company_parking_lot(company_id: uuid.UUID, lot_id: uuid.UUID, _: User = Depends(get_current_user)):
     try:
         await sipv_client.delete_parking_lot(str(lot_id))
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="SIPV injoignable")
+    except httpx.HTTPError as e:
+        raise _forward_sipv_error(e)  # TASK-S065
 
 
 @router.post("/{company_id}/ring-groups/{rg_id}/members", status_code=status.HTTP_201_CREATED)
@@ -1433,8 +1440,8 @@ async def delete_company_paging_group(company_id: uuid.UUID, pg_id: uuid.UUID, d
     await acquire_telephony_lock(db, company_id, "tech", user.id, user.full_name)
     try:
         await sipv_client.delete_paging_group(str(pg_id))
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="SIPV injoignable")
+    except httpx.HTTPError as e:
+        raise _forward_sipv_error(e)  # TASK-S065
 
 
 @router.post("/{company_id}/paging-groups/{pg_id}/members", status_code=status.HTTP_201_CREATED)
@@ -1899,7 +1906,8 @@ async def company_statement_send(company_id: uuid.UUID, p: StatementSendIn, db: 
     html = (f"<p>Bonjour,</p><p>Voici l'état de compte de {data['company']['name']} au {data['date']} : solde de "
             f"<b>{data['balance']:,.2f} $</b>".replace(",", " ").replace(".", ",") + ".</p><p>Le détail est dans le PDF joint.</p>")
     sent = [a for _, a in to if await _send(a, f"État de compte — {data['company']['name']}", html,
-                                            attachment=(name, content, "pdf"), function="invoices")]
+                                            attachment=(name, content, "pdf"), function="invoices",
+                                            tracking_entity_type="statement", tracking_entity_id=company_id)]   # ouverture suivie (2026-12-04)
     if not sent:
         raise HTTPException(status_code=502, detail="Envoi impossible (boîte des factures ou serveur de courriel)")
     _log(db, company_id, user, "statement_sent", description=f"État de compte envoyé à {', '.join(sent)} (solde {data['balance']:.2f} $)")

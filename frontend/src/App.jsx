@@ -21,9 +21,11 @@ import ConversationDetail from './pages/ConversationDetail'
 import PurchaseOrderDetail from './pages/PurchaseOrderDetail'
 import Commandes from './pages/Commandes'
 import Admin from './pages/Admin'
-import Portal from './pages/Portal'
+import Portal, { PortalCancel } from './pages/Portal'
 import Shop from './pages/Shop'
 import RDV from './pages/RDV'
+import DevisReponse from './pages/DevisReponse'
+import Securite from './pages/Securite'
 import Privacy from './pages/Privacy'
 import { EcomOrderDetail } from './pages/EcomOrders'
 import MyAccount from './pages/MyAccount'
@@ -118,6 +120,7 @@ function InternalApp() {
         <Route path="/sms" element={<Sms />} />
         <Route path="/agenda" element={<Tasks defaultView="month" />} />
         <Route path="/reports" element={<Reports />} />
+        <Route path="/securite" element={<Securite />} />
         <Route path="/server" element={<Server />} />
         <Route path="/bank" element={<Bank />} />
         <Route path="/bank/:id" element={<BankAccountDetail />} />
@@ -141,9 +144,11 @@ function InternalApp() {
 
 const router = createBrowserRouter(createRoutesFromElements(
   <Route>
+    <Route path="/portal/annuler/:token" element={<PortalCancel />} />
     <Route path="/portal/*" element={<Portal />} />
     <Route path="/shop/*" element={<Shop />} />
     <Route path="/rdv" element={<RDV />} />
+    <Route path="/devis-reponse/:token" element={<DevisReponse />} />
     <Route path="/confidentialite" element={<Privacy />} />
     <Route path="/*" element={<InternalApp />} />
   </Route>

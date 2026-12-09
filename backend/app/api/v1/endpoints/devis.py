@@ -1,6 +1,6 @@
 import uuid
 from decimal import Decimal
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
@@ -55,6 +55,9 @@ class DevisOut(BaseModel):
     lines: list[LineOut]
     last_opened_at: datetime | None = None
     open_count: int = 0
+    responded_at: datetime | None = None      # TASK-005.40 : réponse du client (courriel / portail)
+    response_by: str | None = None
+    refusal_reason: str | None = None
 
 
 class DevisListItem(BaseModel):
@@ -151,6 +154,7 @@ async def _build_out(d: Devis, db: AsyncSession) -> DevisOut:
         invoice_id=d.invoice_id,
         lines=[LineOut.model_validate(l) for l in d.lines],
         last_opened_at=last_opened_at, open_count=open_count,
+        responded_at=d.responded_at, response_by=d.response_by, refusal_reason=d.refusal_reason,
     )
 
 
@@ -199,12 +203,14 @@ async def create_devis(payload: DevisCreate, db: AsyncSession = Depends(get_db),
     comp = await db.get(Company, payload.company_id)
     if not comp:
         raise HTTPException(status_code=404, detail="Compagnie introuvable")
+    from app.api.v1.endpoints.settings import devis_valid_days
     today = clock.today()
+    issue = payload.issue_date or today
     d = Devis(
         number=await _next_number(db),
         company_id=payload.company_id,
-        issue_date=payload.issue_date or today,
-        valid_until=payload.valid_until or (today + timedelta(days=30)),
+        issue_date=issue,
+        valid_until=payload.valid_until or (issue + timedelta(days=await devis_valid_days(db))),   # TASK-005.37
         notes=payload.notes,
         apply_tps=payload.apply_tps if payload.apply_tps is not None else comp.is_taxable,
         apply_tvq=payload.apply_tvq if payload.apply_tvq is not None else comp.tvq_applicable,
@@ -221,7 +227,25 @@ async def create_devis(payload: DevisCreate, db: AsyncSession = Depends(get_db),
 
 @router.get("/{devis_id}", response_model=DevisOut)
 async def get_devis(devis_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
-    return await _build_out(await _get_devis(devis_id, db), db)
+    d = await _get_devis(devis_id, db)
+    if d.responded_at and not d.bell_seen_at:          # TASK-005.40 : la réponse du client est vue -> sort de la cloche
+        d.bell_seen_at = datetime.now(timezone.utc)
+        await db.commit()
+        d = await _get_devis(devis_id, db)
+    return await _build_out(d, db)
+
+
+@router.post("/{devis_id}/invoice")
+async def devis_to_invoice(devis_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-005.39 : « du devis, créer la facture » -- facture brouillon avec les lignes du devis, devis accepté."""
+    from app.core import devis_flow
+    d = await _get_devis(devis_id, db)
+    try:
+        inv = await devis_flow.create_invoice(db, d)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await db.commit()
+    return {"invoice_id": str(inv.id), "number": inv.number}
 
 
 @router.get("/{devis_id}/pdf")
@@ -236,18 +260,35 @@ async def download_devis_pdf(devis_id: uuid.UUID, db: AsyncSession = Depends(get
     return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+@router.get("/{devis_id}/preview")
+async def preview_devis(devis_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Le devis affiche dans sa fiche, comme le recoit le client (TASK-005.36, meme principe que la facture)."""
+    from app.core.doc_pdf import devis_html
+    try:
+        return {"html": await devis_html(devis_id, db)}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
 @router.post("/{devis_id}/send", response_model=DevisOut)
 async def send_devis(devis_id: uuid.UUID, payload: SendDevisPayload, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     """Envoie le devis par courriel (pixel de suivi integre -- TASK module Devis)."""
+    from app.core.doc_pdf import generate_devis_pdf
+    from app.core import devis_flow
     d = await _get_devis(devis_id, db)
+    to = payload.to_email.strip()
+    if "@" not in to or " " in to:
+        raise HTTPException(status_code=400, detail=f"Adresse invalide : {to}")
     await send_devis_email(
-        to_email=payload.to_email,
+        to_email=to,
         devis_id=str(d.id),
         devis_number=d.number,
         company_name=d.company.name,
         valid_until=d.valid_until.strftime('%Y-%m-%d'),
         lines=[{"description": l.description, "qty": l.qty, "unit_price": l.unit_price, "line_total": l.line_total} for l in d.lines],
         total=d.total,
+        pdf=await generate_devis_pdf(d.id, db),      # TASK-005.36 : le devis lui-meme joint au courriel
+        response_url=devis_flow.response_link(d.id, to),   # TASK-005.40 : Accepter / Refuser (lien signé pour cette adresse)
     )
     if d.status == "brouillon":
         d.status = "envoye"

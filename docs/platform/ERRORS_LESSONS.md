@@ -1667,3 +1667,33 @@ Document canonique — `docs/platform/`, dépôt ERPCRM. Erreurs significatives 
 **Correction** : résultat vérifié identique à ce que la lecture automatique aurait fait seule (client du reçu + règle de la période : MRST → INV-112270, KIKO → INV-112298) ; gardé, signalé à Philippe.
 
 **Leçon (à ne pas refaire)** : avant un essai « annulé », chercher `commit` dans toute la chaîne appelée (`grep -n "db.commit" endpoints/bank.py`) ; tout ce qui passe par `match_transaction`/`create_split` écrit pour de vrai. Tester les fonctions en lecture seule une par une (ex. `checked_numbers`, `_linked_by_client`), jamais `match()` complet.
+
+## TASK-006.54 — Zéko répond à un message écrit au contact, propose d'autres clients en boucle, puis invente un courriel
+
+**2026-12-02** — Ticket-11040 (ScopServ, Evangelos Giannakis ; cliente finale Gestion Nadeau, absente d'ERPCRM). « Evangelos, est-ce que tu me donnes son courriel… » : Zéko l'a pris pour une question à lui, a cherché « Gestion Nadeau » (lu dans le courriel du client) et a proposé 3 fois ABC Gestion parasitaire / Sanscartier / Immo 1ère / Danau (mot commun « Gestion »), malgré deux corrections. Colère de Philippe.
+
+**Cause réelle** : (1) Zéko répond à chaque message du technicien et rien ne distinguait un message adressé au contact ; (2) la recherche tolérante rend tout ce qui a un mot en commun, sur tout ERPCRM ; (3) aucune garde contre la répétition. En corrigeant (2), le rejeu a montré pire : le modèle a inventé « linda.nadeau@gestionnadeau.com ».
+
+**Correction** : adresse au contact, périmètre de la compagnie du ticket, répétition et courriel/téléphone inventé, tous vérifiés par le programme ; texte du fil de ticket retenu jusqu'à la vérification (voir PLATFORM_TASKS TASK-006.54).
+
+**Leçon (à ne pas refaire)** : même pattern que TASK-006.7 — avec gpt-oss:20b, une consigne ne suffit pas ; ce qui doit être juste se fait dans le code. Et retirer une mauvaise option au modèle peut le pousser à inventer : rejouer le vrai fil APRÈS chaque garde, plusieurs fois, et vérifier que toute donnée de contact dans la réponse vient d'une source.
+
+## TASK-063 — Redémarrage d'ERPCRM bloqué 90 s par les connexions en direct ouvertes (2026-12-06)
+
+**2026-12-06** — Constructeur de configuration (étape 3) : après le retrait de `telephony_locks` de la liste ignorée de `core/live_events.py`, `sudo systemctl restart erpcrm-backend erpcrm-backend-tls` est resté en « deactivating » de 21:50:57 à 21:52:27 : uvicorn attendait la fermeture des flux `GET /api/v1/events` ouverts (écrans ERPCRM, plus mon flux d'essai) ; systemd l'a tué au bout de `TimeoutStopUSec` = 90 s. ERPCRM (8010) indisponible environ 1 min 30, en soirée. Les redémarrages précédents de la même journée avaient pris ~6 s.
+
+**Cause réelle** : un flux d'événements (TASK-058) ne se termine pas tout seul à l'arrêt ; uvicorn attend les connexions actives avant de quitter. Plus il y a d'écrans ouverts sur des pages branchées au direct, plus le risque est grand. Corrigé le 2026-12-06 (GO de Philippe) : fichiers d'ajout systemd `/etc/systemd/system/erpcrm-backend.service.d/arret-rapide.conf` et `erpcrm-backend-tls.service.d/arret-rapide.conf` : uvicorn `--timeout-graceful-shutdown 5`, `TimeoutStopSec=15`. Vérifié : redémarrage avec un flux `/events` ouvert = 6 s (avant : 90 s), API 8010 et 8011 = 200.
+
+**Leçon (à ne pas refaire)** : un redémarrage d'ERPCRM n'est pas instantané quand des écrans sont ouverts : surveiller qu'il revient (`systemctl is-active` jusqu'à `active`) et le dire tout de suite si ça bloque, au lieu de supposer les 6 s habituelles ; ne pas laisser de flux d'essai (`curl -N /events`) ouvert pendant un redémarrage.
+
+**2026-12-07** — Notes de chantier affichées dans l'outil final : la carte montrait en orange « ce réglage du poste ne s'applique pas encore (changement de routage prévu…) » et des pastilles d'avertissement sur presque tous les blocs. Philippe : « on est en train de bâtir un outil final, si le client voit ça … ça fait extrêmement peur ». Même défaut de précision : changer seulement le nombre de coups marquait aussi la messagerie « Modifié ».
+
+**Cause réelle** : (1) j'ai traité l'écran comme un endroit pour dire la vérité du chantier, alors que c'est le produit que le client verra ; (2) le marquage « modifié » était posé sur tout le lien changé au lieu de comparer ce qui change vraiment (destination ou coups).
+
+**Leçon (à ne pas refaire)** : un écran du produit ne montre que l'état de la configuration du client (vraies erreurs), jamais l'état du développement ; les trous du chantier vont dans PLATFORM_TASKS et se disent à Philippe dans la conversation. Un marquage « modifié » compare la valeur réelle à la valeur du brouillon, partie par partie.
+
+**2026-12-07** — Essais dans le navigateur sur AAA Compagnie test pendant que Philippe y construisait son plan, avec son identité (jeton à son nom) : mon « Terminer » de fin d'essai a rendu SON verrou d'édition (même personne pour le serveur), et mon changement d'essai (touche 5 de « Service » vers un réceptionniste d'essai, supprimé ensuite) s'est retrouvé dans SON brouillon. Repéré en relisant le brouillon (changements que je n'avais pas faits) et les journaux (ses requêtes venaient de 104.22.14.12, Cloudflare) ; retiré seulement mon changement, verrou remis.
+
+**Cause réelle** : j'ai supposé être seul sur la compagnie d'essai ; le brouillon et le verrou sont par compagnie et je me sers de l'identité de Philippe.
+
+**Leçon (à ne pas refaire)** : avant un essai qui touche le brouillon ou le verrou, lire l'état (`GET …/builder`) : verrou tenu ou brouillon modifié récemment = Philippe y travaille → ne pas faire l'essai là (ou le prévenir) ; ne jamais rendre un verrou que je n'ai pas pris moi-même ; après l'essai, retirer seulement mes changements, un par un.

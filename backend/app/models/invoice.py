@@ -82,7 +82,7 @@ class InvoiceLine(Base):
     invoice_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False)
     catalogue_item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("catalogue_items.id", ondelete="SET NULL"))
 
-    description: Mapped[str] = mapped_column(String(500), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)          # TASK-005.38 : nom + description
     qty: Mapped[Decimal] = mapped_column(Numeric(12, 4), default=Decimal("1.0"))
     unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"))
     line_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"))

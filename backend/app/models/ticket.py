@@ -37,6 +37,8 @@ class Ticket(Base):
     # TASK-006.33 : demande du client que Zeko regle (core/zeko_request.py) : {etat, action, valeurs, question, resultat...}
     zeko_request: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     is_billable: Mapped[bool] = mapped_column(Boolean, default=False)
+    # TASK-006.58 : bouton PR actif -> les nouvelles périodes de chrono sont du temps PR (non facturable)
+    pr_mode: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     # Service facture, choisi une fois pour tout le ticket (TASK-006.5, 2026-10-17) -- plus de service par note.
     catalogue_item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("catalogue_items.id", ondelete="SET NULL"), nullable=True)
     # Temps deja facture (secondes) : un ticket rouvert ne facture que le temps ajoute depuis.
@@ -138,6 +140,8 @@ class TicketTimePeriod(Base):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Pourquoi elle s'est arretee : pause, fermeture, autre_ticket (pause choisie au demarrage d'un autre), attente_client
     stop_source: Mapped[str | None] = mapped_column(String(30))
+    # TASK-006.58 : « travail » ou « pr » (relations publiques : questions, prévente — jamais facturé, compté pour les statistiques)
+    kind: Mapped[str] = mapped_column(String(10), default="travail", server_default="travail", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     ticket: Mapped["Ticket"] = relationship("Ticket", back_populates="periods")

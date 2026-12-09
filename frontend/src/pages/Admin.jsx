@@ -10,10 +10,11 @@ import { invalidateFeatures } from '../hooks/useFeatures'
 import MailboxesPanel from '../components/MailboxesPanel'
 import MailRulesPanel from '../components/MailRules'
 import CompanySettingsPanel from '../components/CompanySettingsPanel'
+import PortalSecurityPanel from '../components/PortalSecurityPanel'
 import JournalPanel from '../components/JournalPanel'
 import PastillesPanel from '../components/PastillesPanel'
 import SpecialtiesPanel from '../components/SpecialtiesPanel'
-import { askConfirm } from '../components/Dialog'
+import { askConfirm, showAlert } from '../components/Dialog'
 import BankRulesPanel from '../components/BankRulesPanel'
 import AudioDevicesPanel from '../components/AudioDevicesPanel'
 import ZekoProposals from '../components/ZekoProposals'
@@ -23,44 +24,6 @@ const ROLE_LABELS = { admin: 'Admin', manager: 'Gérant', tech: 'Technicien', bi
 const ROLE_COLORS = { admin: '#DC2626', manager: '#7C3AED', tech: 'var(--brand)', billing: '#059669', readonly: 'var(--c-muted)' }
 
 const fmtDate = s => s ? parseDay(s).toLocaleDateString('fr-CA', { year:'numeric', month:'short', day:'numeric' }) : '—'
-
-// Arbre de privilèges (TASK-S053) : cocher le "maître" d'une branche coche/décoche
-// aussi tous ses sous-items en un clic (cascade), révèle/cache la branche
-// (progressive disclosure — "un scroll down avec l'arbre d'option"), et chaque
-// sous-item reste éditable individuellement après coup sans affecter les autres.
-function PermissionBranch({ masterKey, masterLabel, items, form, onChange, headerBg, headerColor }) {
-  const [expanded, setExpanded] = useState(!!form[masterKey])
-  useEffect(() => { if (form[masterKey]) setExpanded(true) }, [form[masterKey]])
-  const checkedCount = items.filter(([k]) => form[k]).length
-
-  function toggleMaster(checked) {
-    onChange(masterKey, checked)
-    items.forEach(([k]) => onChange(k, checked))
-    setExpanded(checked)
-  }
-
-  return (
-    <div style={{ background: headerBg || 'var(--c-surface-2)', border: `1px solid ${headerColor ? headerColor + '55' : 'var(--c-border)'}`, borderRadius: 8, padding: '12px 16px', marginBottom: 12 }}>
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: headerColor || 'var(--c-text-2)', cursor: 'pointer' }}>
-        <input type="checkbox" checked={!!form[masterKey]} onChange={e => toggleMaster(e.target.checked)} />
-        <span style={{ flex: 1 }} onClick={e => { e.preventDefault(); setExpanded(v => !v) }}>{masterLabel}</span>
-        <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--c-faint)' }}>
-          {checkedCount}/{items.length} · {expanded ? '▾' : '▸'}
-        </span>
-      </label>
-      {expanded && (
-        <div style={{ marginLeft: 26, marginTop: 8 }}>
-          {items.map(([key, label]) => (
-            <label key={key} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, marginBottom: 6, cursor: 'pointer' }}>
-              <input type="checkbox" checked={!!form[key]} onChange={e => onChange(key, e.target.checked)} />
-              {label}
-            </label>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
 
 const TABS = ['Utilisateurs', 'Portail client', 'Intégrations', 'Zéko', 'Backup cloud', 'Configuration générale', 'Deuxième cerveau', 'Entreprise', 'Journal', 'Privilèges']
 // Slugs stables (pas l'index) pour que l'URL survive un reordonnancement de TABS.
@@ -100,7 +63,7 @@ export default function Admin() {
       <div className="adm-body">
         {tab === 0 && <UsersPanel />}
         {tab === 1 && <PortalUsersPanel />}
-        {tab === 2 && <><MailboxesPanel /><IntegrationsPanel /><SmsSettingsPanel /><VoipServersPanel /></>}
+        {tab === 2 && <><MailboxesPanel /><IntegrationsPanel /><SmsSettingsPanel /><VoipServersPanel /><PortalSecurityPanel /></>}
         {tab === 3 && <ZekoAdmin initial={searchParams.get('section')} />}
         {tab === 4 && <BackupPanel />}
         {tab === 5 && <ConfigPanel initial={OLD_TABS[searchParams.get('tab')] || searchParams.get('section')} />}
@@ -239,7 +202,7 @@ function AgendaSettingsPanel() {
 // Configuration generale (2026-10-16, Philippe : « on a des options générales pour ticket aussi, on pourrait les
 // rassembler dans un onglet config générale ») -- factures : conditions de paiement
 // Configuration generale (2026-10-16, Philippe) : tous les reglages generaux au meme endroit, en sous-onglets
-const CONFIG_TABS = [['general', 'Général'], ['factures', 'Factures'], ['paiements', 'Méthodes de paiement'], ['tickets', 'Tickets'], ['pastilles', 'Pastilles'], ['specialisations', 'Spécialisations'], ['audio', 'Appareils audio'], ['agenda', 'Agenda'], ['notifications', 'Notifications'], ['securite', 'Sécurité']]
+const CONFIG_TABS = [['general', 'Général'], ['factures', 'Factures'], ['paiements', 'Méthodes de paiement'], ['tickets', 'Tickets'], ['pastilles', 'Pastilles entreprise'], ['specialisations', 'Pastilles contact'], ['audio', 'Appareils audio'], ['agenda', 'Agenda'], ['notifications', 'Notifications'], ['securite', 'Sécurité']]
 function ConfigPanel({ initial }) {
   const [sub, setSub] = useState(CONFIG_TABS.some(([k]) => k === initial) ? initial : 'general')
   return (
@@ -247,7 +210,7 @@ function ConfigPanel({ initial }) {
       <div className="filter-tabs" style={{ marginBottom: 18, flexWrap: 'wrap' }}>
         {CONFIG_TABS.map(([k, l]) => <button key={k} className={`filter-tab${sub === k ? ' active' : ''}`} onClick={() => setSub(k)}>{l}</button>)}
       </div>
-      {sub === 'general' && <CompanySettingsPanel only="general" />}
+      {sub === 'general' && <><CompanySettingsPanel only="general" /><div style={{ height: 24 }} /><DevisSettingsPanel /></>}
       {sub === 'factures' && <><InvoiceSettingsPanel /><div style={{ height: 24 }} /><CompanySettingsPanel only="factures" /></>}
       {sub === 'paiements' && <PaymentMethodsPanel />}
       {sub === 'tickets' && <TicketsSettingsPanel />}
@@ -438,6 +401,32 @@ function NotificationsSettingsPanel() {
     </div>
   )
 }
+
+// TASK-005.37 (Philippe, 2026-12-04) : date d'échéance des devis
+function DevisSettingsPanel() {
+  const [days, setDays] = useState('')
+  const [saved, setSaved] = useState(false)
+  const [saving, setSaving] = useState(false)
+  useEffect(() => { api.get('/v1/settings').then(r => setDays(String(r.data.devis_valid_days))) }, [])
+  async function save() {
+    setSaving(true); setSaved(false)
+    try { await api.put('/v1/settings', { devis_valid_days: parseInt(days) }); setSaved(true) } finally { setSaving(false) }
+  }
+  return (
+    <div>
+      <div className="adm-panel-header"><span className="adm-count">Devis</span></div>
+      <p style={{ color: 'var(--c-muted)', fontSize: 13, marginBottom: 16 }}>
+        Un devis est valide ce nombre de jours après sa date (« Valide jusqu'au » sur le devis). S'applique aux nouveaux devis ; la date reste modifiable sur chaque devis.
+      </p>
+      <div className="form-group" style={{ maxWidth: 260 }}>
+        <label>Validité des devis (jours)</label>
+        <input type="number" min="1" max="365" value={days} onChange={e => { setDays(e.target.value); setSaved(false) }} />
+      </div>
+      <button className="btn-primary" onClick={save} disabled={saving || !(parseInt(days) >= 1)}>{saving ? '...' : saved ? '✓ Enregistré' : 'Enregistrer'}</button>
+    </div>
+  )
+}
+
 
 function InvoiceSettingsPanel() {
   const [days, setDays] = useState('')
@@ -1742,7 +1731,10 @@ function PortalUsersPanel() {
                 </button>
               </td>
               <td style={{ color: 'var(--c-faint)', fontSize: 13 }}>{fmtDate(u.last_login)}</td>
-              <td><button className="adm-del-btn" onClick={() => deleteUser(u)}>✕</button></td>
+              <td style={{ whiteSpace: 'nowrap' }}>
+                <button className="btn-secondary" style={{ fontSize: 12, marginRight: 6 }} title="Courriel d'invitation (adresse du portail, connexion par code)"
+                  onClick={async () => { try { const r = await api.post(`/v1/portal/users/${u.id}/invite`); showAlert(`Invitation envoyée à ${r.data.to}`) } catch (e) { showAlert(e.response?.data?.detail || 'Invitation impossible') } }}>📧 Inviter</button>
+                <button className="adm-del-btn" onClick={() => deleteUser(u)}>✕</button></td>
             </tr>
           ))}
           {users.length === 0 && <tr><td colSpan={6} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: '24px 0' }}>Aucun accès portail.</td></tr>}
@@ -1784,12 +1776,12 @@ function PortalUserModal({ onClose, onSaved }) {
   const picked = contacts.find(c => c.id === form.contact_id)
 
   async function save() {
-    if (!form.company_id || !form.contact_id || !form.password) { setError('Tous les champs obligatoires'); return }
+    if (!form.company_id || !form.contact_id) { setError('Compagnie et contact requis'); return }   // TASK-017.2 : mot de passe facultatif
     if (!picked?.email) { setError('Ce contact n’a pas de courriel : ajoutez-le à sa fiche, il sert à se connecter au portail'); return }
     setSaving(true)
     setError('')
     try {
-      const r = await api.post('/v1/portal/users', form)
+      const r = await api.post('/v1/portal/users', { ...form, password: form.password || null })
       onSaved(r.data)
     } catch (e) {
       setError(e.response?.data?.detail || 'Erreur')
@@ -1817,51 +1809,8 @@ function PortalUserModal({ onClose, onSaved }) {
           {picked && <div style={{ fontSize: 12, color: picked.email ? 'var(--c-muted)' : '#DC2626', marginTop: 4 }}>
             {picked.email ? `Se connectera avec ${picked.email} — le courriel de sa fiche : s’il change dans la fiche, sa connexion suit.` : 'Aucun courriel dans sa fiche : ajoutez-le d’abord.'}</div>}
         </div>
-        <div className="form-group"><label>Mot de passe *</label><input type="password" value={form.password} onChange={e => f('password', e.target.value)} /></div>
-        <div style={{ background: 'var(--c-surface-2)', border: '1px solid var(--c-border)', borderRadius: 8, padding: '12px 16px', marginBottom: 12 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--c-muted)', marginBottom: 8 }}>PERMISSIONS</div>
-          {[
-            ['can_view_invoices', 'Voir les factures'],
-            ['can_view_tickets', 'Voir les tickets'],
-            ['can_create_tickets', 'Créer des tickets'],
-            ['can_view_equipment', 'Voir l\'inventaire'],
-            ['can_unlock_access', 'Débloquer les accès de sa compagnie (collègues bloqués après des mauvais mots de passe)'],
-          ].map(([key, label]) => (
-            <label key={key} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, marginBottom: 6, cursor: 'pointer' }}>
-              <input type="checkbox" checked={form[key]} onChange={e => f(key, e.target.checked)} />
-              {label}
-            </label>
-          ))}
-        </div>
-        <PermissionBranch
-          masterKey="can_view_own_extension" masterLabel="TÉLÉPHONIE — MON POSTE"
-          form={form} onChange={f} headerColor="var(--c-text-2)"
-          items={[
-            ['can_edit_extension_name', 'Modifier le nom affiché de son poste'],
-            ['can_edit_call_forward', 'Gérer ses renvois d\'appel'],
-            ['can_edit_dnd', 'Activer/désactiver Ne pas déranger'],
-            ['can_edit_voicemail', 'Gérer ses options de messagerie vocale'],
-            ['can_edit_call_plan', 'Gérer son plan d\'appel (Canada/US/international/payants)'],
-            ['can_view_own_cdr', 'Voir son historique d\'appels personnel'],
-            ['can_view_voicemail_messages', 'Écouter ses messages vocaux'],
-            ['can_receive_alerts', 'Recevoir les alertes (poste hors ligne, etc.)'],
-          ]}
-        />
-        <PermissionBranch
-          masterKey="can_manage_telephony" masterLabel="TÉLÉPHONIE — GESTIONNAIRE (toute la compagnie)"
-          form={form} onChange={f} headerBg="var(--c-tint-amber)" headerColor="var(--c-on-amber)"
-          items={[
-            ['can_manage_ivr', 'Gérer les menus IVR'],
-            ['can_manage_groups', 'Gérer les groupes d\'appel / ring groups'],
-            ['can_manage_audio_prompts', 'Gérer les messages audio / musique d\'attente'],
-            ['can_view_company_cdr', 'Voir l\'historique d\'appels de toute la compagnie'],
-          ]}
-        />
-        <div style={{ marginTop: -6, marginBottom: 12 }}>
-          <div style={{ fontSize: 12, color: 'var(--c-on-amber)' }}>
-            Jamais exposé au client, peu importe ces permissions : trunks, routes sortantes, DIDs principaux, 911, sécurité.
-          </div>
-        </div>
+        <div className="form-group"><label>Mot de passe (facultatif : connexion par code reçu par courriel ou texto)</label><input type="password" value={form.password} onChange={e => f('password', e.target.value)} /></div>
+        <div style={{ fontSize: 12, color: 'var(--c-muted)', marginBottom: 12 }}>Ses privilèges au portail viennent de ses pastilles contact dans cette compagnie (Administration → Configuration générale → Pastilles contact).</div>
         <div className="modal-actions">
           <button className="btn-secondary" onClick={onClose}>Annuler</button>
           <button className="btn-primary" onClick={save} disabled={saving}>{saving ? '...' : 'Créer'}</button>

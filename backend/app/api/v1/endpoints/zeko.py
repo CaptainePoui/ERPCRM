@@ -4,6 +4,7 @@ le texte apparait mot par mot ; Zeko lit ERPCRM avec ses outils (core/zeko_tools
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -951,6 +952,65 @@ def _ticket_history(t: Ticket) -> list[dict]:
     return out
 
 
+_GREETING = ("bonjour", "salut", "allo", "hello", "hi", "re", "rebonjour")
+
+
+async def _addressed_to_contact(db, t: Ticket) -> str | None:
+    """TASK-006.54 (Philippe 2026-12-02) : « Evangelos, est-ce que tu me donnes son courriel… » est écrit au contact,
+    pas à Zéko. Le dernier message du technicien commence par le nom d'un contact du ticket suivi d'une virgule ou d'un
+    deux-points (« Salut Evangelos, » aussi) -> son nom ; sinon None. Tolère la dictée (« Évangélises »). Vérifié par le
+    programme : le modèle prenait la question pour lui et cherchait la cliente dans ERPCRM."""
+    import re, difflib
+    from app.core.ticket_appointments import ticket_contact_ids
+    from app.models.contact import Contact
+    last = t.messages[-1] if t.messages else None
+    if not last or last.author_kind != "tech":
+        return None
+    heads = []                  # une ligne qui commence par « Nom, » (le 2026-12-02 : une note, puis « Evangelos, … »)
+    for line in _plain(last.body).splitlines():
+        m = re.match(r"\s*([^,:]{2,40}?)\s*[,:]", line)
+        words = re.findall(r"[a-z]+", m.group(1)) if m else []
+        if words and words[0] in _GREETING:
+            words = words[1:]
+        if 1 <= len(words) <= 2 and "zeko" not in words:
+            heads.append(" ".join(words))
+    if not heads:
+        return None
+    for cid in await ticket_contact_ids(db, t):
+        c = await db.get(Contact, cid)
+        if not c:
+            continue
+        for n in {_plain(c.first_name), _plain(c.last_name), _plain(f"{c.first_name} {c.last_name}")}:
+            n = n.strip()
+            if len(n) > 2 and any(difflib.SequenceMatcher(None, h, n).ratio() >= 0.75 for h in heads):
+                return f"{c.first_name} {c.last_name}".strip()
+    return None
+
+
+def _repeats(t: Ticket, text: str) -> bool:
+    """TASK-006.54 : « il se tait ou essaie quelque chose d'autre » -- une réponse presque pareille à une réponse de Zéko
+    déjà dans ce fil n'est pas gardée (le 2026-12-02 il a reposé 3 fois la même question malgré deux corrections)."""
+    import difflib
+    new = _plain(text)
+    return bool(new.strip()) and any(difflib.SequenceMatcher(None, new, _plain(m.body)).ratio() >= 0.6
+                                     for m in t.messages if m.author_kind == "zeko")
+
+
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_PHONE = re.compile(r"(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}")
+
+
+def _invented(text: str, messages: list) -> bool:
+    """TASK-006.54 : un courriel ou un téléphone dans la réponse qui n'est nulle part dans ce que Zéko a reçu (consigne,
+    fil du ticket, résultats d'outils) est inventé. Rejeu du 2026-12-02 : « linda.nadeau@gestionnadeau.com », qui
+    n'existe nulle part. Vérifié par le programme : la réponse n'est pas montrée."""
+    known = " ".join(_text(m.get("content")) for m in messages)
+    emails = {e.lower().rstrip(".") for e in _EMAIL.findall(known)}
+    phones = {re.sub(r"\D", "", p)[-10:] for p in _PHONE.findall(known)}
+    return (any(e.lower().rstrip(".") not in emails for e in _EMAIL.findall(text or ""))
+            or any(re.sub(r"\D", "", p)[-10:] not in phones for p in _PHONE.findall(text or "")))
+
+
 @router.post("/tickets/{ticket_id}/reply")
 async def ticket_reply(ticket_id: uuid.UUID, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Zeko repond dans le fil du ticket au dernier message du technicien."""
@@ -965,6 +1025,9 @@ async def ticket_reply(ticket_id: uuid.UUID, db: AsyncSession = Depends(get_db),
             t = (await s.execute(select(Ticket).options(
                 selectinload(Ticket.company), selectinload(Ticket.messages).selectinload(TicketMessage.user),
                 selectinload(Ticket.messages).selectinload(TicketMessage.attachments)).where(Ticket.id == ticket_id))).scalar_one()
+            if await _addressed_to_contact(s, t):    # écrit au contact du ticket : Zéko se tait (TASK-006.54)
+                yield _sse({"type": "fin"})
+                return
             system, tool_list, ext = await _setup(current_user)
             system += (f"\n\nTu es dans le fil du ticket {zeko_tools.ticket_no(t)} « {t.title} » du client {t.company.name} "
                        f"(statut {zeko_tools.STATUS_FR.get(t.status, t.status)}). Le technicien y note son intervention ; réponds à son dernier message. "
@@ -976,21 +1039,45 @@ async def ticket_reply(ticket_id: uuid.UUID, db: AsyncSession = Depends(get_db),
                        f"Les boutons du ticket « En attente d'une réponse », « Envoyer le résumé » et « Fermer » envoient eux-mêmes au "
                        f"client un courriel avec toute l'histoire du ticket ; les notes du technicien y sont réécrites pour le client "
                        f"et le courriel part dès que ce texte est prêt ; aucune règle de courriel n'est nécessaire. Ne dis jamais "
-                       f"autre chose sur ces courriels.")
+                       f"autre chose sur ces courriels. "
+                       # TASK-006.54
+                       f"Tu restes dans la compagnie de ce ticket : ne cherche ni ne propose aucune autre compagnie, sauf si le "
+                       f"technicien te le demande lui-même. Une personne ou une entreprise nommée dans la demande du client mais "
+                       f"absente d'ERPCRM (le client d'un partenaire) est normale : ne la cherche pas. Ne repose jamais une "
+                       f"question à laquelle le technicien a déjà répondu ou qu'il a écartée : s'il te corrige, essaie autre "
+                       f"chose ou réponds seulement « Compris. ».")
             if t.description:
                 system += f"\nDemande initiale : {t.description[:800]}"
             system += "\n" + await _ticket_people(s, t)
             # TASK-015.21 : le client et le contact du ticket (avant, Zeko ne les avait pas et prenait le technicien)
             zeko_tools.FOCUS.set((t.company_id, t.contact_id))
             zeko_tools.TICKET.set(t.id)
+            last = t.messages[-1] if t.messages else None
+            zeko_tools.ASKED.set(last.body if last and last.author_kind == "tech" else "")
             messages = [{"role": "system", "content": system}] + _ticket_history(t)
 
+            kept = {}
+
             async def save(role, content, **kw):
-                if role == "assistant" and content and not kw.get("tool_calls"):
+                # TASK-006.54 : réponse répétée ou avec un courriel/téléphone inventé -> ni gardée ni montrée (Zéko se tait)
+                if role == "assistant" and content and not kw.get("tool_calls") and not _repeats(t, content) \
+                        and not _invented(content, messages):
                     s.add(TicketMessage(ticket_id=ticket_id, user_id=None, author_kind="zeko", body=content))
                     await s.commit()
+                    kept["ok"] = True
 
+            # le texte est retenu jusqu'à la fin (réponses courtes) : rien d'inventé ou de répété ne s'affiche, même un instant
+            held = []
             async for chunk in _turn(s, messages, tool_list, ext, user_id, None, save):
+                kind = json.loads(chunk[6:]).get("type") if chunk.startswith("data: ") else None
+                if kind == "texte":
+                    held.append(chunk)
+                    continue
+                if kind == "outil":
+                    held = []                 # texte écrit avant un outil : l'écran l'efface aussi
+                if kind == "fin" and kept.get("ok"):
+                    for h in held:
+                        yield h
                 yield chunk
 
     return _stream(produce)

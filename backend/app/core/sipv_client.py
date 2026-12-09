@@ -17,6 +17,20 @@ logger = logging.getLogger(__name__)
 _CA_PATH = "/home/simpleip/erpcrm/backend/certs/ca.pem"
 
 
+def refused(e: "httpx.HTTPError"):
+    """TASK-S065 : un refus de SIPV (4xx, ex. « encore utilisé par … ») est rendu tel quel ; sinon None (l'appelant
+    garde son message « SIPV injoignable »)."""
+    from fastapi import HTTPException
+    if isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500:
+        try:
+            detail = e.response.json().get("detail")
+        except Exception:
+            detail = None
+        if isinstance(detail, str):
+            return HTTPException(status_code=e.response.status_code, detail=detail)
+    return None
+
+
 def _headers() -> dict:
     return {"X-Api-Key": settings.ERPCRM_API_KEY}
 
@@ -1318,3 +1332,83 @@ async def internal_devices(method: str, path: str, json: dict | None = None) -> 
             return resp.status_code, resp.json()
         resp.raise_for_status()
         return resp.status_code, resp.json()
+
+
+# ── Moteur de configuration téléphonique (TASK-063 / TASK-S065) ───────────────
+async def get_flow_roots(tenant_id: str) -> dict:
+    """Numéros de la compagnie (points de départ de la carte) + vérification des règles."""
+    async with _client() as client:
+        resp = await client.get(f"{settings.SIPV_API_URL}/api/v1/flows/tenant/{tenant_id}", headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def get_did_flow(did_id: str, tenant_id: str) -> dict:
+    """Carte calculée d'un numéro ; tenant_id = isolation (404 si le numéro est à une autre compagnie)."""
+    async with _client() as client:
+        resp = await client.get(f"{settings.SIPV_API_URL}/api/v1/flows/did/{did_id}", params={"tenant_id": tenant_id}, headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def get_flow_catalog() -> list:
+    async with _client() as client:
+        resp = await client.get(f"{settings.SIPV_API_URL}/api/v1/flows/catalog", headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def get_usages(kind: str, resource_id: str, tenant_id: str) -> dict:
+    """Relations d'une ressource dans les deux sens (qui l'utilise / ce qu'elle utilise)."""
+    async with _client() as client:
+        resp = await client.get(f"{settings.SIPV_API_URL}/api/v1/usages/{kind}/{resource_id}", params={"tenant_id": tenant_id}, headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def preview_did_flow(did_id: str, tenant_id: str, edits: list) -> dict:
+    """Carte d'un numéro avec le brouillon par-dessus (TASK-063 étape 3)."""
+    async with _client() as client:
+        resp = await client.post(f"{settings.SIPV_API_URL}/api/v1/flows/did/{did_id}/preview",
+                                 json={"tenant_id": tenant_id, "edits": edits}, headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def check_flow_draft(tenant_id: str, edits: list) -> dict:
+    async with _client() as client:
+        resp = await client.post(f"{settings.SIPV_API_URL}/api/v1/flows/tenant/{tenant_id}/check", json={"edits": edits}, headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def apply_flow_draft(tenant_id: str, edits: list, actor: str) -> dict:
+    """Écrit tout le brouillon dans SIPV d'un coup (tout ou rien) ; actor = nom pour le journal de SIPV."""
+    async with _client() as client:
+        resp = await client.post(f"{settings.SIPV_API_URL}/api/v1/flows/tenant/{tenant_id}/apply",
+                                 json={"edits": edits, "actor": actor}, headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def get_flow_library(tenant_id: str) -> list:
+    async with _client() as client:
+        resp = await client.get(f"{settings.SIPV_API_URL}/api/v1/flows/tenant/{tenant_id}/library", headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def get_extension_details(ext_id: str, tenant_id: str) -> dict:
+    """« Inspecter le poste » (TASK-063) : boîte vocale, renvois, ne pas déranger, horaire."""
+    async with _client() as client:
+        resp = await client.get(f"{settings.SIPV_API_URL}/api/v1/flows/extension/{ext_id}", params={"tenant_id": tenant_id}, headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+
+# ── Groupes de numéros (TASK-063, 2026-12-09) ─────────────────────────────────
+async def number_groups_call(method: str, tenant_id: str, path: str = "", json: dict | None = None):
+    async with _client() as client:
+        resp = await client.request(method, f"{settings.SIPV_API_URL}/api/v1/flows/tenant/{tenant_id}/number-groups{path}", json=json, headers=_headers())
+        resp.raise_for_status()
+        return resp.json()

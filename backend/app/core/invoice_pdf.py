@@ -283,6 +283,8 @@ async def generate_invoice_pdf(invoice_id, db: AsyncSession, html_only: bool = F
     rows = ""
     for n, ln in enumerate(sorted(inv.lines, key=lambda l: l.sort_order or 0), 1):
         name, _, desc = (ln.description or "").partition(" — ")
+        if not desc.strip() and ln.catalogue_item and ln.catalogue_item.description:
+            desc = ln.catalogue_item.description          # TASK-005.38 : comme le devis, la description de l'article
         img = ""
         url = (ln.catalogue_item.image_url if ln.catalogue_item and ln.catalogue_item.image_url else imgs.get(name.strip().lower()))
         if url:
@@ -291,7 +293,7 @@ async def generate_invoice_pdf(invoice_id, db: AsyncSession, html_only: bool = F
                 img = f'<img src="{_uri(f, html_only)}">'
         nt = '<div class="nt">Non taxable</div>' if ln.is_taxable is False else ""
         rows += (f'<tr><td class="n">{n}</td><td><div class="item">{img}<div><div class="t">{_esc(name)}</div>'
-                 f'<div class="d">{_esc(desc.strip())}</div>{nt}</div></div></td>'
+                 f'<div class="d">{_esc(desc.strip()).replace(chr(10), "<br>")}</div>{nt}</div></div></td>'
                  f'<td class="r">{float(ln.qty):g}</td><td class="r">{_money(ln.unit_price)}</td><td class="r">{_money(ln.line_total)}</td></tr>')
 
     sums = f'<tr><td class="k">Sous-total</td><td>{_money(inv.subtotal)}</td></tr>'

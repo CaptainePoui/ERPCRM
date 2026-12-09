@@ -260,6 +260,48 @@ FOCUS: contextvars.ContextVar = contextvars.ContextVar("zeko_focus", default=(No
 TICKET: contextvars.ContextVar = contextvars.ContextVar("zeko_ticket", default=None)
 
 
+# TASK-006.54 (Philippe 2026-12-02, Ticket-11040) : « il ne propose rien d'ERPCRM à l'extérieur de la compagnie… seulement si
+# je lui demande ». Dans un ticket : texte du DERNIER message du technicien (jamais la réponse du client) ; hors ticket : None.
+ASKED: contextvars.ContextVar = contextvars.ContextVar("zeko_asked", default=None)
+
+
+def _asked_for(name) -> bool:
+    """Hors ticket : toujours permis. Dans un ticket : chercher hors de la compagnie du ticket seulement si le technicien
+    a écrit lui-même ce nom (chacun de ses mots de 3 lettres et plus) dans son dernier message. Vérifié par le programme :
+    le 2026-12-02, le modèle cherchait « Gestion Nadeau » (lu dans le courriel du client) et proposait 4 autres clients."""
+    import re
+    said = ASKED.get()
+    if said is None:
+        return True
+    words = [w for w in re.findall(r"[a-z0-9]+", _sans_accents(name)) if len(w) > 2]
+    dit = set(re.findall(r"[a-z0-9]+", _sans_accents(said)))
+    return bool(words) and all(w in dit for w in words)
+
+
+async def _ticket_scope(db) -> tuple[set, set]:
+    """Compagnies du ticket (la sienne, sa maison mère, ses succursales) et leurs contacts (+ contacts du ticket)."""
+    from app.core.ticket_appointments import ticket_contact_ids
+    comp = await db.get(Company, FOCUS.get()[0]) if FOCUS.get()[0] else None
+    if not comp:
+        return set(), set()
+    ids = {comp.id}
+    if comp.parent_company_id:
+        ids.add(comp.parent_company_id)
+    ids |= set((await db.execute(select(Company.id).where(Company.parent_company_id.in_(ids)))).scalars().all())
+    people = set((await db.execute(select(ContactCompany.contact_id).where(ContactCompany.company_id.in_(ids)))).scalars().all())
+    t = await db.get(Ticket, TICKET.get()) if TICKET.get() else None
+    if t:
+        people |= set(await ticket_contact_ids(db, t))
+    return ids, people
+
+
+async def _outside(db, name) -> str:
+    comp = await db.get(Company, FOCUS.get()[0]) if FOCUS.get()[0] else None
+    return (f"« {name} » n'est pas dans la compagnie de ce ticket ({comp.name if comp else 'le client du ticket'}). Dans un "
+            f"ticket, tu ne cherches et ne proposes RIEN d'une autre compagnie : c'est sans doute le client d'un partenaire, "
+            f"absent d'ERPCRM, et c'est normal. N'en parle pas et ne pose aucune question à ce sujet.")
+
+
 def _sans_accents(v) -> str:
     import unicodedata
     return "".join(ch for ch in unicodedata.normalize("NFD", str(v or "").lower().strip()) if unicodedata.category(ch) != "Mn")
@@ -272,12 +314,19 @@ async def _resolve_company(db, name):
     if not name:
         return await db.get(Company, focus) if focus else "précise le nom du client"
     exact = (await db.execute(select(Company).where(func.lower(func.unaccent(Company.name)) == func.lower(func.unaccent(name))))).scalars().all()
+    scope = None if _asked_for(name) else (await _ticket_scope(db))[0]      # TASK-006.54
+    if scope is not None:
+        exact = [c for c in exact if c.id in scope]
     if len(exact) == 1:
         return exact[0]
     if focus and any(c.id == focus for c in exact):
         return next(c for c in exact if c.id == focus)
     from app.api.v1.endpoints.search import search
     res = [r for r in await search(q=name, db=db, _=None) if r.type == "company"]
+    if scope is not None:
+        res = [r for r in res if uuid.UUID(str(r.id)) in scope]
+        if not res:
+            return await _outside(db, name)
     if len(res) == 1:
         return await db.get(Company, res[0].id)
     if focus and any(str(r.id) == str(focus) for r in res):
@@ -294,12 +343,19 @@ async def _resolve_contact(db, name):
         return await db.get(Contact, focus) if focus else "précise le nom de la personne"
     full = func.lower(func.unaccent(func.concat(Contact.first_name, " ", Contact.last_name)))
     exact = (await db.execute(select(Contact).where(full == func.lower(func.unaccent(name))))).scalars().all()
+    scope = None if _asked_for(name) else (await _ticket_scope(db))[1]      # TASK-006.54
+    if scope is not None:
+        exact = [c for c in exact if c.id in scope]
     if len(exact) == 1:
         return exact[0]
     if focus and any(c.id == focus for c in exact):
         return next(c for c in exact if c.id == focus)
     from app.api.v1.endpoints.search import search
     res = [r for r in await search(q=name, db=db, _=None) if r.type == "contact"]
+    if scope is not None:
+        res = [r for r in res if uuid.UUID(str(r.id)) in scope]
+        if not res:
+            return await _outside(db, name)
     if len(res) == 1:
         return await db.get(Contact, res[0].id)
     if focus and any(str(r.id) == str(focus) for r in res):
@@ -771,7 +827,15 @@ async def _run(name, args, db, user_id=None) -> str:
 
     if name == "chercher":
         from app.api.v1.endpoints.search import search
-        res = await search(q=str(args.get("texte") or "").strip() or "?", db=db, _=None)
+        texte = str(args.get("texte") or "").strip() or "?"
+        res = await search(q=texte, db=db, _=None)
+        if not _asked_for(texte):         # TASK-006.54 : dans un ticket, seulement la compagnie du ticket et ses contacts
+            comps, people = await _ticket_scope(db)
+            res = [r for r in res if (r.type == "company" and uuid.UUID(str(r.id)) in comps)
+                   or (r.type == "contact" and uuid.UUID(str(r.id)) in people)
+                   or (r.type not in ("company", "contact") and getattr(r, "company_id", None) in comps)]
+            if not res:
+                return _out(await _outside(db, texte))
         out = []
         for r in res[:10]:
             item = {"type": {"company": "client", "contact": "personne", "invoice": "facture", "payment": "paiement"}.get(r.type, r.type),

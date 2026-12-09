@@ -274,14 +274,25 @@ async def send(data: str = Form(...), files: list[UploadFile] = File(default=[])
     if sum(len(c) for _, c, _ in attach) > mail_send.MAX_TOTAL:
         raise HTTPException(status_code=413, detail="Pièces jointes trop lourdes (20 Mo au total)")
     replying = src is not None and p.mode in ("reply", "reply_all")
-    raw, _mid = mail_send.build(sender=box.email, sender_name=box.display_name or "", to=to, cc=cc,
-                                subject=p.subject.strip() or "(sans objet)", html_body=html, files=attach,
-                                in_reply_to=src.message_id if replying else None,
-                                references=mail_send.references_of(src.stored_path) if replying else None)
+    build_args = dict(sender=box.email, sender_name=box.display_name or "", to=to, cc=cc,
+                      subject=p.subject.strip() or "(sans objet)", files=attach,
+                      in_reply_to=src.message_id if replying else None,
+                      references=mail_send.references_of(src.stored_path) if replying else None)
+    # 2026-12-04 (Philippe : savoir si le client regarde le courriel) : pixel invisible dans le courriel ENVOYÉ seulement ;
+    # la copie gardée (Envoyés, ERPCRM) n'en a pas -> relire sa propre copie ne compte jamais comme une ouverture
+    import email as _email
+    from app.core.email import _tracking_pixel
+    msg_id = uuid.uuid4()
+    raw_out, _mid = mail_send.build(html_body=html + _tracking_pixel("mail", msg_id), **build_args)
+    raw, _mid2 = mail_send.build(html_body=html, **build_args)
+    _copy = _email.message_from_bytes(raw)
+    del _copy["Message-ID"]
+    _copy["Message-ID"] = _mid                         # même courriel (fil, réponses), sans le pixel
+    raw = _copy.as_bytes()
     boxd = {"host": box.host, "port": box.imap_port, "smtp_port": box.smtp_port, "user": box.username,
             "password": mbx.password_of(box), "email": box.email}
     try:
-        await asyncio.wait_for(asyncio.to_thread(mail_send.send_sync, boxd, raw, [a for _, a in to + cc]), 90)
+        await asyncio.wait_for(asyncio.to_thread(mail_send.send_sync, boxd, raw_out, [a for _, a in to + cc]), 90)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Envoi impossible : {exc}")
 
@@ -297,7 +308,7 @@ async def send(data: str = Form(...), files: list[UploadFile] = File(default=[])
             if c_id or p_id:
                 company_id, contact_id, how = c_id, p_id, "auto"
                 break
-    msg = MailMessage(mailbox_id=box.id, direction="out", stored_path=mail_send.save_sent(box.id, raw), is_read=True,
+    msg = MailMessage(id=msg_id, mailbox_id=box.id, direction="out", stored_path=mail_send.save_sent(box.id, raw), is_read=True,
                       sent_by_user_id=user.id, company_id=company_id, contact_id=contact_id, classified_by=how,
                       **mail_store.parse(raw))
     db.add(msg)

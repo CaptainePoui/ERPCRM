@@ -323,6 +323,7 @@ class FunctionAdminOut(BaseModel):
     is_active: bool
     contact_tabs: list[str] = []
     used: int
+    portal_perms: list[str] = []      # TASK-017.4
 
 
 class FunctionAdminIn(BaseModel):
@@ -330,12 +331,14 @@ class FunctionAdminIn(BaseModel):
     color: str | None = None
     is_active: bool | None = None
     contact_tabs: list[str] | None = None
+    portal_perms: list[str] | None = None     # TASK-017.4
 
 
 async def _function_out(db: AsyncSession, f) -> FunctionAdminOut:
     from app.models.contact_company import ContactCompanyFunction
     used = (await db.execute(select(func.count()).select_from(ContactCompanyFunction).where(ContactCompanyFunction.function_id == f.id))).scalar_one()
-    return FunctionAdminOut(id=f.id, name=f.name, color=f.color, is_active=f.is_active, contact_tabs=f.contact_tabs or [], used=used)
+    return FunctionAdminOut(id=f.id, name=f.name, color=f.color, is_active=f.is_active, contact_tabs=f.contact_tabs or [], used=used,
+                            portal_perms=f.portal_perms or [])
 
 
 def _clean_function(p: FunctionAdminIn) -> dict:
@@ -352,6 +355,12 @@ def _clean_function(p: FunctionAdminIn) -> dict:
         if unknown:
             raise HTTPException(status_code=422, detail=f"Onglet inconnu : {', '.join(unknown)}")
         data["contact_tabs"] = ct.clean(data["contact_tabs"])
+    if data.get("portal_perms") is not None:                  # TASK-017.4
+        from app.core.portal_perms import KEYS
+        unknown = [k for k in data["portal_perms"] if k not in KEYS]
+        if unknown:
+            raise HTTPException(status_code=422, detail=f"Privilège inconnu : {', '.join(unknown)}")
+        data["portal_perms"] = [k for k in KEYS if k in data["portal_perms"]]
     return data
 
 
@@ -369,9 +378,10 @@ async def create_function(payload: FunctionAdminIn, db: AsyncSession = Depends(g
     if not data.get("name"):
         raise HTTPException(status_code=422, detail="Le nom est requis")
     if (await db.execute(select(Function.id).where(func.lower(Function.name) == data["name"].lower()))).first():
-        raise HTTPException(status_code=409, detail="Cette spécialisation existe déjà")
+        raise HTTPException(status_code=409, detail="Cette pastille contact existe déjà")
     f = Function(name=data["name"], color=data.get("color") or "#6B7280", is_active=data.get("is_active", True),
-                 contact_tabs=data.get("contact_tabs") if data.get("contact_tabs") is not None else ["courriels"])
+                 contact_tabs=data.get("contact_tabs") if data.get("contact_tabs") is not None else ["courriels"],
+                 portal_perms=data.get("portal_perms") or [])
     db.add(f)
     await db.commit()
     await db.refresh(f)
@@ -383,16 +393,20 @@ async def update_function(function_id: uuid.UUID, payload: FunctionAdminIn, db: 
     from app.models.function import Function
     f = await db.get(Function, function_id)
     if not f:
-        raise HTTPException(status_code=404, detail="Spécialisation introuvable")
+        raise HTTPException(status_code=404, detail="Pastille contact introuvable")
     data = _clean_function(payload)
     if "name" in data and (await db.execute(select(Function.id).where(func.lower(Function.name) == data["name"].lower(), Function.id != f.id))).first():
-        raise HTTPException(status_code=409, detail="Cette spécialisation existe déjà")
+        raise HTTPException(status_code=409, detail="Cette pastille contact existe déjà")
     from app.core.late_fees import BILLING_FUNCTIONS
     if "name" in data and f.name.lower() in BILLING_FUNCTIONS and data["name"].lower() != f.name.lower():
         raise HTTPException(status_code=400, detail=f"« {f.name} » sert à trouver l'adresse des factures : son nom ne se change pas")
     for k, v in data.items():
         if v is not None:
             setattr(f, k, v)
+    if "portal_perms" in data or "is_active" in data:     # TASK-017.4 : reflet des accès portail
+        from app.core import portal_perms
+        await db.flush()
+        await portal_perms.sync_all(db)
     await db.commit()
     await db.refresh(f)
     return await _function_out(db, f)

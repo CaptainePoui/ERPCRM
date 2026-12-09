@@ -73,6 +73,7 @@ class PeriodOut(BaseModel):
     started_at: datetime
     ended_at: datetime | None
     stop_source: str | None
+    kind: str = "travail"   # TASK-006.58 : « pr » = relations publiques (non facturable)
 
 class TicketContactOut(BaseModel):
     """TASK-015.21 : une personne du ticket (principale ou qui suit) -- ses numeros lus a leur seule source."""
@@ -138,6 +139,8 @@ class TicketOut(BaseModel):
     billable_seconds: int
     total_minutes: int
     periods: list[PeriodOut]
+    pr_mode: bool = False      # TASK-006.58 : bouton PR actif
+    pr_seconds: int = 0        # temps PR du ticket (questions, prévente) : jamais facturé, pour les statistiques
     adjustments: list[AdjustmentOut]
     draft_message: str | None
     pending_summary_kind: str | None = None       # TASK-006.25 : courriel qui attend que Zéko ait fini
@@ -316,6 +319,14 @@ def _worked_seconds(t: Ticket, now: datetime | None = None) -> int:
     return max(0, secs)
 
 
+def _pr_seconds(t: Ticket, now: datetime | None = None) -> int:
+    """Temps PR (relations publiques : questions du client, prévente) — TASK-006.58 (Philippe, 2026-12-09 : « du temps pas
+    chargeable … le ticket serait identifié comme le client a pris du temps à poser des questions »). Compté dans le
+    temps du ticket, jamais dans le temps à facturer."""
+    now = now or _now()
+    return max(0, sum(int(((p.ended_at or now) - p.started_at).total_seconds()) for p in t.periods if p.kind == "pr"))
+
+
 def _offered_seconds(t: Ticket) -> int:
     return sum(a.delta_seconds for a in t.adjustments if a.kind == "offert")
 
@@ -324,7 +335,32 @@ def _billable_seconds(t: Ticket, now: datetime | None = None) -> int:
     """Temps a facturer qui ne l'a pas encore ete (0 si le ticket n'est pas facturable)."""
     if not t.is_billable:
         return 0
-    return max(0, _worked_seconds(t, now) - _offered_seconds(t) - (t.invoiced_seconds or 0))
+    return max(0, _worked_seconds(t, now) - _pr_seconds(t, now) - _offered_seconds(t) - (t.invoiced_seconds or 0))
+
+
+class PrIn(BaseModel):
+    on: bool
+    include_past: bool = False   # en activant : mettre aussi le temps déjà fait du ticket en PR
+
+
+@router.post("/{ticket_id}/pr")
+async def toggle_pr(ticket_id: uuid.UUID, payload: PrIn, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Bouton PR (TASK-006.58, Philippe 2026-12-09) : activé, le chrono continue mais le temps compte comme PR (non
+    facturable) ; désactivé, le temps suivant compte pour la configuration. Les chronos qui tournent sont coupés à cet
+    instant (une période se termine, une autre commence avec le bon type) : rien n'est perdu."""
+    t = await _get_ticket(ticket_id, db)
+    now = _now()
+    kind = "pr" if payload.on else "travail"
+    if payload.on and payload.include_past:
+        for p in t.periods:
+            p.kind = "pr"
+    for p in [x for x in t.periods if x.ended_at is None and x.kind != kind]:
+        p.ended_at = now
+        p.stop_source = "bascule_pr"
+        db.add(TicketTimePeriod(ticket_id=t.id, user_id=p.user_id, started_at=now, kind=kind))
+    t.pr_mode = payload.on
+    await db.commit()
+    return await _reply(ticket_id, db, current_user)
 
 
 def _close_open_periods(t: Ticket, source: str, user_id: uuid.UUID | None = None) -> None:
@@ -391,7 +427,8 @@ async def _build_out(t: Ticket, db: AsyncSession, user: User | None = None) -> T
         billable_seconds=_billable_seconds(t, now),
         total_minutes=worked // 60,
         periods=[PeriodOut(id=p.id, user_name=p.user.full_name if p.user else None, started_at=p.started_at,
-                           ended_at=p.ended_at, stop_source=p.stop_source) for p in t.periods],
+                           ended_at=p.ended_at, stop_source=p.stop_source, kind=p.kind or "travail") for p in t.periods],
+        pr_mode=bool(t.pr_mode), pr_seconds=_pr_seconds(t, now),
         adjustments=[AdjustmentOut(id=a.id, kind=a.kind, user_name=a.user.full_name if a.user else None,
                                    before_seconds=a.before_seconds, after_seconds=a.after_seconds,
                                    delta_seconds=a.delta_seconds, reason=a.reason, created_at=a.created_at)
@@ -684,7 +721,7 @@ async def start_timer(ticket_id: uuid.UUID, payload: TimerStart, db: AsyncSessio
             p.ended_at = _now()
             p.stop_source = "autre_ticket"
     if not any(p.ended_at is None and p.user_id == current_user.id for p in t.periods):
-        db.add(TicketTimePeriod(ticket_id=t.id, user_id=current_user.id, started_at=_now()))
+        db.add(TicketTimePeriod(ticket_id=t.id, user_id=current_user.id, started_at=_now(), kind="pr" if t.pr_mode else "travail"))
     (await db.get(User, current_user.id)).presence_at = _now()
     if t.status in ("ouvert", "en_attente", "en_attente_client"):
         t.status = "en_cours"
@@ -1082,7 +1119,8 @@ def _summary_time(t: Ticket, kind: str) -> tuple[int, list[dict]]:
     """(minutes montrées, cadeaux) du courriel : « Ticket fermé » avec du temps offert = temps complet + ligne du cadeau
     (comme la facture, TASK-006.48) ; sinon temps du ticket moins le temps offert, comme avant."""
     gifts = _gifts_out(t) if kind == "ferme" else []
-    secs = _worked_seconds(t) if gifts else max(0, _worked_seconds(t) - _offered_seconds(t))
+    work = max(0, _worked_seconds(t) - _pr_seconds(t))   # TASK-006.58 : le temps PR n'est pas montré comme du travail
+    secs = work if gifts else max(0, work - _offered_seconds(t))
     return secs // 60, gifts
 
 
@@ -1351,6 +1389,8 @@ async def invoice_preview(ticket_id: uuid.UUID, offer_seconds: int = Query(0, ge
     t = await _get_ticket(ticket_id, db)
     comp = await db.get(Company, t.company_id)
     worked, offered, invoiced = _worked_seconds(t), _offered_seconds(t), t.invoiced_seconds or 0
+    pr = _pr_seconds(t)
+    worked = max(0, worked - pr)   # TASK-006.58 : le temps PR n'entre jamais dans la facture
     secs = max(0, worked - offered - offer_seconds - invoiced) if t.is_billable else 0
     a = await support_minutes.allowance(db, t.company_id, clock.today())
     took = min(secs, a.remaining_seconds) if a else 0
@@ -1367,6 +1407,7 @@ async def invoice_preview(ticket_id: uuid.UUID, offer_seconds: int = Query(0, ge
     return {
         "is_billable": t.is_billable, "closed": t.status in ("ferme", "facture"),
         "worked_seconds": worked, "offered_seconds": offered, "offer_seconds": offer_seconds, "invoiced_seconds": invoiced,
+        "pr_seconds": pr,
         "to_bill_seconds": secs, "gift_seconds": gift,
         "included": inc_out,
         "lines": lines, "subtotal": float(sub), "tps": float(tps), "tvq": float(tvq), "total": float(sub + tps + tvq),

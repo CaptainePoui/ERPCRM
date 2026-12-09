@@ -4,6 +4,10 @@ import api from '../services/api'
 import useProgressiveList, { useReveal } from '../hooks/useProgressiveList'
 import './Catalogue.css'
 
+// connaissance etait affichee « Matériel » (Philippe 2026-12-04, Travaux d'interconnexions)
+// Philippe 2026-12-04 : « toutes les connaissances sont des services » (service au taux horaire)
+const TYPE_LABELS = { service: 'Service', materiel: 'Matériel', connaissance: 'Service · Connaissance' }
+
 const API_BASE = '/api'   // photos servies sous /api/uploads : visibles au bureau comme a l'exterieur
 
 export default function Catalogue() {
@@ -17,7 +21,7 @@ export default function Catalogue() {
 
 
   const filtered = items.filter(i => {
-    const matchType = filter === 'all' || i.type === filter
+    const matchType = filter === 'all' || i.type === filter || (filter === 'service' && i.type === 'connaissance')
     const matchSearch = i.name.toLowerCase().includes(search.toLowerCase())
     return matchType && matchSearch
   })
@@ -106,7 +110,7 @@ function CatalogueCard({ item, onSave, onDetail }) {
       <div className="cat-info" style={{ cursor: 'pointer' }} onClick={onDetail}>
         <div className="cat-name">{item.name}</div>
         <div className="cat-meta">
-          <span className={`cat-type ${item.type}`}>{item.type === 'service' ? 'Service' : 'Matériel'}</span>
+          <span className={`cat-type ${item.type}`}>{TYPE_LABELS[item.type] || item.type}</span>
           <span className="cat-price">{item.price.toFixed(2)} $</span>
         </div>
       </div>

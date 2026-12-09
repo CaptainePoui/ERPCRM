@@ -15,5 +15,7 @@ class Function(Base):
     # TASK-002.18 : spécialisation du contact (pastille colorée) et onglets qu'elle apporte sur la fiche contact
     color: Mapped[str | None] = mapped_column(String(7))
     contact_tabs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    # TASK-017.4 : privilèges du portail que la pastille contact donne (invoices, devis, tickets, equipment, unlock, telephony)
+    portal_perms: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
 
     contact_company_functions: Mapped[list["ContactCompanyFunction"]] = relationship("ContactCompanyFunction", back_populates="function")

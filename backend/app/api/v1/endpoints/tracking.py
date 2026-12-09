@@ -18,7 +18,8 @@ _PIXEL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
 
-ENTITY_TYPES = ["ticket", "invoice", "devis", "task", "appointment"]
+ENTITY_TYPES = ["ticket", "invoice", "devis", "task", "appointment",
+                "portal", "statement", "mail"]   # 2026-12-04 : invitation / mot de passe du portail, état de compte, courriels écrits dans ERPCRM
 
 
 @router.get("/{entity_type}/{entity_id}.png")

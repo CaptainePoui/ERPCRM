@@ -19,7 +19,9 @@ from app.models.equipment import Equipment
 from app.models.telephony import DID, Extension
 from app.models.purchase_order import PurchaseOrder, PurchaseOrderLine
 from app.models.portal import PortalUser
+from app.models.portal_security import PortalLoginCode, BlockedIp, PortalEvent
 from app.models.telephony_lock import TelephonyLock
+from app.models.telephony_draft import TelephonyDraft  # TASK-063 : brouillon du constructeur
 from app.models.ecom import EcomOrder, EcomOrderLine
 from app.models.task import Task, TaskReminder
 from app.models.installation_photo import InstallationPhoto

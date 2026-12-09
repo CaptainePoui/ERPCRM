@@ -18,6 +18,7 @@
 .cat-type-badge { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; padding: 2px 8px; border-radius: 10px; }
 .cat-type-badge.service { background: var(--brand-bg); color: var(--brand); }
 .cat-type-badge.materiel { background: var(--c-tint-green); color: #059669; }
+.cat-type-badge.connaissance { background: var(--c-tint-amber); color: var(--c-on-amber); }
 
 /* Inline fields — reuse from CompanyDetail.css pattern */
 .ifield { padding: 8px 0; border-bottom: 1px solid var(--c-surface-3); }

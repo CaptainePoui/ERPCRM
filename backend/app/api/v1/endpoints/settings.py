@@ -27,6 +27,9 @@ DEFAULTS = {
     # Conditions de paiement des factures (jours apres la date de facture), Administration -> Configuration generale
     # (Philippe, 2026-10-16 : « pour tout le monde c'est 30 jours net »)
     "payment_terms_days": "30",
+    # TASK-005.37 : validite des devis (jours apres la date du devis), Administration -> Configuration generale -> General
+    # (Philippe, 2026-12-04 : « on va mettre une date d'échéance de 30 jours dans nos devis »)
+    "devis_valid_days": "30",
     # TASK-042 : mois de debut de l'exercice financier (1 = janvier ; Simple IP inc. = 7, 1er juillet au 30 juin)
     "fiscal_year_start_month": "1",
     # TASK-005.8 : fin de la derniere periode de taxes declaree (AAAA-MM-JJ, vide = aucune) --
@@ -89,6 +92,14 @@ async def get_setting(db: AsyncSession, key: str) -> str:
     return s.value if s else DEFAULTS.get(key, "")
 
 
+async def devis_valid_days(db: AsyncSession) -> int:
+    """Validite des devis : « Valide jusqu'au » = date du devis + N jours (30 par defaut) -- TASK-005.37."""
+    try:
+        return max(1, int(await get_setting(db, "devis_valid_days")))
+    except ValueError:
+        return 30
+
+
 async def payment_terms_days(db: AsyncSession) -> int:
     """Conditions de paiement generales : la facture est due N jours apres sa date (30 net par defaut)."""
     try:
@@ -118,6 +129,7 @@ async def require_barter(db: AsyncSession) -> None:
 
 class SettingsOut(BaseModel):
     payment_terms_days: int = 30
+    devis_valid_days: int = 30
     hourly_rate: float
     labour_round_minutes: int
     commission_rate: float
@@ -162,6 +174,7 @@ class SettingsOut(BaseModel):
 
 class SettingsIn(BaseModel):
     payment_terms_days: int | None = Field(default=None, ge=0, le=365)
+    devis_valid_days: int | None = Field(default=None, ge=1, le=365)
     hourly_rate: float | None = None
     labour_round_minutes: int | None = None
     commission_rate: float | None = None
@@ -227,6 +240,7 @@ async def get_setting_raw(key: str) -> str:
 async def get_settings(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     return SettingsOut(
         payment_terms_days=await payment_terms_days(db),
+        devis_valid_days=await devis_valid_days(db),
         hourly_rate=float(await get_setting(db, "hourly_rate")),
         labour_round_minutes=int(await get_setting(db, "labour_round_minutes")),
         commission_rate=float(await get_setting(db, "commission_rate")),
@@ -267,6 +281,8 @@ async def update_settings(payload: SettingsIn, db: AsyncSession = Depends(get_db
         await db.commit()
     if payload.payment_terms_days is not None:
         await set_setting(db, "payment_terms_days", str(payload.payment_terms_days))
+    if payload.devis_valid_days is not None:
+        await set_setting(db, "devis_valid_days", str(payload.devis_valid_days))
     if payload.labour_round_minutes is not None:
         await set_setting(db, "labour_round_minutes", str(payload.labour_round_minutes))
     if payload.commission_rate is not None:

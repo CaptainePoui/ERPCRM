@@ -6,7 +6,9 @@ import api from '../services/api'
 import './Invoices.css'
 import { downloadFile } from '../utils/download'
 import HistoryButton from '../components/HistoryButton'
-import { askConfirm, showAlert } from '../components/Dialog'
+import { askConfirm, askChoice, showAlert } from '../components/Dialog'
+import DocumentView from '../components/DocumentView'
+import DocLineEditor from '../components/DocLineEditor'
 
 const STATUS_LABELS = {
   brouillon: { label: 'Brouillon', color: '#6B7280' },
@@ -41,8 +43,9 @@ export default function DevisDetail() {
   const [d, setD] = useState(null)
   const [loading, setLoading] = useState(true)
   const [catalogue, setCatalogue] = useState([])
+  const [catAll, setCatAll] = useState({})   // TASK-005.38 : image et description de l'article de chaque ligne (inactifs compris)
   const [addingLine, setAddingLine] = useState(false)
-  const [editingLine, setEditingLine] = useState(null)
+  const [editingLines, setEditingLines] = useState(false)   // TASK-005.36 : le devis lui-meme, les lignes pour modifier
   const [showSendModal, setShowSendModal] = useState(false)
   const [showOpens, setShowOpens] = useState(false)
   const [opens, setOpens] = useState([])
@@ -55,6 +58,7 @@ export default function DevisDetail() {
     ]).then(([r, c]) => {
       setD(r.data)
       setCatalogue(c.data.filter(i => i.is_active))
+      setCatAll(Object.fromEntries(c.data.map(i => [i.id, i])))
       setLoading(false)
     })
   }, [id])
@@ -69,9 +73,35 @@ export default function DevisDetail() {
     setD(r.data)
   }
 
+  // TASK-005.37 (Philippe : « si je change le prix, demande si je veux le changer pour l'article ou juste pour le
+  // devis ») : prix d'un article du catalogue changé sur le devis -> seulement ce devis (par défaut) ou aussi le catalogue.
+  // Retourne false si annulé.
+  async function askCataloguePrice(catalogueItemId, price) {
+    const item = catalogue.find(i => i.id === catalogueItemId)
+    if (!item || Number(item.price) === Number(price)) return true
+    const choice = await askChoice(
+      `Prix de « ${item.name} » : ${fmt(Number(item.price))} au catalogue, ${fmt(Number(price))} sur ce devis.`,
+      [['cancel', 'Annuler'], ['both', 'Aussi changer le catalogue'], ['devis', 'Seulement ce devis']])
+    if (choice === 'cancel') return false
+    if (choice === 'both') {
+      const r = await api.put(`/v1/catalogue/${item.id}`, { price: Number(price) })
+      setCatalogue(c => c.map(i => i.id === item.id ? { ...i, price: r.data.price } : i))
+    }
+    return true
+  }
+
   async function deleteLine(lineId) {
     const r = await api.delete(`/v1/devis/${id}/lines/${lineId}`)
     setD(r.data)
+  }
+
+  // TASK-005.39 : facture brouillon avec les lignes du devis ; le devis devient « accepté »
+  async function createInvoice() {
+    if (!await askConfirm(`Créer la facture du devis ${d.number} ? Le devis passera à « Accepté » et la facture sera en brouillon, à vérifier avant l'envoi.`)) return
+    try {
+      const r = await api.post(`/v1/devis/${id}/invoice`)
+      navigate(`/invoices/${r.data.invoice_id}`)
+    } catch (e) { showAlert(e.response?.data?.detail || 'Facture impossible') }
   }
 
   async function deleteDevis() {
@@ -118,6 +148,8 @@ export default function DevisDetail() {
           ))}
           <button className="btn-secondary" onClick={() => downloadFile(`/v1/devis/${id}/pdf`, `devis-${d.number}.pdf`).catch(() => showAlert('PDF non disponible'))} style={{ fontSize: 12 }}>⬇ PDF</button>
           <button className="btn-secondary" onClick={() => setShowSendModal(true)} style={{ fontSize: 12 }}>📧 Envoyer</button>
+          {!d.invoice_id && !['refuse', 'expire'].includes(d.status) && d.lines.length > 0 && (
+            <button className="btn-primary" onClick={createInvoice} style={{ fontSize: 12 }}>🧾 Créer la facture</button>)}
           <HistoryButton objectType="devis" objectId={id} title={`Devis ${d.number}`} />
           {editable && <button className="btn-danger" onClick={deleteDevis}>Supprimer</button>}
         </div>
@@ -127,6 +159,15 @@ export default function DevisDetail() {
 
         <div className="inv-section">
           <div className="inv-section-title">Informations</div>
+          {d.responded_at && (
+            <div className="inv-info-row">
+              <span>Réponse du client</span>
+              <strong style={{ color: d.status === 'refuse' ? '#DC2626' : '#059669' }}>
+                {d.status === 'refuse' ? 'Refusé' : 'Accepté'} par {d.response_by} le {fmtOpened(d.responded_at)}
+                {d.refusal_reason && <span style={{ display: 'block', fontWeight: 400, color: 'var(--c-muted)' }}>« {d.refusal_reason} »</span>}
+              </strong>
+            </div>
+          )}
           {d.invoice_id && (
             <div className="inv-info-row">
               <span>Converti en facture</span>
@@ -194,43 +235,52 @@ export default function DevisDetail() {
         </div>
       </div>
 
+      {/* Le devis lui-meme (TASK-005.36, Philippe : « que ça apparaisse un devis, pas une liste ») : le document que
+          recoit le client ; les lignes ne s'affichent que pour modifier un brouillon */}
+      {!editingLines && (
+        <div className="inv-lines-section">
+          <div className="inv-section-title" style={{ marginBottom: 12 }}>
+            Devis
+            {editable && <button className="btn-primary" style={{ marginLeft: 12, padding: '5px 12px', fontSize: 12 }} onClick={() => setEditingLines(true)}>Modifier</button>}
+          </div>
+          <DevisDocument id={id} version={`${d.status}|${d.total}|${d.lines.map(l => l.id + l.description + l.qty + l.unit_price).join(',')}|${d.notes || ''}|${d.issue_date}|${d.valid_until}`} />
+        </div>
+      )}
+
+      {editingLines && (
       <div className="inv-lines-section">
         <div className="inv-section-title" style={{ marginBottom: 12 }}>
           Lignes
           {editable && <button className="btn-primary" style={{ marginLeft: 12, padding: '5px 12px', fontSize: 12 }} onClick={() => setAddingLine(true)}>+ Ajouter</button>}
+          <button className="btn-secondary" style={{ marginLeft: 8, padding: '5px 12px', fontSize: 12 }} onClick={() => setEditingLines(false)}>✓ Terminé</button>
         </div>
 
+        {/* TASK-005.38 (Philippe : « voir l'image et avoir la description, déjà en mode édition pour pouvoir tout modifier
+            de suite ») : chaque ligne est déjà modifiable -- enregistrée en quittant le champ */}
         <table className="inv-lines-table">
           <thead>
             <tr>
-              <th>Description</th>
-              <th style={{ textAlign: 'right', width: 80 }}>Qté</th>
+              <th style={{ width: 72 }}></th>
+              <th>Article &amp; description</th>
+              <th style={{ textAlign: 'right', width: 90 }}>Qté</th>
               <th style={{ textAlign: 'right', width: 120 }}>Prix unit.</th>
               <th style={{ textAlign: 'right', width: 120 }}>Total</th>
-              {editable && <th style={{ width: 60 }}></th>}
+              {editable && <th style={{ width: 44 }}></th>}
             </tr>
           </thead>
           <tbody>
             {d.lines.map(line => (
-              <tr key={line.id} className={editable ? 'inv-line-row' : ''}>
-                {editingLine === line.id
-                  ? <EditLineRow line={line} onSave={async (data) => {
-                      const r = await api.put(`/v1/devis/${id}/lines/${line.id}`, data)
-                      setD(r.data)
-                      setEditingLine(null)
-                    }} onCancel={() => setEditingLine(null)} />
-                  : <>
-                      <td onClick={() => editable && setEditingLine(line.id)}>{line.description}{line.is_taxable === false && <em style={{ color: 'var(--c-faint)', fontSize: 12 }}> (non taxable)</em>}</td>
-                      <td style={{ textAlign: 'right' }} onClick={() => editable && setEditingLine(line.id)}>{line.qty}</td>
-                      <td style={{ textAlign: 'right' }} onClick={() => editable && setEditingLine(line.id)}>{fmt(line.unit_price)}</td>
-                      <td style={{ textAlign: 'right', fontWeight: 600 }}>{fmt(line.line_total)}</td>
-                      {editable && <td style={{ textAlign: 'center' }}><button className="inv-del-btn" onClick={() => deleteLine(line.id)}>✕</button></td>}
-                    </>
-                }
-              </tr>
+              <DocLineEditor key={line.id} line={line} item={catAll[line.catalogue_item_id]} editable={editable}
+                onDelete={() => deleteLine(line.id)}
+                onSave={async (data) => {
+                  if (data.unit_price !== undefined && line.catalogue_item_id && !await askCataloguePrice(line.catalogue_item_id, data.unit_price)) return false
+                  const r = await api.put(`/v1/devis/${id}/lines/${line.id}`, data)
+                  setD(r.data)
+                  return true
+                }} />
             ))}
             {d.lines.length === 0 && (
-              <tr><td colSpan={editable ? 5 : 4} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: 16 }}>Aucune ligne</td></tr>
+              <tr><td colSpan={editable ? 6 : 5} style={{ textAlign: 'center', color: 'var(--c-faint)', padding: 16 }}>Aucune ligne</td></tr>
             )}
           </tbody>
         </table>
@@ -242,12 +292,14 @@ export default function DevisDetail() {
           <div className="inv-total-row inv-grand-total"><span>Total</span><span>{fmt(d.total)}</span></div>
         </div>
       </div>
+      )}
 
       {addingLine && (
         <AddLineModal
           catalogue={catalogue}
           onClose={() => setAddingLine(false)}
           onSave={async (data) => {
+            if (data.catalogue_item_id && !await askCataloguePrice(data.catalogue_item_id, data.unit_price)) return
             const r = await api.post(`/v1/devis/${id}/lines`, data)
             setD(r.data); setAddingLine(false)
           }}
@@ -314,25 +366,6 @@ function SendDevisModal({ devisId, companyId, onClose, onSent }) {
         </div>
       </div>
     </div>
-  )
-}
-
-function EditLineRow({ line, onSave, onCancel }) {
-  const [desc, setDesc] = useState(line.description)
-  const [qty, setQty] = useState(line.qty)
-  const [price, setPrice] = useState(line.unit_price)
-
-  return (
-    <>
-      <td><input value={desc} onChange={e => setDesc(e.target.value)} className="inv-inline-input" autoFocus /></td>
-      <td><input type="number" value={qty} onChange={e => setQty(parseFloat(e.target.value) || 0)} className="inv-inline-input" style={{ textAlign: 'right' }} /></td>
-      <td><input type="number" step="0.01" value={price} onChange={e => setPrice(parseFloat(e.target.value) || 0)} className="inv-inline-input" style={{ textAlign: 'right' }} /></td>
-      <td style={{ textAlign: 'right', fontWeight: 600 }}>{new Intl.NumberFormat('fr-CA', { style: 'currency', currency: 'CAD' }).format(qty * price)}</td>
-      <td style={{ display: 'flex', gap: 4 }}>
-        <button className="ifield-save" onClick={() => onSave({ description: desc, qty, unit_price: price })}>✓</button>
-        <button className="ifield-cancel" onClick={onCancel}>✕</button>
-      </td>
-    </>
   )
 }
 
@@ -416,4 +449,20 @@ function AddLineModal({ catalogue, onClose, onSave }) {
       </div>
     </div>
   )
+}
+
+
+// Le devis tel que le recoit le client (meme presentation que la facture) ; recharge quand le devis change (version)
+function DevisDocument({ id, version }) {
+  const [doc, setDoc] = useState(null)
+  const [err, setErr] = useState(false)
+  useEffect(() => {
+    let alive = true
+    setErr(false)
+    api.get(`/v1/devis/${id}/preview`).then(r => alive && setDoc(r.data)).catch(() => alive && setErr(true))
+    return () => { alive = false }
+  }, [id, version])
+  if (err) return <div style={{ color: 'var(--c-faint)', padding: 16 }}>Document non disponible.</div>
+  if (!doc) return <div className="loading">Chargement du document...</div>
+  return <DocumentView html={doc.html} />
 }

@@ -56,44 +56,104 @@ def _page(seller_block: str, title: str, number: str, body: str, footer: str) ->
     return buf.getvalue()
 
 
-async def generate_devis_pdf(devis_id, db: AsyncSession) -> tuple[bytes, str]:
-    """PDF d'un devis. Retourne (bytes, nom de fichier)."""
-    from app.models.devis import Devis
+_DEVIS_STATUS = {"brouillon": ("BROUILLON", "draft"), "envoye": ("ENVOYÉ", "open"), "accepte": ("ACCEPTÉ", "paid"),
+                 "refuse": ("REFUSÉ", "late"), "expire": ("EXPIRÉ", "void")}
+
+
+async def devis_html(devis_id, db: AsyncSession) -> str:
+    """Le devis en HTML autonome (polices et images incluses) pour l'affichage a l'ecran, comme la facture."""
+    return await generate_devis_pdf(devis_id, db, html_only=True)
+
+
+async def generate_devis_pdf(devis_id, db: AsyncSession, html_only: bool = False):
+    """PDF d'un devis, meme presentation que la facture (TASK-005.20) -- TASK-005.36, 2026-12-04 (Philippe : « une
+    soumission normale avec les articles que j'ai… que ça apparaisse un devis, pas une liste ») : logo et vendeur,
+    « DEVIS » + n°, « Préparé pour » avec l'adresse de facturation, # / Article & description / Quantité / Taux /
+    Montant avec l'image de l'article et sa description sous son nom (texte après « — » de la ligne, sinon la
+    description de l'article du catalogue). Retourne (bytes, nom de fichier), ou le HTML si html_only."""
+    from weasyprint import HTML  # lazy import -- only loaded when needed
+    from app.core.invoice_pdf import _CSS2, _SCREEN_CSS, _BRAND, _UPLOADS, _esc, _money, _thumb, _uri
+    from app.core.owner import seller_info, billing_address, format_address
+    from app.models.catalogue import CatalogueItem
+    from app.models.devis import Devis, DevisLine
     d = (await db.execute(select(Devis).where(Devis.id == devis_id)
-                          .options(selectinload(Devis.lines), selectinload(Devis.company)))).scalar_one_or_none()
+                          .options(selectinload(Devis.lines).selectinload(DevisLine.catalogue_item),
+                                   selectinload(Devis.company)))).scalar_one_or_none()
     if not d:
         raise ValueError("Devis introuvable")
-    seller_name, seller_block = await _seller(db)
+    info = await seller_info(db)
 
-    rows = "".join(f"""<tr>
-        <td>{_e(ln.description)}{' <em>(non taxable)</em>' if ln.is_taxable is False else ''}</td>
-        <td>{float(ln.qty):g}</td><td>{_FMT(ln.unit_price)}</td><td>{_FMT(ln.line_total)}</td></tr>""" for ln in d.lines)
-    totals = f'<div class="total-row"><span>Sous-total</span><span>{_FMT(d.subtotal)}</span></div>'
+    logo = _BRAND / "invoice_logo.png"
+    seller = (f'<img src="{_uri(logo, html_only)}">' if logo.is_file() else "") + f'<div class="name">{_esc(info["name"])}</div>'
+    seller += '<div class="tag">La solution est Simple IP</div>'
+    seller += '<div class="addr">' + "<br>".join(_esc(x) for x in [*(info["address"] or "").split("\n"), info["phone"], info["email"]] if x) + "</div>"
+    label, cls = _DEVIS_STATUS.get(d.status, (d.status.upper(), "open"))
+
+    bill = f'<div class="co">{_esc(d.company.name if d.company else "")}</div>'
+    if d.company:
+        addr = format_address(await billing_address(db, d.company.id))
+        if addr:
+            bill += "<p>" + _esc(addr).replace("\n", "<br>") + "</p>"
+    dates = (f'<tr><td class="k">Date du devis</td><td class="v">{_DATE(d.issue_date)}</td></tr>'
+             f'<tr><td class="k">Valide jusqu\'au</td><td class="v">{_DATE(d.valid_until)}</td></tr>')
+
+    imgs = {k.strip().lower(): v for k, v in (await db.execute(select(CatalogueItem.name, CatalogueItem.image_url)
+                                                               .where(CatalogueItem.image_url.is_not(None)))).all() if k}
+    rows = ""
+    for n, ln in enumerate(sorted(d.lines, key=lambda l: l.sort_order or 0), 1):
+        name, _, desc = (ln.description or "").partition(" — ")
+        if not desc.strip() and ln.catalogue_item and ln.catalogue_item.description:
+            desc = ln.catalogue_item.description
+        img = ""
+        url = (ln.catalogue_item.image_url if ln.catalogue_item and ln.catalogue_item.image_url else imgs.get(name.strip().lower()))
+        if url:
+            f = _thumb(_UPLOADS / url.lstrip("/"))
+            if f.is_file():
+                img = f'<img src="{_uri(f, html_only)}">'
+        nt = '<div class="nt">Non taxable</div>' if ln.is_taxable is False else ""
+        rows += (f'<tr><td class="n">{n}</td><td><div class="item">{img}<div><div class="t">{_esc(name)}</div>'
+                 f'<div class="d">{_esc(desc.strip()).replace(chr(10), "<br>")}</div>{nt}</div></div></td>'
+                 f'<td class="r">{float(ln.qty):g}</td><td class="r">{_money(ln.unit_price)}</td><td class="r">{_money(ln.line_total)}</td></tr>')
+
+    sums = f'<tr><td class="k">Sous-total</td><td>{_money(d.subtotal)}</td></tr>'
     if d.apply_tps:
-        totals += f'<div class="total-row"><span>TPS ({float(d.tps_rate):.4g}%)</span><span>{_FMT(d.tps_amount)}</span></div>'
+        sums += f'<tr><td class="k">TPS {float(d.tps_rate):.4g}%</td><td>{_money(d.tps_amount)}</td></tr>'
     if d.apply_tvq:
-        totals += f'<div class="total-row"><span>TVQ ({float(d.tvq_rate):.4g}%)</span><span>{_FMT(d.tvq_amount)}</span></div>'
-    totals += f'<div class="total-row grand"><span>Total</span><span>{_FMT(d.total)}</span></div>'
-    banner = '<div class="status-banner banner-paid">ACCEPTÉ</div>' if d.status == "accepte" else ""
-    notes = f'<div class="notes">{_e(d.notes)}</div>' if d.notes else ""
+        sums += f'<tr><td class="k">TVQ {float(d.tvq_rate):.4g}%</td><td>{_money(d.tvq_amount)}</td></tr>'
+    sums += f'<tr class="total"><td class="k">Total</td><td>{_money(d.total)}</td></tr>'
+    notes = f'<div class="notes"><span>Remarques</span><p>{_esc(d.notes)}</p></div>' if d.notes else ""
+    footer = " · ".join(x for x in [f"TPS {info['tps']}" if info["tps"] else "", f"TVQ {info['tvq']}" if info["tvq"] else ""] if x)
+    css = _CSS2
+    for w in ("400", "600", "700"):
+        css = css.replace(f"FONTS/Inter-{w}.woff2", _uri(_BRAND / "fonts" / f"Inter-{w}.woff2", html_only))
+    if html_only:
+        css += _SCREEN_CSS
+    pagefoot = f'<div class="pagefoot"><div class="l1"><span>{_esc(footer)}</span><span class="pg"></span></div></div>'
 
-    body = f"""
-  {banner}
-  <div class="meta-grid"><div class="meta-block"><h3>Préparé pour</h3><p><strong>{_e(d.company.name)}</strong></p></div></div>
-  <div class="dates">
-    <div class="date-item"><span>Date du devis</span><strong>{_DATE(d.issue_date)}</strong></div>
-    <div class="date-item"><span>Valide jusqu'au</span><strong>{_DATE(d.valid_until)}</strong></div>
-  </div>
-  <table>
-    <thead><tr>
-      <th style="width:55%">Description</th><th style="width:10%;text-align:right">Qté</th>
-      <th style="width:15%;text-align:right">Prix unit.</th><th style="width:20%;text-align:right">Total</th>
-    </tr></thead>
-    <tbody>{rows}</tbody>
-  </table>
-  <div class="totals">{totals}</div>
-  {notes}"""
-    return _page(seller_block, "Devis", d.number, body, f"{_e(seller_name)} &mdash; {_e(d.number)}"), f"devis-{d.number}.pdf"
+    html = f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><style>{css}</style></head><body>
+{pagefoot}
+<div class="head">
+<div class="top">
+  <div class="seller">{seller}</div>
+  <div class="doc"><h1>DEVIS</h1><div class="num">N° {_esc(d.number)}</div>
+    <div><span class="pill {cls}">{label}</span></div></div>
+</div>
+<div class="meta">
+  <div class="billto"><span>Préparé pour</span>{bill}</div>
+  <div class="dates"><table>{dates}</table></div>
+</div>
+{'<div class="stamp">ACCEPTÉ</div>' if d.status == "accepte" else ""}
+</div>
+<table class="lines"><thead><tr><th>#</th><th>Article &amp; description</th><th class="r">Quantité</th><th class="r">Taux</th><th class="r">Montant</th></tr></thead>
+<tbody>{rows}</tbody></table>
+<div class="sum"><table>{sums}</table></div>
+{notes}
+</body></html>"""
+    if html_only:
+        return html
+    buf = io.BytesIO()
+    HTML(string=html, base_url=str(_BRAND)).write_pdf(buf)
+    return buf.getvalue(), f"devis-{d.number}.pdf"
 
 
 async def generate_barter_pdf(barter_id, db: AsyncSession) -> tuple[bytes, str]:

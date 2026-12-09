@@ -131,6 +131,17 @@ async def collect(db, user) -> dict:
                         "lines": [{"text": f"{names.get(m.contact_id) or m.number} : {m.body[:80]}",
                                    "path": f"/sms?number={m.number.lstrip('+')}"} for m in rows[:5]]})
 
+    if privileges.allows(privs, "administration"):       # TASK-017.2 : « ce n'est pas moi » sur un code de connexion au portail
+        from app.models.portal_security import PortalLoginCode
+        rows = (await db.execute(select(PortalLoginCode).where(PortalLoginCode.cancelled_at.is_not(None),
+                                                               PortalLoginCode.bell_seen_at.is_(None))
+                                 .order_by(PortalLoginCode.cancelled_at.desc()))).scalars().all()
+        if rows:
+            out.append({"kind": "portal_alerts", "label": "Tentative de connexion au portail", "count": len(rows),
+                        "path": "/securite",
+                        "lines": [{"text": f"IP {c.ip or '?'}{' · ' + c.geo if c.geo else ''}", "path": "/securite"}
+                                  for c in rows[:5]]})
+
     if privileges.allows(privs, "administration"):       # TASK-047.12 : pannes en cours (alertes)
         from app.core import alerts
         lines = await alerts.bell_lines(db)
@@ -158,6 +169,17 @@ async def collect(db, user) -> dict:
             out.append({"kind": "invoices", "label": "Factures en retard", "count": len(rows), "path": "/invoices?status=en_retard",
                         "lines": [{"text": f"{i.number} · {name or '?'} · échue le {i.due_date:%Y-%m-%d}" if i.due_date
                                    else f"{i.number} · {name or '?'}", "path": f"/invoices/{i.id}"} for i, name in rows[:5]]})
+
+    if privileges.allows(privs, "ventes"):       # TASK-005.40 : le client a accepté / refusé un devis (vu en l'ouvrant)
+        from app.models.devis import Devis
+        rows = (await db.execute(select(Devis, Company.name).join(Company, Company.id == Devis.company_id, isouter=True)
+                                 .where(Devis.responded_at.is_not(None), Devis.bell_seen_at.is_(None))
+                                 .order_by(Devis.responded_at.desc()))).all()
+        if rows:
+            out.append({"kind": "devis_replies", "label": "Réponse à un devis", "count": len(rows),
+                        "path": f"/devis/{rows[0][0].id}" if len(rows) == 1 else "/devis",
+                        "lines": [{"text": f"{d.number} · {name or '?'} · {'accepté' if d.status == 'accepte' else 'refusé'}",
+                                   "path": f"/devis/{d.id}"} for d, name in rows[:5]]})
 
     if privileges.allows(privs, "tickets"):       # TASK-006.30 : le client a répondu au technicien qui attendait
         rows = (await db.execute(select(Ticket, Company.name).join(Company, Company.id == Ticket.company_id, isouter=True)

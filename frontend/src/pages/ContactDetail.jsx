@@ -332,8 +332,10 @@ function ContactCdrTab({ id, companyId, sipExt, sipExtLoading }) {
   )
 }
 
-const CONTACT_TABS = ['Général', 'Téléphonie', 'Courriels', 'Textos', 'Provisionnement', 'Conversations']
-const CONTACT_TAB_KEYS = ['general', 'telephonie', 'courriels', 'textos', 'provisionnement', 'conversations']   // core/contact_tabs.py ORDER
+const CONTACT_TABS = ['Général', 'Téléphonie', 'Courriels', 'Textos', 'Provisionnement', 'Conversations', 'Portail client']
+const CONTACT_TAB_KEYS = ['general', 'telephonie', 'courriels', 'textos', 'provisionnement', 'conversations', 'portail']   // core/contact_tabs.py
+// ordre d'affichage (TASK-017.3 : Portail client après Textos ; index gardés pour ne pas déplacer les autres onglets)
+const CONTACT_TAB_DISPLAY = [0, 1, 2, 3, 6, 4, 5]
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 export default function ContactDetail({ isNew }) {
@@ -903,7 +905,7 @@ export default function ContactDetail({ isNew }) {
 
       {!isNew && (
         <div className="detail-tabs" style={{ display: 'flex', alignItems: 'center' }}>
-          {CONTACT_TABS.map((t, i) => (!shownTabs || shownTabs.includes(CONTACT_TAB_KEYS[i])) && (
+          {CONTACT_TAB_DISPLAY.map(i => [CONTACT_TABS[i], i]).map(([t, i]) => (!shownTabs || shownTabs.includes(CONTACT_TAB_KEYS[i])) && (
             <button key={t} className={`tab-btn${tab === i ? ' active' : ''}`} onClick={() => setTab(i)}>{t}</button>
           ))}
           {coStatuses.some(co => co.statuses.length) && (
@@ -924,7 +926,9 @@ export default function ContactDetail({ isNew }) {
       )}
 
       <div className="detail-body">
-        {isNew ? <NewContactForm /> : tab === 5 ? (
+        {isNew ? <NewContactForm /> : tab === 6 ? (
+          <PortalTab contact={c} />
+        ) : tab === 5 ? (
           <ConversationsSection contactId={id} />
         ) : tab === 4 ? (
           phone ? <PhoneProvisioningTab contactId={id} phone={phone} account={sipExt?.username?.split('-')[0] || null} onPhoneChange={setPhone} />
@@ -1395,7 +1399,7 @@ export default function ContactDetail({ isNew }) {
           </div>
         ) : (
           <div>
-            <div className="ifield-section-title">Spécialisations</div>
+            <div className="ifield-section-title">Pastilles contact</div>
             <SpecialtySelector contactId={id} companies={c.companies} onChanged={async () => { await reloadQuiet(); loadTabs() }} />
             {(statuses.length > 0 || (c.statuses || []).length > 0) && <>
               <div className="ifield-section-title" style={{ marginTop: 14 }}>Pastilles</div>
@@ -1457,7 +1461,6 @@ export default function ContactDetail({ isNew }) {
               </>
             )}
 
-            <PortalAccessSection contact={c} />
 
             <div className="record-meta">
               Créé le {new Date(c.created_at).toLocaleString('fr-CA')}
@@ -1595,76 +1598,143 @@ const PORTAL_PERM_GROUPS = [
   },
 ]
 
-function portalPermLabel(u) {
-  return [
-    u.can_view_invoices && 'Factures', u.can_view_tickets && 'Tickets',
-    u.can_create_tickets && 'Créer tickets', u.can_view_equipment && 'Équipements',
-    u.can_view_own_extension && 'Mon poste', u.can_manage_telephony && 'Gestionnaire téléphonie',
-  ].filter(Boolean).join(', ') || 'Aucune'
+
+// TASK-017.3 (Philippe, 2026-12-04) : onglet « Portail client » de la fiche contact -- privilèges cochés directement, mot de
+// passe jamais affiché (réinitialiser), connexions, et ce que le client a regardé au portail (voir ce qui est utile).
+const PORTAL_WHAT = {
+  invoices: 'Onglet Factures', devis: 'Onglet Devis', tickets: 'Onglet Tickets', equipment: 'Onglet Équipements',
+  extension: 'Onglet Mon poste', telephony: 'Onglet Gestion téléphonique', access: 'Onglet Accès bloqués',
+  devis_doc: 'Devis ouvert', facture_pdf: 'Facture (PDF)', portal_home: 'Portail ouvert',
 }
+const PORTAL_METHOD = { code_email: 'Code par courriel', code_sms: 'Code par texto', password: 'Mot de passe' }
+const fmtAt = iso => iso ? new Date(iso).toLocaleString('fr-CA', { dateStyle: 'short', timeStyle: 'short' }) : ''
 
-function PortalAccessSection({ contact }) {
-  const [portalUser, setPortalUser] = useState(null)
-  const [loading, setLoading] = useState(true)
+function PortalTab({ contact }) {
+  const [portalUser, setPortalUser] = useState(undefined)
+  const [activity, setActivity] = useState(null)
   const [showModal, setShowModal] = useState(false)
+  const [msg, setMsg] = useState('')
 
+  const [perms, setPerms] = useState(null)
+  const loadActivity = id => {
+    api.get(`/v1/portal/users/${id}/activity`).then(r => setActivity(r.data)).catch(() => setActivity(null))
+    api.get(`/v1/portal/users/${id}/perms`).then(r => setPerms(r.data)).catch(() => setPerms(null))   // TASK-017.4
+    api.get(`/v1/track/portal/${id}/opens`).then(r => setInviteOpens(r.data)).catch(() => setInviteOpens([]))   // invitation lue ?
+  }
+  const [inviteOpens, setInviteOpens] = useState(null)
   useEffect(() => {
     api.get(`/v1/portal/users?contact_id=${contact.id}`).then(r => {
-      setPortalUser(r.data[0] || null)
-      setLoading(false)
+      const u = r.data[0] || null
+      setPortalUser(u)
+      if (u) loadActivity(u.id)
     })
   }, [contact.id])
 
-  async function toggleActive() {
-    const r = await api.put(`/v1/portal/users/${portalUser.id}`, { is_active: !portalUser.is_active })
-    setPortalUser(r.data)
+  async function put(data) {
+    try { const r = await api.put(`/v1/portal/users/${portalUser.id}`, data); setPortalUser(r.data) }
+    catch (e) { setMsg(e.response?.data?.detail || 'Erreur') }
   }
-
   async function del() {
-    if (!await askConfirm(`Supprimer l'accès portail de ${contact.first_name} ${contact.last_name} ?`)) return
+    if (!await askConfirm(`Supprimer l'accès portail de ${contact.first_name} ${contact.last_name} ? Son journal de connexions sera effacé aussi.`)) return
     await api.delete(`/v1/portal/users/${portalUser.id}`)
-    setPortalUser(null)
+    setPortalUser(null); setActivity(null)
+  }
+  async function invite() {
+    setMsg('')
+    try { const r = await api.post(`/v1/portal/users/${portalUser.id}/invite`); setMsg(`Invitation envoyée à ${r.data.to}`) }
+    catch (e) { setMsg(e.response?.data?.detail || 'Invitation impossible') }
+  }
+  async function resetPassword() {
+    if (!await askConfirm('Réinitialiser le mot de passe ? Il sera effacé : le client se connectera avec un code reçu par courriel ou texto, et il en sera avisé.')) return
+    try {
+      const r = await api.post(`/v1/portal/users/${portalUser.id}/reset-password`)
+      setPortalUser(u => ({ ...u, has_password: false }))
+      setMsg(r.data.told ? `Mot de passe réinitialisé ; avis envoyé à ${r.data.told}.` : 'Mot de passe réinitialisé (aucun avis n\'a pu partir).')
+    } catch (e) { setMsg(e.response?.data?.detail || 'Erreur') }
   }
 
-  if (loading) return null
+  if (portalUser === undefined) return <div className="loading">Chargement...</div>
+  const box = { background: 'var(--c-surface-2)', border: '1px solid var(--c-border)', borderRadius: 8, padding: '12px 16px', marginBottom: 14 }
+  const ident = contact.email || contact.mobile
 
+  if (!portalUser) return (
+    <div style={{ paddingTop: 16 }}>
+      <div style={box}>
+        <div style={{ fontSize: 14, marginBottom: 10 }}>{contact.first_name} n'a pas d'accès au portail client.</div>
+        {ident ? <>
+          <div style={{ fontSize: 13, color: 'var(--c-muted)', marginBottom: 10 }}>Il se connectera avec {contact.email ? <>son courriel <strong>{contact.email}</strong></> : <>son cellulaire <strong>{contact.mobile}</strong> (code par texto)</>}.</div>
+          <button className="btn-primary" onClick={() => setShowModal(true)}>+ Activer l'accès portail</button>
+        </> : <div style={{ fontSize: 13, color: '#B45309' }}>Pour l'activer, ajoutez un courriel ou un cellulaire dans l'onglet Général : il sert à se connecter (code par courriel ou par texto).</div>}
+      </div>
+      {showModal && <PortalAccessModal contact={contact} existing={null} onClose={() => setShowModal(false)}
+        onSaved={u => { setPortalUser(u); setShowModal(false); loadActivity(u.id) }} />}
+    </div>
+  )
+
+  const locked = portalUser.lock?.banned || portalUser.lock?.locked_until
   return (
-    <div style={{ marginTop: 20 }}>
-      <div className="ifield-section-title" style={{ marginBottom: 8 }}>Portail client</div>
-      {!portalUser ? (
-        <button className="btn-secondary" style={{ fontSize: 13 }} onClick={() => setShowModal(true)}>+ Créer un accès portail</button>
-      ) : (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', background: 'var(--c-surface-2)', border: '1px solid var(--c-border)', borderRadius: 8, padding: '10px 14px' }}>
-          <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--c-text)' }}>{portalUser.email}</span>
-          <span style={{ fontSize: 12, color: 'var(--c-muted)' }}>{portalPermLabel(portalUser)}</span>
-          <span style={{ fontSize: 12, color: 'var(--c-faint)' }}>Dernière connexion : {portalUser.last_login ? new Date(portalUser.last_login).toLocaleString('fr-CA') : 'jamais'}</span>
-          {(portalUser.lock?.banned || portalUser.lock?.locked_until) && <>
-            <span style={{ fontSize: 12, fontWeight: 600, color: '#DC2626' }}>
-              {portalUser.lock.banned ? 'Bloqué (trop d\'essais)' : `Bloqué jusqu'à ${new Date(portalUser.lock.locked_until).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' })}`}
-            </span>
-            <button className="btn-secondary" style={{ fontSize: 12, padding: '2px 10px' }}
-              onClick={async () => setPortalUser((await api.put(`/v1/portal/users/${portalUser.id}/unlock`)).data)}>Débloquer</button>
-          </>}
-          <button
-            onClick={toggleActive}
-            style={{ fontSize: 11, fontWeight: 600, padding: '2px 10px', borderRadius: 10, border: 'none', cursor: 'pointer', background: portalUser.is_active ? 'var(--c-tint-green)' : 'var(--c-tint-red)', color: portalUser.is_active ? '#059669' : '#DC2626' }}
-          >
-            {portalUser.is_active ? 'Actif' : 'Inactif'}
-          </button>
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
-            <button className="btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => setShowModal(true)}>Modifier</button>
-            <button onClick={del} style={{ fontSize: 12, padding: '4px 10px', background: 'none', border: '1px solid #FCA5A5', color: '#DC2626', borderRadius: 6, cursor: 'pointer' }}>Supprimer</button>
-          </div>
+    <div style={{ paddingTop: 16 }}>
+      <div style={{ ...box, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <span style={{ fontSize: 13 }}>Se connecte avec <strong>{contact.email || contact.mobile || '—'}</strong>{contact.email && contact.mobile ? <span style={{ color: 'var(--c-muted)' }}> ou {contact.mobile}</span> : null}</span>
+        <span style={{ fontSize: 12, color: 'var(--c-faint)' }}>Dernière connexion : {portalUser.last_login ? fmtAt(portalUser.last_login) : 'jamais'}</span>
+        <button onClick={() => put({ is_active: !portalUser.is_active })}
+          style={{ fontSize: 11, fontWeight: 600, padding: '2px 10px', borderRadius: 10, border: 'none', cursor: 'pointer', background: portalUser.is_active ? 'var(--c-tint-green)' : 'var(--c-tint-red)', color: portalUser.is_active ? '#059669' : '#DC2626' }}>
+          {portalUser.is_active ? 'Actif' : 'Inactif'}</button>
+        {locked && <>
+          <span style={{ fontSize: 12, fontWeight: 600, color: '#DC2626' }}>{portalUser.lock.banned ? 'Bloqué (trop d\'essais)' : `Bloqué jusqu'à ${new Date(portalUser.lock.locked_until).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' })}`}</span>
+          <button className="btn-secondary" style={{ fontSize: 12, padding: '2px 10px' }} onClick={async () => setPortalUser((await api.put(`/v1/portal/users/${portalUser.id}/unlock`)).data)}>Débloquer</button>
+        </>}
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+          <button className="btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={invite}>📧 Inviter</button>
+          <button onClick={del} style={{ fontSize: 12, padding: '4px 10px', background: 'none', border: '1px solid #FCA5A5', color: '#DC2626', borderRadius: 6, cursor: 'pointer' }}>Supprimer l'accès</button>
         </div>
+      </div>
+      {msg && <div style={{ fontSize: 13, margin: '0 0 12px' }}>{msg}</div>}
+      {inviteOpens && <div style={{ fontSize: 12, margin: '-6px 0 12px', color: inviteOpens.length ? '#059669' : 'var(--c-faint)' }}
+        title={inviteOpens.map(o => fmtAt(o.opened_at)).join('\n')}>
+        {inviteOpens.length ? `👁 Courriel d'invitation (ou de mot de passe) ouvert ${inviteOpens.length} fois · dernière fois le ${fmtAt(inviteOpens[0].opened_at)}` : 'Courriel d\'invitation : pas encore ouvert'}
+      </div>}
+
+      <div style={{ ...box, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+        <span style={{ fontSize: 13, fontWeight: 600 }}>Mot de passe</span>
+        <span style={{ fontSize: 13, letterSpacing: portalUser.has_password ? 2 : 0 }}>{portalUser.has_password ? '••••••••' : 'aucun — connexion par code (courriel ou texto)'}</span>
+        {portalUser.has_password && <button className="btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={resetPassword}>Réinitialiser le mot de passe</button>}
+      </div>
+
+      {/* TASK-017.4 : privilèges = pastilles contact (une seule source) -- lecture seule ici */}
+      <div className="ifield-section-title" style={{ marginBottom: 8 }}>Privilèges au portail</div>
+      {perms && <div style={box}>
+        {perms.items.map(p => (
+          <div key={p.key} style={{ display: 'flex', gap: 10, alignItems: 'baseline', fontSize: 13, padding: '3px 0' }}>
+            <span style={{ width: 18, color: p.by.length ? '#059669' : 'var(--c-faint)', fontWeight: 700 }}>{p.by.length ? '✓' : '—'}</span>
+            <span style={{ minWidth: 260, color: p.by.length ? 'var(--c-text)' : 'var(--c-faint)' }}>{p.label}</span>
+            {p.by.length > 0 && <span style={{ fontSize: 12, color: 'var(--c-muted)' }}>par {p.by.join(', ')}</span>}
+          </div>
+        ))}
+        <div style={{ display: 'flex', gap: 10, fontSize: 13, padding: '3px 0' }}><span style={{ width: 18, color: '#059669', fontWeight: 700 }}>✓</span><span style={{ minWidth: 260 }}>Créer des tickets</span><span style={{ fontSize: 12, color: 'var(--c-muted)' }}>tout le monde</span></div>
+        <div style={{ display: 'flex', gap: 10, fontSize: 13, padding: '3px 0' }}><span style={{ width: 18, color: perms.poste ? '#059669' : 'var(--c-faint)', fontWeight: 700 }}>{perms.poste ? '✓' : '—'}</span><span style={{ minWidth: 260, color: perms.poste ? 'var(--c-text)' : 'var(--c-faint)' }}>Mon poste (renvois, messagerie, ses appels)</span><span style={{ fontSize: 12, color: 'var(--c-muted)' }}>{perms.poste ? 'il a un poste' : 'aucun poste'}</span></div>
+      </div>}
+      <div style={{ fontSize: 12, color: 'var(--c-muted)', marginBottom: 18 }}>Pour changer ces privilèges, change ses <strong>pastilles contact</strong> (onglet Général) ; ce que chaque pastille donne se règle dans Administration → Configuration générale → Pastilles contact.</div>
+
+      <div className="ifield-section-title" style={{ marginBottom: 8 }}>Connexions</div>
+      {!activity ? <div className="loading">Chargement...</div> : activity.logins.length === 0 ? <div style={{ fontSize: 13, color: 'var(--c-faint)', marginBottom: 18 }}>Aucune connexion enregistrée (le journal existe depuis le 2026-12-04).</div> : (
+        <table className="data-table" style={{ width: '100%', marginBottom: 18 }}>
+          <thead><tr><th>Date</th><th>Façon</th><th>IP</th><th>D'où</th></tr></thead>
+          <tbody>{activity.logins.map((e, i) => <tr key={i}><td>{fmtAt(e.at)}</td><td>{PORTAL_METHOD[e.method] || e.method}</td><td style={{ fontFamily: 'monospace' }}>{e.ip || ''}</td><td>{e.geo || ''}</td></tr>)}</tbody>
+        </table>
       )}
-      {showModal && (
-        <PortalAccessModal
-          contact={contact}
-          existing={portalUser}
-          onClose={() => setShowModal(false)}
-          onSaved={u => { setPortalUser(u); setShowModal(false) }}
-        />
-      )}
+
+      <div className="ifield-section-title" style={{ marginBottom: 8 }}>Ce qui a été vu au portail</div>
+      {activity && (activity.views.length === 0 ? <div style={{ fontSize: 13, color: 'var(--c-faint)' }}>Rien encore.</div> : <>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+          {activity.summary.map(x => <span key={x.what} style={{ ...box, marginBottom: 0, padding: '6px 12px', fontSize: 13 }} title={`Dernière fois : ${fmtAt(x.last)}`}>
+            {PORTAL_WHAT[x.what] || x.what} : <strong>{x.count}</strong></span>)}
+        </div>
+        <table className="data-table" style={{ width: '100%' }}>
+          <thead><tr><th>Date</th><th>Quoi</th><th>Détail</th></tr></thead>
+          <tbody>{activity.views.slice(0, 100).map((e, i) => <tr key={i}><td>{fmtAt(e.at)}</td><td>{PORTAL_WHAT[e.what] || e.what}</td><td>{e.label || ''}</td></tr>)}</tbody>
+        </table>
+      </>)}
     </div>
   )
 }
@@ -1694,9 +1764,9 @@ function PortalAccessModal({ contact, existing, onClose, onSaved }) {
   }
 
   async function save() {
-    if (!email) { setError('Ce contact n’a pas de courriel : ajoutez-le à sa fiche, il sert à se connecter au portail'); return }
-    if (!companyId || (!isEdit && !password)) {
-      setError('Compagnie et mot de passe sont requis')
+    if (!email && !contact.mobile) { setError('Ce contact n’a ni courriel ni cellulaire : ajoutez-en un dans sa fiche, il sert à se connecter au portail'); return }
+    if (!companyId) {          // TASK-017.2 : mot de passe facultatif (connexion par code)
+      setError('Compagnie requise')
       return
     }
     setSaving(true)
@@ -1710,7 +1780,7 @@ function PortalAccessModal({ contact, existing, onClose, onSaved }) {
       } else {
         r = await api.post('/v1/portal/users', {
           contact_id: contact.id, company_id: companyId,
-          password, ...form,
+          password: password || null, ...form,
         })
       }
       onSaved(r.data)
@@ -1733,28 +1803,18 @@ function PortalAccessModal({ contact, existing, onClose, onSaved }) {
         </div>
         <div className="form-group">
           <label>Se connecte avec</label>
-          <div style={{ fontSize: 14 }}>{fullName} · {email || <span style={{ color: '#DC2626' }}>aucun courriel dans la fiche</span>}</div>
+          <div style={{ fontSize: 14 }}>{fullName} · {email || contact.mobile || <span style={{ color: '#DC2626' }}>ni courriel ni cellulaire dans la fiche</span>}</div>
           <div style={{ fontSize: 12, color: 'var(--c-muted)', marginTop: 2 }}>Le courriel de la fiche : s’il change dans la fiche, sa connexion suit.</div>
         </div>
         <div className="form-group">
-          <label>{isEdit ? 'Nouveau mot de passe (laisser vide pour ne pas changer)' : 'Mot de passe *'}</label>
+          <label>{isEdit ? 'Nouveau mot de passe (laisser vide pour ne pas changer)' : 'Mot de passe (facultatif : le client se connecte avec un code reçu par courriel ou texto)'}</label>
           <div style={{ display: 'flex', gap: 8 }}>
             <input type={showPassword ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)} style={{ flex: 1 }} />
             <button type="button" className="btn-secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }} onClick={genPassword}>Générer</button>
           </div>
           {showPassword && password && <div style={{ fontSize: 12, color: '#059669', marginTop: 4 }}>Copie ce mot de passe pour le transmettre au client — il ne sera plus affiché après.</div>}
         </div>
-        {PORTAL_PERM_GROUPS.map(g => (
-          <div key={g.title} style={{ background: g.warn ? 'var(--c-tint-amber)' : 'var(--c-surface-2)', border: `1px solid ${g.warn ? '#FDE68A' : 'var(--c-border)'}`, borderRadius: 8, padding: '12px 16px', marginBottom: 12 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: g.warn ? 'var(--c-on-amber)' : 'var(--c-muted)', marginBottom: 8 }}>{g.title}</div>
-            {g.fields.map(([key, label]) => (
-              <label key={key} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, marginBottom: 6, cursor: 'pointer' }}>
-                <input type="checkbox" checked={form[key]} onChange={e => f(key, e.target.checked)} />
-                {label}
-              </label>
-            ))}
-          </div>
-        ))}
+        <div style={{ fontSize: 12, color: 'var(--c-muted)', marginBottom: 12 }}>Ses privilèges au portail viennent de ses pastilles contact dans cette compagnie (TASK-017.4).</div>
         <div className="modal-actions">
           <button className="btn-secondary" onClick={onClose}>Annuler</button>
           <button className="btn-primary" onClick={save} disabled={saving}>{saving ? '...' : isEdit ? 'Enregistrer' : 'Créer'}</button>

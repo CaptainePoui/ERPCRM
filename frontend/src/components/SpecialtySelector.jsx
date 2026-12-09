@@ -35,7 +35,7 @@ export default function SpecialtySelector({ contactId, companies, onChanged }) {
     } catch (e) { setErr(e.response?.data?.detail || 'Enregistrement impossible') } finally { setBusy(false) }
   }
 
-  if (!links.length) return <div style={{ fontSize: 13, color: 'var(--c-faint)' }}>Relie le contact à une compagnie pour lui donner une spécialisation (elle dit ce qu'il fait chez cette compagnie).</div>
+  if (!links.length) return <div style={{ fontSize: 13, color: 'var(--c-faint)' }}>Relie le contact à une compagnie pour lui donner une pastille contact (elle dit ce qu'il fait chez cette compagnie et ce qu'il peut faire au portail).</div>
   const many = links.length > 1
   const target = links.find(l => l.company_id === where) || links[0]
   const offered = all.filter(f => !(target.functions || []).includes(f.name))
@@ -59,8 +59,8 @@ export default function SpecialtySelector({ contactId, companies, onChanged }) {
             {[...l.functions].sort((a, b) => a.localeCompare(b, 'fr')).map(n => chip(n, () => save(l, l.functions.filter(x => x !== n)), `${n} chez ${l.company_name}`))}
           </span>
         ))}
-        {links.every(l => !(l.functions || []).length) && <span style={{ color: 'var(--c-faint)', fontSize: 13 }}>Aucune spécialisation</span>}
-        <button type="button" className="status-option" onClick={() => setAdding(a => !a)} title="Ajouter une spécialisation" style={{ padding: '4px 10px' }}>+</button>
+        {links.every(l => !(l.functions || []).length) && <span style={{ color: 'var(--c-faint)', fontSize: 13 }}>Aucune pastille contact</span>}
+        <button type="button" className="status-option" onClick={() => setAdding(a => !a)} title="Ajouter une pastille contact" style={{ padding: '4px 10px' }}>+</button>
       </div>
       {adding && (
         <div style={{ position: 'absolute', top: '100%', left: 0, marginTop: 4, zIndex: 50, background: 'var(--c-surface)', border: '1px solid var(--c-border-strong)',
@@ -77,7 +77,7 @@ export default function SpecialtySelector({ contactId, companies, onChanged }) {
               <button key={f.id} type="button" className="status-option" disabled={busy} onClick={() => save(target, [...(target.functions || []), f.name])}
                 style={{ '--sc': f.color || '#6B7280', borderColor: f.color || '#6B7280' }}>{f.name}</button>
             ))}
-            {!offered.length && <span style={{ fontSize: 12, color: 'var(--c-faint)' }}>Il a déjà toutes les spécialisations ici.</span>}
+            {!offered.length && <span style={{ fontSize: 12, color: 'var(--c-faint)' }}>Il a déjà toutes les pastilles contact ici.</span>}
           </div>
         </div>
       )}

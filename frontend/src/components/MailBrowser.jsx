@@ -33,7 +33,12 @@ function size(n) {
 
 // Corps du courriel isole (aucun script ; les liens s'ouvrent dans un nouvel onglet). Courriel dangereux (TASK-047.9) :
 // sandbox complet, aucun lien ne s'ouvre.
+// Nos propres pixels de suivi (/api/v1/track/…) ne se chargent jamais ici : relire un courriel envoyé ne doit pas
+// compter comme une ouverture par le client (2026-12-04).
+const OWN_PIXEL = /<img\b[^>]*\/api\/v1\/track\/[^>]*>/gi
+
 function MailBody({ html, text, danger }) {
+  if (html) html = html.replace(OWN_PIXEL, '')
   const doc = html
     ? `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"><style>body{font-family:Arial,sans-serif;font-size:14px;color:#111;margin:12px;word-wrap:break-word}img{max-width:100%;height:auto}</style></head><body>${html}</body></html>`
     : `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:Arial,sans-serif;font-size:14px;color:#111;margin:12px;white-space:pre-wrap;word-wrap:break-word}</style></head><body>${(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')}</body></html>`
@@ -510,6 +515,7 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
         <div style={{ fontSize: 12, color: 'var(--c-muted)', marginTop: 2 }}>
           À : {m.to_addrs || m.mailbox}{m.cc_addrs ? ` · Cc : ${m.cc_addrs}` : ''} · {m.sent_at ? new Date(m.sent_at).toLocaleString('fr-CA') : ''}
         </div>
+        {out && <MailOpens id={m.id} />}
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', marginTop: 10, fontSize: 13 }}>
           <span style={chip}>{m.mailbox}{m.personal ? ' · personnelle' : ''}</span>
           {company || contact ? (
@@ -749,6 +755,21 @@ export default function MailBrowser({ filter = {}, onCounts, height = 'calc(100v
         onMoved={() => { load(0); onCounts?.() }} /></div>}
       {writing && <MailCompose mode="new" defaults={{ mailbox_id: filter.mailbox_id, company_id: filter.company_id, contact_id: filter.contact_id, ...composeDefaults }}
         onClose={() => setWriting(false)} onSent={r => { setWriting(false); load(0); setOpen(r.id) }} />}
+    </div>
+  )
+}
+
+
+// Courriel écrit dans ERPCRM : ouvert par le destinataire ? (pixel invisible, 2026-12-04 ; seulement pour les courriels
+// envoyés depuis cette date)
+function MailOpens({ id }) {
+  const [opens, setOpens] = useState(null)
+  useEffect(() => { api.get(`/v1/track/mail/${id}/opens`).then(r => setOpens(r.data)).catch(() => setOpens(null)) }, [id])
+  if (!opens) return null
+  return (
+    <div style={{ fontSize: 12, marginTop: 4, color: opens.length ? '#059669' : 'var(--c-faint)' }}
+      title={opens.map(o => new Date(o.opened_at).toLocaleString('fr-CA')).join('\n')}>
+      {opens.length ? `👁 Ouvert ${opens.length} fois · dernière fois le ${new Date(opens[0].opened_at).toLocaleString('fr-CA')}` : 'Pas encore ouvert (ou images bloquées chez le destinataire)'}
     </div>
   )
 }
