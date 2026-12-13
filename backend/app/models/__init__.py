@@ -1,5 +1,5 @@
 from app.models.entity import Entity, EntityType
-from app.models.user import User, UserRole
+from app.models.user import User, UserRole, UserActivityDay
 from app.models.company import Company
 from app.models.company_site import CompanySite
 from app.models.contact import Contact
@@ -46,5 +46,6 @@ from app.models.conversation import Conversation, ConversationSegment, VoicePrin
 from app.models.privilege import PrivilegeProfile
 from app.models.assist import AssistGroup, AssistSession, AssistRecording
 from app.models.sms import SmsMessage
-from app.models.voip import VoipRinging  # noqa: F401
+from app.models.voip import VoipRinging, VoipCallLog  # noqa: F401
 from app.models.support_minutes import TicketSupportMinutes  # noqa: F401  (TASK-006.44)
+from app.models.mobile import MobileSession, MobilePrivacyConsent, TicketAssignee, KmRateCra, KmBonus, EmployeeExpenseCategory, MobileTrip, MobileTripPoint, EmployeeExpense, EmployeeExpenseLog, CompanyVehicle, VehicleOdometer, MobileSipAccount  # noqa: F401  (TASK-064 app mobile)

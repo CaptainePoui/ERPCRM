@@ -27,10 +27,10 @@ def _name(ct: Contact | None) -> str:
     return f"{ct.first_name or ''} {ct.last_name or ''}".strip() if ct else ""
 
 
-async def _function(db) -> Function:
-    f = (await db.execute(select(Function).where(func.lower(Function.name) == FUNCTION))).scalar_one_or_none()
+async def _function(db, name: str = FUNCTION) -> Function:
+    f = (await db.execute(select(Function).where(func.lower(Function.name) == name))).scalar_one_or_none()
     if not f:
-        raise ValueError("La pastille « comptes payables » n'existe pas")
+        raise ValueError(f"La pastille « {name} » n'existe pas")
     return f
 
 
@@ -120,10 +120,11 @@ async def remove(db, company_id, contact_id) -> str:
     raise ValueError("Contact introuvable pour cette compagnie")
 
 
-async def apply(db, company_id, email: str, action: str) -> str:
+async def apply(db, company_id, email: str, action: str, function: str = FUNCTION, label: str = "Comptes payables") -> str:
     """« ajouter » : la pastille sur le contact de cette adresse (relie a la compagnie s'il est dans une autre fiche, ou
     cree « Comptes payables » s'il n'existe pas) ; « remplacer » : pareil, et la pastille est enlevee aux autres contacts
-    de la compagnie (et le courriel de facturation de la compagnie, s'il est rempli, devient cette adresse). Ne commit pas."""
+    de la compagnie (et le courriel de facturation de la compagnie, s'il est rempli, devient cette adresse). Ne commit pas.
+    `function` / `label` : une autre pastille posée de la même façon (devis : « achats », TASK-002.23 ; « ajouter » seulement)."""
     from app.models.entity import Entity, EntityType
     if action not in ("ajouter", "remplacer"):
         raise ValueError("action inconnue")
@@ -133,7 +134,9 @@ async def apply(db, company_id, email: str, action: str) -> str:
     co = await db.get(Company, company_id)
     if not co:
         raise ValueError("Compagnie introuvable")
-    fn = await _function(db)
+    if action == "remplacer" and function != FUNCTION:
+        raise ValueError("remplacer : comptes payables seulement")
+    fn = await _function(db, function)
     st = await status(db, company_id, email)
     if st["etat"] in ("deja", "sans_pastille"):
         cc = next(cc for cc in await _links(db, company_id) if str(cc.contact_id) == st["contact_id"])
@@ -147,13 +150,13 @@ async def apply(db, company_id, email: str, action: str) -> str:
         ent = Entity(entity_type=EntityType.person)
         db.add(ent)
         await db.flush()
-        ct = Contact(id=ent.id, first_name="Comptes payables", last_name="", email=email)
+        ct = Contact(id=ent.id, first_name=label, last_name="", email=email)
         db.add(ct)
         await db.flush()
         cc = ContactCompany(contact_id=ct.id, company_id=co.id, email=email, is_primary=False)
         db.add(cc)
         await db.flush()
-        what = f"contact « Comptes payables » ({email}) créé dans {co.name}"
+        what = f"contact « {label} » ({email}) créé dans {co.name}"
     have = set((await db.execute(select(ContactCompanyFunction.function_id).where(
         ContactCompanyFunction.contact_company_id == cc.id))).scalars().all())
     if fn.id not in have:

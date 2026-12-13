@@ -611,6 +611,22 @@ async def test_voip_server(server_id: str, db: AsyncSession = Depends(get_db), _
         raise HTTPException(status_code=422, detail=str(e))
 
 
+@router.post("/voip-servers/{server_id}/test-turn")
+async def test_voip_turn(server_id: str, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """Relais de voix Cloudflare : demande de vrais identifiants temporaires (rien n'est montré)."""
+    from app.api.v1.endpoints.admin import require_admin
+    from app.core import voip_servers
+    await require_admin(_, db)
+    try:
+        ice = await voip_servers.turn_ice_servers(await voip_servers.get(db, server_id), fresh=True)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    turn = [u for e in ice for u in e["urls"] if u.startswith("turn")]
+    if not turn:
+        raise HTTPException(status_code=422, detail="Relais pas réglé (Turn Token ID et API Token)")
+    return {"ok": True, "detail": f"✓ Relais prêt ({len(turn)} chemins : UDP, TCP, TLS)"}
+
+
 # ── Alertes (TASK-047.12) : services en panne, sauvegardes ratées ─────────────────────────────────────────────────
 
 @router.get("/alerts")

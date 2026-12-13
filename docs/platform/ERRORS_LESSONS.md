@@ -1697,3 +1697,12 @@ Document canonique — `docs/platform/`, dépôt ERPCRM. Erreurs significatives 
 **Cause réelle** : j'ai supposé être seul sur la compagnie d'essai ; le brouillon et le verrou sont par compagnie et je me sers de l'identité de Philippe.
 
 **Leçon (à ne pas refaire)** : avant un essai qui touche le brouillon ou le verrou, lire l'état (`GET …/builder`) : verrou tenu ou brouillon modifié récemment = Philippe y travaille → ne pas faire l'essai là (ou le prévenir) ; ne jamais rendre un verrou que je n'ai pas pris moi-même ; après l'essai, retirer seulement mes changements, un par un.
+
+
+## TASK-064 — Poste SIP de l'app : « ça ne marche pas » au premier vrai appel (2026-12-11)
+
+**2026-12-11** — Philippe a essayé deux fois d'appeler son entreprise avec l'app : échec, sans message. Le relais ne notait rien et l'app n'affichait pas la raison ; impossible de savoir quoi corriger sans refaire des essais à l'aveugle.
+
+**Cause réelle** : (1) le poste 221 n'a que 2 places d'enregistrement (téléphone du bureau + 1) et chaque reconnexion de l'app laissait l'ancienne place prise 5 min → « 403 Max configured contacts reached », affiché à tort « mot de passe refusé » ; (2) le UCM n'annonce que 192.168.1.5 pour la voix, injoignable hors du bureau. Mes essais du 2026-12-10 s'étaient arrêtés à la connexion du relais (codes de refus), jamais jusqu'à un REGISTER et un INVITE réels.
+
+**Leçon (à ne pas refaire)** : un relais ou un lien vers un système externe doit, dès le départ, noter ce qu'il fait (sans secrets) et l'app doit dire pourquoi elle échoue ; et un essai « de bout en bout » va jusqu'au vrai échange (enregistrement + appel vers un numéro qui ne sonne chez personne), pas seulement jusqu'à la connexion.

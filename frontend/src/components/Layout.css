@@ -245,6 +245,15 @@
 .group-tab.active { color: var(--brand); border-bottom-color: var(--brand); }
 
 /* Petits écrans : le bouton Zéko et les chronos actifs gardent seulement leur icône / leur temps (pas de débordement) */
+.show-phone { display: none; }
 @media (max-width: 700px) {
   .hide-phone { display: none; }
+  .show-phone { display: inline; }
+  /* Cellulaire (2026-12-11, « le haut de l'ERP se chevauche ») : tout le haut tient dans l'écran, le titre et son bouton
+     passent l'un sous l'autre, un grand tableau défile dans sa boîte plutôt que la page */
+  .layout-header { gap: 6px; padding: 0 8px; }
+  .layout-user { gap: 6px; min-width: 0; }
+  .logout-btn { padding: 0 10px; min-width: 38px; }
+  .page-header { flex-wrap: wrap; gap: 10px; }
+  .layout-main .data-table { display: block; max-width: 100%; overflow-x: auto; }
 }

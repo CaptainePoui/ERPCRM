@@ -111,6 +111,7 @@ class LineUpdate(BaseModel):
 
 class SendDevisPayload(BaseModel):
     to_email: str
+    pastille: bool = False     # TASK-002.23 : donner « Achats » au destinataire qui ne décide pas encore des devis
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -270,8 +271,19 @@ async def preview_devis(devis_id: uuid.UUID, db: AsyncSession = Depends(get_db),
         raise HTTPException(status_code=404, detail=str(e))
 
 
+@router.get("/{devis_id}/recipient")
+async def devis_recipient(devis_id: uuid.UUID, email: str | None = None, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    """TASK-002.23 : adresse proposée (le contact qui décide des devis) et, pour une adresse donnée, son état."""
+    from app.core import devis_contact
+    d = await _get_devis(devis_id, db)
+    out = {"defaut": await devis_contact.default(db, d.company_id)}
+    if email and email.strip():
+        out["adresse"] = await devis_contact.status(db, d.company_id, email)
+    return out
+
+
 @router.post("/{devis_id}/send", response_model=DevisOut)
-async def send_devis(devis_id: uuid.UUID, payload: SendDevisPayload, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+async def send_devis(devis_id: uuid.UUID, payload: SendDevisPayload, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Envoie le devis par courriel (pixel de suivi integre -- TASK module Devis)."""
     from app.core.doc_pdf import generate_devis_pdf
     from app.core import devis_flow
@@ -279,6 +291,17 @@ async def send_devis(devis_id: uuid.UUID, payload: SendDevisPayload, db: AsyncSe
     to = payload.to_email.strip()
     if "@" not in to or " " in to:
         raise HTTPException(status_code=400, detail=f"Adresse invalide : {to}")
+    if payload.pastille:          # TASK-002.23 : avant l'envoi, comme « Comptes payables » pour une facture
+        from app.core import billing_contact, devis_contact
+        from app.models.entity_log import EntityLog
+        if (await devis_contact.status(db, d.company_id, to))["etat"] != "deja":
+            try:
+                what = await billing_contact.apply(db, d.company_id, to, "ajouter", function=devis_contact.FUNCTION, label=devis_contact.LABEL)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            db.add(EntityLog(entity_id=d.company_id, user_id=current_user.id, action="status_added",
+                             description=f"Achats (devis {d.number}) : {what}"[:500]))
+            await db.commit()
     await send_devis_email(
         to_email=to,
         devis_id=str(d.id),

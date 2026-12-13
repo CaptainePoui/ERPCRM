@@ -25,12 +25,13 @@ export default function SpecialtySelector({ contactId, companies, onChanged }) {
   }, [adding])
   const byName = Object.fromEntries(all.map(f => [f.name, f]))
 
-  async function save(link, names) {
+  // keepOpen : Ctrl+clic (ou Cmd+clic) ajoute la pastille et garde la liste ouverte pour en choisir d'autres (2026-12-10)
+  async function save(link, names, keepOpen = false) {
     setBusy(true); setErr('')
     try {
       const ids = names.map(n => byName[n]?.id).filter(Boolean)
       await api.patch(`/v1/companies/${link.company_id}/contacts/${contactId}`, { function_ids: ids })
-      setAdding(false)
+      if (!keepOpen) setAdding(false)
       await onChanged?.()
     } catch (e) { setErr(e.response?.data?.detail || 'Enregistrement impossible') } finally { setBusy(false) }
   }
@@ -74,10 +75,12 @@ export default function SpecialtySelector({ contactId, companies, onChanged }) {
           )}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {offered.map(f => (
-              <button key={f.id} type="button" className="status-option" disabled={busy} onClick={() => save(target, [...(target.functions || []), f.name])}
+              <button key={f.id} type="button" className="status-option" disabled={busy} onClick={e => save(target, [...(target.functions || []), f.name], e.ctrlKey || e.metaKey)}
                 style={{ '--sc': f.color || '#6B7280', borderColor: f.color || '#6B7280' }}>{f.name}</button>
             ))}
             {!offered.length && <span style={{ fontSize: 12, color: 'var(--c-faint)' }}>Il a déjà toutes les pastilles contact ici.</span>}
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--c-muted)', marginTop: 6 }}>Ctrl + clic pour en choisir plusieurs sans fermer la liste.
           </div>
         </div>
       )}

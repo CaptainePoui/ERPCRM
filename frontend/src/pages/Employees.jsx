@@ -1,13 +1,16 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
+import TestResult, { mailFailText } from '../components/TestResult'
 import api from '../services/api'
 import Autocomplete from '../components/Autocomplete'
 import SignatureEditor from '../components/SignatureEditor'
 import SalesRepsPanel from '../components/SalesRepsPanel'
-import { useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { askConfirm } from '../components/Dialog'
 import VoiceSection from '../components/VoiceSection'
 import EmployeePrivileges from '../components/EmployeePrivileges'
 import { can } from '../utils/privileges'
+import EmployeeAccess, { ROLES } from '../components/EmployeeAccess'   // accès au gestionnaire ERPCRM (ex-Admin › Utilisateurs)
+import { EmployeeDetails } from './EmployeePage'
 
 const MONTHS = ['Jan','Fév','Mar','Avr','Mai','Jun','Jul','Aoû','Sep','Oct','Nov','Déc']
 function fmt(n) { return new Intl.NumberFormat('fr-CA', { style: 'currency', currency: 'CAD' }).format(n) }
@@ -17,17 +20,21 @@ function fmt(n) { return new Intl.NumberFormat('fr-CA', { style: 'currency', cur
 const TABS = [['employes', 'Employés', () => can('employes')], ['vendeurs', 'Vendeurs', () => can('commissions')],
   ['privileges', 'Privilèges', () => can('administration', 'modifier')]]
 
-export default function Employees() {
+// embedded : affiché dans Administration › Employés (Philippe 2026-12-10 : une seule place pour l'employé) ; l'onglet de
+// la page est alors gardé dans ?emp= pour ne pas se mêler à l'onglet d'Administration (?tab=).
+export default function Employees({ embedded = false }) {
   const [params, setParams] = useSearchParams()
+  const key = embedded ? 'emp' : 'tab'
   const tabs = TABS.filter(([, , ok]) => ok())
-  const tab = (tabs.find(([k]) => k === params.get('tab')) || tabs[0] || [])[0]
+  const tab = (tabs.find(([k]) => k === params.get(key)) || tabs[0] || [])[0]
+  const pick = k => setParams(p => { const n = new URLSearchParams(p); if (k === 'employes') n.delete(key); else n.set(key, k); return n }, { replace: true })
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', marginBottom: 20 }}>
-        <h2 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>👷 Employés</h2>
+        {!embedded && <h2 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>👷 Employés</h2>}
         <div className="filter-tabs" style={{ marginBottom: 0 }}>
           {tabs.map(([k, l]) => (
-            <button key={k} className={`filter-tab${tab === k ? ' active' : ''}`} onClick={() => setParams(k === 'employes' ? {} : { tab: k }, { replace: true })}>{l}</button>
+            <button key={k} className={`filter-tab${tab === k ? ' active' : ''}`} onClick={() => pick(k)}>{l}</button>
           ))}
         </div>
       </div>
@@ -44,15 +51,29 @@ function EmployeesTab() {
   const [contacts, setContacts] = useState([])
   const [showAdd, setShowAdd] = useState(false)
   const [showPay, setShowPay] = useState(null) // employee contact_id
-  const [voiceOf, setVoiceOf] = useState(null)   // TASK-055 : voix de l'employe
-  const [agendaOf, setAgendaOf] = useState(null) // TASK-026.11 : prise de RDV en ligne
-  const [signatureOf, setSignatureOf] = useState(null) // employe dont on modifie la signature (TASK-007.1)
   const [payForm, setPayForm] = useState({ amount: '', period_year: new Date().getFullYear(), period_month: new Date().getMonth() + 1, notes: '' })
   const [markingPaid, setMarkingPaid] = useState(null) // payment id
   const [interacRef, setInteracRef] = useState({})
+  const [dash, setDash] = useState({})               // tableau de bord de chaque employé (TASK-007.6)
+  const nav = useNavigate()
+  const [openId, setOpenId] = useState(null)         // employé ouvert sous sa bannière (clic sur la bande)
+  const [users, setUsers] = useState([])             // comptes de connexion (ex-Admin › Utilisateurs)
+  const [voipServers, setVoipServers] = useState([])
+  const admin = can('administration', 'modifier')
   const today = new Date()
 
   useEffect(() => { load() }, [])
+  async function loadUsers() {
+    if (!admin) return
+    api.get('/v1/admin/users').then(r => setUsers(r.data)).catch(() => {})
+  }
+  useEffect(() => {
+    api.get('/v1/employees/dashboard').then(r => setDash(Object.fromEntries(r.data.map(x => [x.contact_id, x])))).catch(() => {})
+    loadUsers()
+    if (admin) api.get('/v1/settings/voip-servers').then(r => setVoipServers(r.data.servers.filter(x => x.provider === 'ucm'))).catch(() => {})
+  }, [])
+  const linked = new Set(employees.map(e => e.user_id).filter(Boolean))
+  const freeUsers = users.filter(u => !linked.has(u.id))
 
   async function load() {
     const [e, p, c] = await Promise.all([
@@ -109,44 +130,28 @@ function EmployeesTab() {
         <button className="btn-primary" onClick={() => setShowAdd(true)}>+ Ajouter un employé</button>
       </div>
 
-      {/* ── Liste employés ── */}
-      <div style={{ background: 'var(--c-surface)', border: '1px solid var(--c-border)', borderRadius: 12, marginBottom: 24 }}>
-        {employees.length === 0 && <div style={{ padding: 32, textAlign: 'center', color: 'var(--c-faint)' }}>Aucun employé.</div>}
-        {employees.map(e => (
-          <div key={e.contact_id} style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', padding: '14px 20px', borderBottom: '1px solid var(--c-surface-3)' }}>
-            <div style={{ flex: '1 1 180px', minWidth: 0 }}>
-              <div style={{ fontWeight: 600, fontSize: 15 }}>{e.first_name} {e.last_name}</div>
-              {e.email && <div style={{ fontSize: 12, color: 'var(--c-muted)' }}>{e.email}</div>}
-            </div>
-            {e.hourly_rate && <div style={{ fontSize: 13, color: 'var(--c-text-2)' }}>{fmt(e.hourly_rate)}/h</div>}
-            {e.monthly_salary && <div style={{ fontSize: 13, color: 'var(--c-text-2)' }}>{fmt(e.monthly_salary)}/mois</div>}
-            <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => setSignatureOf(e)} title="Courriel professionnel (sa boîte dans Courriels), courriel personnel (paies) et signature">
-              ✉ Courriels et signature{e.has_signature ? ' ✓' : ''}
-            </button>
-            <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => setVoiceOf(e)} title="Sa voix, pour être reconnu dans les conversations enregistrées">
-              🎙️ Voix
-            </button>
-            <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => setAgendaOf(e)} title="Proposé aux clients sur la page de prise de RDV, marge libre avant/après ses RDV, agendas qui le rendent occupé">
-              📅 Agenda
-            </button>
-            {can('salaires', 'modifier') && <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => setShowPay(e.contact_id)}>
-              + Salaire
-            </button>}
-          </div>
-        ))}
+      {/* ── Cartes des employés (TASK-007.6) : petit tableau de bord + « Modifier » qui ouvre sa page ── */}
+      {employees.length === 0 && <div style={{ padding: 32, textAlign: 'center', color: 'var(--c-faint)', background: 'var(--c-surface)', border: '1px solid var(--c-border)', borderRadius: 12, marginBottom: 24 }}>Aucun employé.</div>}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 24 }}>
+        {employees.map(e => <EmployeeCard key={e.contact_id} e={e} acc={users.find(u => u.id === e.user_id)} d={dash[e.contact_id]} admin={admin}
+          open={openId === e.contact_id} onChanged={() => { load(); loadUsers() }} onEdit={() => setOpenId(openId === e.contact_id ? null : e.contact_id)} />)}
       </div>
 
-      {voiceOf && (
-        <div className="modal-overlay">
-          <div className="modal-box" style={{ width: '60vw', maxHeight: '90vh', overflowY: 'auto' }}>
-            <h3 className="modal-title">Voix de {voiceOf.first_name} {voiceOf.last_name}</h3>
-            <VoiceSection contactId={voiceOf.contact_id} name={`${voiceOf.first_name} ${voiceOf.last_name}`.trim()} framed={false} />
-            <div className="modal-actions"><button className="btn-secondary" onClick={() => setVoiceOf(null)}>Fermer</button></div>
-          </div>
+      {/* Accès ERPCRM reliés à aucun employé : visibles ici pour ne rien perdre (ex-Admin › Utilisateurs) */}
+      {admin && freeUsers.length > 0 && (
+        <div style={{ background: 'var(--c-surface)', border: '1px solid var(--c-border)', borderRadius: 12, padding: '14px 20px', marginBottom: 24 }}>
+          <div style={{ fontWeight: 700, marginBottom: 4 }}>Accès ERPCRM sans fiche d'employé ({freeUsers.length})</div>
+          <div style={{ fontSize: 12, color: 'var(--c-muted)', marginBottom: 8 }}>Pour le relier : clique sur l'employé, section « Accès au gestionnaire ERPCRM », puis « relier un accès qui existe déjà ».</div>
+          {freeUsers.map(u => (
+            <div key={u.id} style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', padding: '6px 0', fontSize: 13, opacity: u.is_active ? 1 : 0.6 }}>
+              <b style={{ flex: '1 1 160px' }}>{u.full_name}</b><span style={{ color: 'var(--c-muted)' }}>{u.email}</span>
+              <span>{(ROLES.find(r => r[0] === u.role) || [, u.role])[1]}</span>
+              <button className={`adm-toggle ${u.is_active ? 'active' : 'inactive'}`} onClick={async () => { await api.put(`/v1/admin/users/${u.id}`, { is_active: !u.is_active }); loadUsers() }}>{u.is_active ? 'Actif' : 'Inactif'}</button>
+            </div>
+          ))}
         </div>
       )}
-      {agendaOf && <AgendaModal employee={agendaOf} onClose={() => setAgendaOf(null)} />}
-      {signatureOf && <SignatureModal employee={signatureOf} onClose={() => setSignatureOf(null)} onSaved={() => { setSignatureOf(null); load() }} />}
+
 
       {/* ── À payer ── */}
       {pending.length > 0 && (
@@ -242,9 +247,76 @@ function EmployeesTab() {
   )
 }
 
+const fmtWhen = t => t ? new Date(t).toLocaleString('fr-CA', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'jamais'
+
+// Une tuile du petit tableau de bord
+function Tile({ label, value, sub, warn }) {
+  return (
+    <div style={{ background: 'var(--c-surface-2, var(--c-bg))', borderRadius: 8, padding: '8px 10px', minWidth: 0 }}>
+      <div style={{ fontSize: 11, color: 'var(--c-muted)', textTransform: 'uppercase', letterSpacing: '.03em' }}>{label}</div>
+      <div style={{ fontSize: 18, fontWeight: 700, color: warn ? '#D97706' : 'var(--c-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{value}</div>
+      {sub && <div style={{ fontSize: 11, color: 'var(--c-faint)' }}>{sub}</div>}
+    </div>
+  )
+}
+
+// Carte d'un employé (TASK-007.6, Philippe 2026-12-10 : « juste un bouton Modifier… un petit dashboard sur ce cube-là ») :
+// fois dans ERPCRM et dans l'app (30 jours), courriels non lus, prochain RDV, dépenses à lui rembourser.
+export function EmployeeDash({ d }) {
+  if (!d) return null
+  if (!d.has_access) return <div style={{ fontSize: 13, color: 'var(--c-faint)' }}>Pas d'accès à ERPCRM : rien à mesurer.</div>
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8 }}>   {/* une ligne si la place le permet, sinon passe à la ligne */}
+      <Tile label="ERPCRM (30 j)" value={`${d.erp_days} jour${d.erp_days > 1 ? 's' : ''}`} sub={`dernier : ${fmtWhen(d.erp_last)}`} />
+      <Tile label="App cellulaire (30 j)" value={`${d.app_opens} fois`} sub={`dernier : ${fmtWhen(d.app_last)}`} />
+      <Tile label="Courriels non lus" value={d.unread_mail} warn={d.unread_mail > 0} />
+      <Tile label="Prochain RDV" value={d.next_rdv ? fmtWhen(d.next_rdv.start_at) : '—'} sub={d.next_rdv ? [d.next_rdv.company, d.next_rdv.title].filter(Boolean).join(' · ') : 'aucun'} />
+      {d.expenses_owed && <Tile label="Dépenses à lui rembourser" value={fmt(d.expenses_owed.total)} sub={`${d.expenses_owed.n} dépense${d.expenses_owed.n > 1 ? 's' : ''}${d.expenses_owed.before_n ? ` (dont ${d.expenses_owed.before_n} d'avant l'app)` : ''}`} warn={d.expenses_owed.total > 0} />}
+    </div>
+  )
+}
+
+// Bannière qui s'ajuste à SA largeur (pas à l'écran) : large = une ligne (nom | chiffres | › à droite) ;
+// étroite = nom et › en haut, chiffres dessous (qui passent eux-mêmes à la ligne s'il le faut)
+function useWide(min) {
+  const ref = useRef(null)
+  const [wide, setWide] = useState(true)
+  useEffect(() => {
+    if (!ref.current || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(([en]) => setWide(en.contentRect.width >= min))
+    ro.observe(ref.current)
+    return () => ro.disconnect()
+  }, [min])
+  return [ref, wide]
+}
+
+function EmployeeCard({ e, acc, d, admin, open, onEdit, onChanged }) {
+  const [ref, wide] = useWide(1000)
+  return (
+    <div ref={ref} style={{ background: 'var(--c-surface)', border: `1px solid ${open ? 'var(--c-primary, #1E3A8A)' : 'var(--c-border)'}`, borderRadius: 12, padding: '14px 20px', opacity: e.is_active === false && !open ? 0.6 : 1 }}>
+      {/* Philippe 2026-12-11 : « enlève le Modifier, qu'on aille juste à cliquer sur cette bande » : un clic ouvre, un autre ferme */}
+      <div role="button" tabIndex={0} title={open ? 'Fermer' : 'Ouvrir la fiche'} onClick={onEdit} onKeyDown={ev => { if (ev.key === 'Enter') onEdit() }}
+        style={{ display: 'flex', alignItems: 'center', gap: '12px 20px', flexWrap: wide ? 'nowrap' : 'wrap', cursor: 'pointer' }}>
+        <div style={{ flex: wide ? '0 0 260px' : '1 1 200px', minWidth: 0 }}>
+          <div style={{ fontWeight: 700, fontSize: 16 }}>{e.first_name} {e.last_name}</div>
+          {e.email && <div style={{ fontSize: 12, color: 'var(--c-muted)', overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.email}</div>}
+          {admin && <div style={{ fontSize: 12, color: acc ? (acc.is_active ? '#059669' : '#DC2626') : 'var(--c-faint)' }}>
+            {acc ? `${acc.is_active ? 'Accès ERPCRM actif' : 'Accès ERPCRM coupé'} · ${(ROLES.find(r => r[0] === acc.role) || [, acc.role])[1]}${acc.voip_extension ? ` · poste ${acc.voip_extension}` : ''}${acc.lock?.banned || acc.lock?.locked_until ? ' · BLOQUÉ' : ''}` : 'Pas d\'accès à ERPCRM'}</div>}
+        </div>
+        <div style={{ flex: wide ? '1 1 0' : '1 1 100%', minWidth: 0, order: wide ? 2 : 3 }}><EmployeeDash d={d} /></div>
+        <span style={{ fontSize: 18, color: 'var(--c-muted)', flexShrink: 0, order: wide ? 3 : 2, transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }}>›</span>
+      </div>
+      {open && <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--c-border)' }}>
+        <EmployeeDetails id={e.contact_id} onChanged={onChanged} />
+        <div style={{ display: 'flex', justifyContent: 'flex-end' }}><button className="btn-secondary" onClick={onEdit}>Fermer</button></div>
+      </div>}
+    </div>
+  )
+}
+
 // Signature des courriels de communication d'un employe (TASK-007.1, 2026-10-08) : reliee a son compte de connexion,
 // ajoutee aux courriels de tickets et de taches qu'il envoie -- jamais aux factures, devis ni avis de retard.
-function SignatureModal({ employee, onClose, onSaved }) {
+export function SignatureModal({ employee, onClose, onSaved, inline = false }) {
   const [users, setUsers] = useState([])
   const [userId, setUserId] = useState(employee.user_id || '')
   const [html, setHtml] = useState(null)
@@ -268,7 +340,29 @@ function SignatureModal({ employee, onClose, onSaved }) {
     try {
       const r = await api.post(`/v1/mailboxes/${mail.mailbox_id}/test`)
       setTestMsg({ ok: true, text: `Connexion réussie : ${r.data.inbox_count} courriel(s) dans la boîte, envoi OK` })
-    } catch (e) { setTestMsg({ ok: false, text: e.response?.data?.detail || 'Connexion impossible' }) }
+    } catch (e) { const raw = e.response?.data?.detail || e.message; setTestMsg({ ok: false, text: mailFailText(raw), raw }) }
+  }
+
+  // Enregistre seulement la boîte (sans fermer ni toucher à la signature), puis la teste (TASK-047.25)
+  const [mailSaving, setMailSaving] = useState(false)
+  async function saveMail() {
+    if (!mailForm.work_email && mail.work_email && !await askConfirm(`Retirer la boîte ${mail.work_email} d'ERPCRM ? Ses courriels copiés n'apparaîtront plus dans Courriels (rien n'est effacé dans la boîte elle-même).`)) return
+    setMailSaving(true); setTestMsg(null)
+    try {
+      await api.put(`/v1/employees/${employee.contact_id}/mail`, { work_email: mailForm.work_email || null, password: mailForm.password || null,
+        personal_email: mailForm.personal_email || null, sync_since: mailForm.sync_since || null })
+      const r = await api.get(`/v1/employees/${employee.contact_id}/mail`)
+      setMail(r.data)
+      setMailForm({ work_email: r.data.work_email || '', password: '', personal_email: r.data.personal_email || '', sync_since: r.data.sync_since || '' })
+      setMailSaving(false)
+      if (r.data.mailbox_id && r.data.has_password) {
+        setTestMsg({ busy: true })
+        try {
+          const t = await api.post(`/v1/mailboxes/${r.data.mailbox_id}/test`)
+          setTestMsg({ ok: true, text: `Enregistré. Connexion réussie : ${t.data.inbox_count} courriel(s) dans la boîte, envoi OK` })
+        } catch (e) { const raw = e.response?.data?.detail || e.message; setTestMsg({ ok: false, text: 'Enregistré, mais ' + mailFailText(raw).charAt(0).toLowerCase() + mailFailText(raw).slice(1), raw }) }
+      } else setTestMsg({ ok: true, text: 'Enregistré' })
+    } catch (e) { setMailSaving(false); setTestMsg({ ok: false, text: e.response?.data?.detail || 'Non enregistré' }) }
   }
 
   async function save() {
@@ -287,10 +381,10 @@ function SignatureModal({ employee, onClose, onSaved }) {
   }
 
   const previewDoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:16px;font-family:Arial,sans-serif;font-size:14px;color:#333}p{margin:0}img{max-width:100%}a{color:#1D4ED8}hr{border:none;border-top:1px solid #D1D5DB;margin:8px 0}</style></head><body>${(html || '').replace(/<p([^>]*)><\/p>/g, '<p$1><br></p>')}</body></html>`
+  const Wrap = inline ? InlineBox : ModalBox
   return (
-    <div className="modal-overlay">
-      <div className="modal-box" style={{ maxWidth: 820, width: '100%' }}>
-        <h3 className="modal-title">Courriels et signature — {employee.first_name} {employee.last_name}</h3>
+    <Wrap width={820}>
+        <h3 className="modal-title">{inline ? '✉ Courriels et signature' : `Courriels et signature — ${employee.first_name} ${employee.last_name}`}</h3>
         <p style={{ fontSize: 13, color: 'var(--c-muted)', marginTop: 0 }}>
           La signature est ajoutée au bas des courriels de communication (tickets, tâches) envoyés par son compte de connexion. Jamais sur les factures, devis ou avis de retard.
           Vous pouvez coller votre signature actuelle (Outlook, Gmail) : la mise en forme est gardée.
@@ -317,14 +411,16 @@ function SignatureModal({ employee, onClose, onSaved }) {
                 Sert à se connecter à ERPCRM ; sa boîte apparaît dans Courriels, visible seulement par lui et le patron.
                 {mail.mailbox_id && <> {' '}<button type="button" className="btn-secondary" style={{ fontSize: 11, padding: '1px 8px' }} onClick={testBox} disabled={testMsg?.busy}>{testMsg?.busy ? '…' : 'Tester'}</button></>}
               </div>
-              {mail.sync_error && <div style={{ fontSize: 12, color: '#DC2626' }}>Copie impossible : {mail.sync_error}</div>}
-              {testMsg?.text && <div style={{ fontSize: 12, color: testMsg.ok ? '#059669' : '#DC2626' }}>{testMsg.text}</div>}
+              {mail.sync_error && <div style={{ fontSize: 12, color: '#DC2626' }}>Copie impossible (nouvel essai aux 10 min) : {mail.sync_error}</div>}
+              <TestResult res={testMsg} />
             </div>
             <div className="form-group" style={{ margin: 0 }}>
               <label>Courriel personnel</label>
               <input style={{ width: '100%', boxSizing: 'border-box' }} value={mailForm.personal_email} placeholder="adresse personnelle"
                 onChange={e => setMailForm({ ...mailForm, personal_email: e.target.value })} />
               <div style={{ fontSize: 12, color: 'var(--c-muted)', marginTop: 4 }}>Sert seulement à lui envoyer ses paies ou à lui écrire.</div>
+              <button type="button" className="btn-primary" style={{ marginTop: 10 }} onClick={saveMail} disabled={mailSaving || testMsg?.busy}>
+                {mailSaving ? '…' : 'Enregistrer les courriels'}</button>
             </div>
           </div>
         )}
@@ -337,18 +433,25 @@ function SignatureModal({ employee, onClose, onSaved }) {
           : <SignatureEditor value={html} onChange={setHtml} />}
         {error && <div style={{ color: '#DC2626', fontSize: 13, marginTop: 8 }}>{error}</div>}
         <div className="modal-actions">
-          <button className="btn-secondary" onClick={onClose} disabled={saving}>Annuler</button>
+          {!inline && <button className="btn-secondary" onClick={onClose} disabled={saving}>Annuler</button>}
           <button className="btn-primary" onClick={save} disabled={saving || html === null}>{saving ? '…' : 'Enregistrer'}</button>
         </div>
-      </div>
-    </div>
+    </Wrap>
   )
+}
+
+// Même contenu en fenêtre (ancienne liste) ou dans la page de l'employé (TASK-007.6 : « juste un bouton Modifier »)
+function ModalBox({ children, width }) {
+  return <div className="modal-overlay"><div className="modal-box" style={{ maxWidth: width, width: '100%' }} onClick={e => e.stopPropagation()}>{children}</div></div>
+}
+export function InlineBox({ children }) {
+  return <div style={{ background: 'var(--c-surface)', border: '1px solid var(--c-border)', borderRadius: 12, padding: 20, marginBottom: 16 }}>{children}</div>
 }
 
 
 // Prise de RDV en ligne (TASK-026.11) : technicien propose au client sur /rdv ; le client voit seulement ses heures
 // libres, calculees avec SA marge (Philippe 30/30, les autres 0 par defaut) et les agendas Google coches ici.
-function AgendaModal({ employee, onClose }) {
+export function AgendaModal({ employee, onClose, inline = false }) {
   const [b, setB] = useState(null)
   const [calendars, setCalendars] = useState([])
   const [err, setErr] = useState('')
@@ -360,14 +463,14 @@ function AgendaModal({ employee, onClose }) {
   const set = (k, v) => { setB(p => ({ ...p, [k]: v })); setErr('') }
   async function save() {
     setSaving(true); setErr('')
-    try { await api.put(`/v1/employees/${employee.contact_id}/booking`, b); onClose() }
+    try { await api.put(`/v1/employees/${employee.contact_id}/booking`, b); if (inline) setErr('✓ Enregistré'); else onClose() }
     catch (e) { setErr(e.response?.data?.detail || 'Refusé') } finally { setSaving(false) }
   }
   const full = `${employee.first_name} ${employee.last_name}`.trim()
+  const Wrap = inline ? InlineBox : ModalBox
   return (
-    <div className="modal-overlay" style={{ zIndex: 300 }}>
-      <div className="modal-box" onClick={e => e.stopPropagation()}>
-        <h3 className="modal-title">Agenda de {full}</h3>
+    <Wrap width={560}>
+        <h3 className="modal-title">{inline ? '📅 Agenda (prise de RDV en ligne)' : `Agenda de ${full}`}</h3>
         {!b ? <div style={{ color: 'var(--c-muted)' }}>Chargement…</div> : <>
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 14 }}>
             <input type="checkbox" checked={b.booking_enabled} onChange={e => set('booking_enabled', e.target.checked)} />
@@ -393,14 +496,13 @@ function AgendaModal({ employee, onClose }) {
             ))}
             <div style={{ fontSize: 12, color: 'var(--c-muted)' }}>Les RDV dont le ticket lui est assigné le rendent aussi occupé, peu importe l'agenda.</div>
           </div>
-          {err && <div style={{ color: '#DC2626', fontSize: 13 }}>{err}</div>}
+          {err && <div style={{ color: err.startsWith('✓') ? '#059669' : '#DC2626', fontSize: 13 }}>{err}</div>}
         </>}
         <div className="modal-actions">
-          <button className="btn-secondary" onClick={onClose}>Annuler</button>
+          {!inline && <button className="btn-secondary" onClick={onClose}>Annuler</button>}
           <button className="btn-primary" onClick={save} disabled={saving || !b}>{saving ? '...' : 'Enregistrer'}</button>
         </div>
-      </div>
-    </div>
+    </Wrap>
   )
 }
 

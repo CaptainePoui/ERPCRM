@@ -19,6 +19,8 @@
     "@tiptap/react": "^3.31.4",
     "@tiptap/starter-kit": "^3.31.4",
     "axios": "^1.18.1",
+    "jssip": "3.10.1",
+    "maplibre-gl": "5.6.0",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "react-force-graph-3d": "^1.29.1",

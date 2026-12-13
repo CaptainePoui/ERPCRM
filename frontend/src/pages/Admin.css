@@ -42,3 +42,8 @@
   .num-label { grid-column: 1 / -1; font-weight: 700; }
   .num-mini { display: block; }
 }
+
+/* Intégrations : une boîte par option (2026-12-13) ; les marges du haut/bas des panneaux sont remplacées par l'écart des boîtes */
+.int-box { padding: 16px 20px; border: 1px solid var(--c-border); border-radius: 10px; background: var(--c-surface); margin-bottom: 18px; }
+.int-box > div:first-child { margin-top: 0 !important; margin-bottom: 0 !important; }
+.int-box > div:first-child > p:last-child { margin-bottom: 0; }

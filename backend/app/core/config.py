@@ -68,6 +68,17 @@ class Settings(BaseSettings):
     NEO4J_DATABASE: str = "neo4j"
     # Deuxième cerveau (TASK-062) : carte SQLite publiée par /home/simpleip/cerveau, lue en lecture seule par la vue 3D (TASK-039.1)
     CERVEAU_DB: str = "/home/simpleip/cerveau/data/cerveau.sqlite"
+    # App mobile (TASK-064) : itinéraires Valhalla et recherche d'adresses Photon, conteneurs Docker sur ce serveur,
+    # liés à 127.0.0.1 seulement (tools/mobile_geo/). Style de carte MapLibre (tuiles OpenFreeMap par défaut).
+    VALHALLA_URL: str = "http://127.0.0.1:8002"
+    PHOTON_URL: str = "http://127.0.0.1:2322"
+    MAP_STYLE_URL: str = "https://tiles.openfreemap.org/styles/liberty"
+    # Poste SIP de l'app mobile (TASK-064 point 2) : serveurs STUN donnés au téléphone pour que la voix WebRTC trouve
+    # son chemin hors du réseau (adresse publique). Remplaçable par un serveur STUN/TURN à nous.
+    SIP_STUN_URLS: list[str] = ["stun:stun.l.google.com:19302"]
+    # Page officielle de l'ARC lue chaque nuit pour le taux du kilométrage (core/mobile_cra_sync.py, D32)
+    CRA_KM_RATES_URL: str = ("https://www.canada.ca/en/revenue-agency/services/tax/businesses/topics/payroll/"
+                             "benefits-allowances/automobile/automobile-motor-vehicle-allowances.html")
 
     class Config:
         env_file = ".env"

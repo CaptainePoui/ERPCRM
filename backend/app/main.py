@@ -14,6 +14,10 @@ from app.api.v1.endpoints import sipv_events
 from app.api.v1.endpoints import live as live_router                 # TASK-058
 from app.api.v1.endpoints import assist as assist_router             # TASK-060
 from app.api.v1.endpoints import reports as reports_router           # TASK-006.44
+from app.api.v1.endpoints import mobile as mobile_router, mobile_expenses as mobile_expenses_router   # TASK-064 app mobile
+from app.api.v1.endpoints import mobile_sip as mobile_sip_router      # TASK-064 point 2 : poste SIP de l'app
+from app.core.mobile_receipts import run_mobile_receipt_poller          # TASK-064
+from app.core.mobile_cra_sync import run_cra_rate_poller               # TASK-064 : taux ARC lu chaque nuit
 from app.core import live_events                                    # TASK-058 : annonce des changements
 from app.api.v1.endpoints import recurring_billing
 from app.api.v1.endpoints import backup as backup_router
@@ -63,7 +67,7 @@ async def lifespan(app: FastAPI):
     leader_task = asyncio.create_task(run_as_leader([
         run_poller, run_reminder_poller, run_backup_poller, run_cdr_report_poller, run_recurring_poller,
         run_bank_ai_poller, run_receipt_poller, run_interac_poller, run_mail_sync, run_presence_watcher, run_zeko_payments, run_conversation_poller, run_voice_check_poller, run_drop_poller, run_mail_scan_poller, run_vendor_mail_poller,
-        run_ticket_rdv, run_alerts, run_ticket_client_text, run_zeko_request, run_sms_poller, run_voip_poller,
+        run_ticket_rdv, run_alerts, run_ticket_client_text, run_zeko_request, run_sms_poller, run_voip_poller, run_mobile_receipt_poller, run_cra_rate_poller,
     ]))
     try:
         yield
@@ -160,6 +164,9 @@ app.include_router(privileges_router.router, prefix="/api/v1/privileges", tags=[
 app.include_router(notifications_router.router, prefix="/api/v1/notifications", tags=["notifications"])
 app.include_router(assist_router.router, prefix="/api/v1/assist", tags=["assist"])   # TASK-060 : assistance a distance
 app.include_router(reports_router.router, prefix="/api/v1/reports", tags=["reports"])   # TASK-006.44 : rapports
+app.include_router(mobile_router.router, prefix="/api/v1/mobile", tags=["mobile"])   # TASK-064 : app mobile
+app.include_router(mobile_expenses_router.router, prefix="/api/v1/mobile", tags=["mobile"])
+app.include_router(mobile_sip_router.router, prefix="/api/v1/mobile", tags=["mobile"])
 app.mount("/uploads", StaticFiles(directory="/home/simpleip/erpcrm/backend/uploads"), name="uploads")
 # Meme dossier sous /api (2026-10-09) : passe par le meme chemin que l'API (portail.simpleip.tel -> /api), donc les photos
 # du catalogue et des installations s'affichent aussi hors du bureau (avant : adresse interne 192.168.1.9 seulement).

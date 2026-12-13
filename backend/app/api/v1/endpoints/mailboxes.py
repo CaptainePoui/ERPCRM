@@ -94,7 +94,7 @@ async def _apply(db, m: Mailbox, p: MailboxIn) -> None:
     mbx.set_since(m, date.fromisoformat(p.sync_since) if p.sync_since else None)
     if p.password:
         m.password_enc = encrypt(p.password)
-        m.last_error = None
+        m.last_error = m.sync_error = None          # nouveau mot de passe : la copie reessaie tout de suite
 
 
 @router.post("", status_code=201)
@@ -136,7 +136,7 @@ async def test_mailbox(mid: uuid.UUID, db: AsyncSession = Depends(get_db), _: Us
     m.last_check_at = datetime.now(timezone.utc)
     try:
         r = await asyncio.to_thread(mbx.test_sync, m.host, m.imap_port, m.smtp_port, m.username, mbx.password_of(m))
-        m.last_error = None
+        m.last_error = m.sync_error = None          # test reussi : la copie reessaie tout de suite (TASK-047.25)
         await db.commit()
         return r
     except Exception as e:

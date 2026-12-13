@@ -266,7 +266,12 @@ async def create_google_event(payload: EventCreate, db: AsyncSession = Depends(g
 
 
 def _duration_label(start: datetime, end: datetime) -> str:
-    h, m = divmod(int((end - start).total_seconds() // 60), 60)
+    total = int((end - start).total_seconds() // 60)
+    # RDV de plusieurs jours (2026-12-10) : N jours = 8 h par jour à partir de l'heure choisie -> (N-1) x 24 h + 8 h
+    if total >= 24 * 60 and (total - 480) % 1440 == 0:
+        n = (total - 480) // 1440 + 1
+        return f"{n} jours"
+    h, m = divmod(total, 60)
     return f"{h}h" if m == 0 else f"{h}h{m:02d}" if h else f"{m} min"
 
 

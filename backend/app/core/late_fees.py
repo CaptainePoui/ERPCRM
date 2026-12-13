@@ -116,7 +116,7 @@ async def create_fee_invoice(db, c: dict, cfg: dict, today: date | None = None):
     return inv
 
 
-BILLING_FUNCTIONS = ("comptes payables", "facturation")
+BILLING_FUNCTIONS = ("comptes payables",)   # « facturation » fusionnée dans « comptes payables » (TASK-002.23)
 
 
 async def billing_email(db, company_id) -> str | None:

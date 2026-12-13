@@ -10,6 +10,7 @@ import { playReminder, showNotification, fmtSince } from './ticketReminder'
 import ZekoPanel from './ZekoPanel'
 import NotificationBell from './NotificationBell'
 import { IncomingCalls } from './Phone'
+import { LastCallButton, RecentCallsButton } from './CallerTools'      // TASK-012.5 : derniers appels
 import { listenForZeko } from '../utils/zekoBridge'
 import ZekoDropPopup, { useZekoDropTarget } from './ZekoDrops'
 import { useNavTrail } from './navTrail'
@@ -57,7 +58,9 @@ const NAV = [
   { to: '/bank',             label: 'Banque',     Icon: IconBank, sec: 'banque' },
   { to: '/taxes',            label: 'Fiscalité',  Icon: IconFlag, sec: 'fiscalite' },
   { to: '/commandes',        label: 'Commandes',  Icon: IconClipboard, sec: 'commandes' },
-  { to: '/employees',        label: 'Employés',   Icon: IconUsers, sec: ['employes', 'salaires', 'commissions', 'administration'] },
+  // Philippe 2026-12-10 : Employés seulement dans Administration (« ça sert à rien de polluer les onglets verticaux ») ;
+  // gardé ici pour qui a Employés / Salaires / Commissions sans pouvoir modifier l'administration
+  { to: '/employees',        label: 'Employés',   Icon: IconUsers, sec: ['employes', 'salaires', 'commissions'], hideFor: 'administration' },
   { to: '/tasks',            label: 'Tâches',     Icon: IconCheck, sec: 'agenda' },
   { to: '/agenda',           label: 'Agenda',     Icon: IconCalendar, sec: 'agenda' },
   { to: '/reports',          label: 'Rapports',   Icon: IconChart, sec: 'rapports' },   // TASK-006.44
@@ -331,7 +334,7 @@ export default function Layout({ user, onLogout, children }) {
           <div className="brand-icon">SI</div>
           <div className="brand-text"><div className="brand-name">Simple IP</div><div className="brand-sub">ERP·CRM</div></div>
         </div>
-        {NAV.filter(item => [].concat(item.group ? GROUPS[item.group].sec : item.sec).some(s => !s || can(s))).map(item => {
+        {NAV.filter(item => [].concat(item.group ? GROUPS[item.group].sec : item.sec).some(s => !s || can(s)) && !(item.hideFor && can(item.hideFor, 'modifier'))).map(item => {
           if (item.group) {
             const g = GROUPS[item.group]
             return (
@@ -357,6 +360,8 @@ export default function Layout({ user, onLogout, children }) {
           <GlobalSearch />
           <ActiveTimers />
           <div className="layout-user">
+            <LastCallButton />
+            <RecentCallsButton />
             <NotificationBell />
             {can('zeko', 'modifier') && <button onClick={() => setZekoOpen(true)} {...zekoDrop.props}
               title={zekoDrop.err || "Zéko — l'assistant d'ERPCRM. Glisse un document ici : Zéko le place au bon endroit"}
@@ -371,7 +376,7 @@ export default function Layout({ user, onLogout, children }) {
               <div className="user-role">{user.profile || ROLE_LABELS[user.role] || user.role}</div>
             </div>
             <NavLink to="/settings" className={({ isActive }) => `user-avatar${isActive ? ' active' : ''}`} title="Mon compte" aria-label="Mon compte">{initials(user.full_name)}</NavLink>
-            <button onClick={onLogout} className="logout-btn">Déconnexion</button>
+            <button onClick={onLogout} className="logout-btn" title="Déconnexion" aria-label="Déconnexion"><span className="hide-phone">Déconnexion</span><svg className="show-phone" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ verticalAlign: 'middle' }}><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" /></svg></button>
           </div>
         </header>
         {refus && <div role="alert" style={{ margin: '8px 16px 0', padding: '8px 12px', borderRadius: 6, background: 'var(--c-tint-red)',

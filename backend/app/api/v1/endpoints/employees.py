@@ -222,6 +222,73 @@ async def put_booking(contact_id: uuid.UUID, p: BookingIO, db: AsyncSession = De
     return await get_booking(contact_id, db, me)
 
 
+async def _company_name(db, cid):
+    from app.models.company import Company
+    co = await db.get(Company, cid) if cid else None
+    return co.name if co else None
+
+
+@router.get("/dashboard")
+async def employees_dashboard(db: AsyncSession = Depends(get_db), me: User = Depends(get_current_user)):
+    """Petit tableau de bord de chaque employé (TASK-007.6, Philippe 2026-12-10 : « le nombre de fois qu'il est rentré
+    dans le gestionnaire… le nombre de fois qu'il a pris son application, les courriels non lus, le prochain
+    rendez-vous, ce qu'on lui doit en dépenses »). Sur 30 jours. Ce qu'on lui doit : seulement avec le privilège Salaires."""
+    from datetime import timedelta
+    from sqlalchemy import or_
+    from app.core import clock
+    from app.models.appointment import Appointment
+    from app.models.mailbox import Mailbox, MailMessage
+    from app.models.mobile import EmployeeExpense, TicketAssignee
+    from app.models.ticket import Ticket
+    from app.models.user import UserActivityDay
+    pay = await _sees_pay(db, me)
+    since = clock.today() - timedelta(days=29)
+    now = datetime.now(timezone.utc)
+    out = []
+    for e in (await db.execute(select(Employee))).scalars().all():
+        d = {"contact_id": str(e.contact_id), "has_access": bool(e.user_id)}
+        uid = e.user_id
+        if uid:
+            act = (await db.execute(select(UserActivityDay.channel, func.count(), func.coalesce(func.sum(UserActivityDay.hits), 0), func.max(UserActivityDay.last_at))
+                                    .where(UserActivityDay.user_id == uid, UserActivityDay.day >= since).group_by(UserActivityDay.channel))).all()
+            a = {ch: (days, hits, last) for ch, days, hits, last in act}
+            u = await db.get(User, uid)
+            d["erp_days"] = a.get("erp", (0, 0, None))[0]
+            d["erp_last"] = (a.get("erp", (0, 0, None))[2] or u.presence_at or u.last_login)
+            d["app_opens"] = int(a.get("app", (0, 0, None))[1])
+            d["app_days"] = a.get("app", (0, 0, None))[0]
+            d["app_last"] = a.get("app", (0, 0, None))[2]
+            d["unread_mail"] = (await db.execute(select(func.count()).select_from(MailMessage).join(Mailbox, Mailbox.id == MailMessage.mailbox_id).where(
+                Mailbox.owner_user_id == uid, MailMessage.is_read.is_(False), MailMessage.junk_at.is_(None)))).scalar() or 0
+            mine = select(TicketAssignee.ticket_id).where(TicketAssignee.user_id == uid)
+            nxt = (await db.execute(select(Appointment, Ticket).join(Ticket, Ticket.id == Appointment.ticket_id).where(
+                Appointment.start_at >= now, Appointment.status != "annule",
+                or_(Ticket.assigned_to_id == uid, Ticket.id.in_(mine))).order_by(Appointment.start_at).limit(1))).first()
+            d["next_rdv"] = {"start_at": nxt[0].start_at.isoformat(), "title": nxt[0].title or nxt[1].title,
+                             "company": await _company_name(db, nxt[0].company_id or nxt[1].company_id), "ticket_id": str(nxt[1].id)} if nxt else None
+            if pay:
+                # app + avant l'app (compte de remboursement des livres) : 2026-12-12, « la bonne valeur à me rembourser »
+                from app.core.employee_reimbursements import owed
+                o = await owed(db, uid)
+                d["expenses_owed"] = {"n": o["n"], "total": o["total"], "before_n": o["before"]["n"], "before_total": o["before"]["total"]}
+            for k in ("erp_last", "app_last"):
+                d[k] = d[k].isoformat() if d[k] else None
+        out.append(d)
+    return out
+
+
+@router.get("/{contact_id}/reimbursements")
+async def employee_reimbursements(contact_id: uuid.UUID, db: AsyncSession = Depends(get_db), me: User = Depends(get_current_user)):
+    """Ce qu'on doit à l'employé, par année : app et avant l'app (fiche de l'employé ; privilège Salaires)."""
+    if not await _sees_pay(db, me):
+        raise HTTPException(status_code=403, detail="Réservé au privilège Salaires")
+    e = await db.get(Employee, contact_id)
+    if not e or not e.user_id:
+        return None
+    from app.core.employee_reimbursements import owed
+    return await owed(db, e.user_id, detail=True)
+
+
 @router.get("/users")
 async def list_login_accounts(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     """Comptes de connexion actifs, pour relier un employé à celui qu'il utilise."""
@@ -357,7 +424,7 @@ async def save_employee_mail(contact_id: uuid.UUID, p: EmployeeMailIn, db: Async
         mb.display_name = f"{emp.contact.first_name} {emp.contact.last_name}".strip()
         mbx.set_since(mb, p.sync_since)
         if p.password:
-            mb.password_enc, mb.last_error = encrypt(p.password), None
+            mb.password_enc, mb.last_error, mb.sync_error = encrypt(p.password), None, None
     elif mb:
         await db.delete(mb)                            # rien n'est touche dans la boite elle-meme
         mb = None

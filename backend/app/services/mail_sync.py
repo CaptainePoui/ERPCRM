@@ -16,6 +16,9 @@ from app.core.database import AsyncSessionLocal, engine
 log = logging.getLogger("mail_sync")
 
 _INTERVAL = 60
+_RETRY_AFTER_ERROR = timedelta(minutes=10)   # TASK-047.25 : boite en erreur (mot de passe refuse, serveur muet) -> 1 essai aux 10 min
+                                             # (chaque minute = blocage de l'adresse du bureau par l'hebergeur) ; nouveau
+                                             # mot de passe ou test reussi = essai tout de suite (sync_error remis a vide)
 _LOCK = 47_0247                          # verrou PostgreSQL de la copie des courriels
 _SIG_LOCK = 47_0248                      # verrou de la lecture des signatures (separee : l'IA peut prendre des minutes)
 _ZEKO_LOCK = 47_0249                     # verrou de Zeko sur les courriels (classement, RDV) -- TASK-047.5 / TASK-026.6
@@ -61,7 +64,7 @@ async def _sync_box(mb_id) -> int:
             await db.execute(update(Mailbox).where(Mailbox.id == mb_id).values(sync_error=str(exc)[:500], last_sync_at=mail_store.now()))
             await db.commit()
         log.warning("Copie de %s impossible : %s", email_addr, exc)
-        return 0
+        return -1
     async with AsyncSessionLocal() as db:
         mb = await db.get(Mailbox, mb_id)
         if res["uidvalidity"] != mb.uidvalidity:
@@ -241,11 +244,18 @@ async def sync_all() -> None:
             return                               # l'autre service copie deja
         try:
             async with AsyncSessionLocal() as db:
-                ids = [b.id for b in await syncable(db)]
+                now = mail_store.now()
+                ids = [b.id for b in await syncable(db)
+                       if not (b.sync_error and b.last_sync_at and now - b.last_sync_at < _RETRY_AFTER_ERROR)]
             for mb_id in ids:
+                failed = False
                 for _ in range(20):              # premiere copie : par paquets de 200 jusqu'a avoir rattrape
-                    if await _sync_box(mb_id) < 1000:
+                    r = await _sync_box(mb_id)
+                    failed = r < 0
+                    if r < 1000:
                         break
+                if failed:                       # connexion refusee : pas une 2e tentative pour les dossiers
+                    continue
                 for _ in range(20):              # TASK-047.8 : puis les autres dossiers, meme rythme
                     if await _sync_folders(mb_id) < 1000:
                         break

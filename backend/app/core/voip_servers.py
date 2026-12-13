@@ -42,7 +42,8 @@ def _public(s: dict) -> dict:
     return {"id": s["id"], "name": s.get("name") or "", "provider": s.get("provider"),
             "provider_label": PROVIDERS.get(s.get("provider"), s.get("provider")), "base_url": s.get("base_url") or "",
             "username": s.get("username") or "", "has_password": bool(s.get("password")),
-            "has_phone_password": bool(s.get("phone_password")),
+            "has_phone_password": bool(s.get("phone_password")), "public_address": s.get("public_address") or "",
+            "turn_key_id": s.get("turn_key_id") or "", "has_turn_token": bool(s.get("turn_api_token")),
             "last_test": s.get("last_test")}
 
 
@@ -86,13 +87,64 @@ async def save(db, data: dict) -> dict:
     if data.get("password"):
         s["password"] = encrypt(data["password"])
         s.pop("last_test", None)
+    if data.get("public_address") is not None:   # UCM : adresse publique (IP fixe ou nom) pour la voix de l'app cellulaire hors du bureau
+        pa = data["public_address"].strip().split("//")[-1].split("/")[0].split(":")[0]
+        if pa and (" " in pa or "." not in pa):
+            raise ValueError("Adresse publique invalide (ex. : 203.0.113.10 ou voip.exemple.com)")
+        s["public_address"] = pa
     if data.get("phone_password"):         # UCM : mot de passe admin des téléphones (bouton « Répondre », API du téléphone)
         s["phone_password"] = encrypt(data["phone_password"])
     elif data.get("remove_phone_password"):
         s.pop("phone_password", None)
+    if data.get("turn_key_id") is not None:     # UCM : relais de voix Cloudflare (TURN) pour l'app cellulaire hors du bureau
+        s["turn_key_id"] = data["turn_key_id"].strip()
+        _TURN.pop(s["id"], None)
+    if data.get("turn_api_token"):
+        s["turn_api_token"] = encrypt(data["turn_api_token"].strip())
+        _TURN.pop(s["id"], None)
+    elif data.get("remove_turn"):
+        s.pop("turn_api_token", None); s.pop("turn_key_id", None)
+        _TURN.pop(s["id"], None)
     _TOKENS.pop(s["id"], None)
     await _write(db, servers)
     return _public(s)
+
+
+# ------------------------------------------------------------------ relais de voix (TURN Cloudflare)
+# 2026-12-13 (Philippe, voix jamais connectée en LTE : 95 demandes vers l'adresse publique du bureau, 0 réponse) :
+# le cellulaire et le UCM se rejoignent sur un relais Cloudflare en SORTANT chacun de leur réseau. Le jeton API reste
+# chiffré ici ; le cellulaire ne reçoit que des identifiants temporaires (24 h), demandés à Cloudflare par le serveur.
+TURN_URL = "https://rtc.live.cloudflare.com/v1/turn/keys/{key}/credentials/generate-ice-servers"
+TURN_TTL = 86400
+_TURN: dict = {}                                   # id du serveur -> (expire_a, ice_servers)
+
+
+async def turn_ice_servers(s: dict, fresh: bool = False) -> list[dict]:
+    """Serveurs du relais pour WebRTC ([] si pas réglé). Gardés 12 h (valides 24 h). Erreur -> ValueError."""
+    import time
+    import httpx
+    from app.core.crypto import decrypt
+    if not s.get("turn_key_id") or not s.get("turn_api_token"):
+        return []
+    hit = _TURN.get(s["id"])
+    if hit and hit[0] > time.time() and not fresh:
+        return hit[1]
+    async with httpx.AsyncClient(timeout=8) as c:
+        r = await c.post(TURN_URL.format(key=s["turn_key_id"]), json={"ttl": TURN_TTL},
+                         headers={"Authorization": f"Bearer {decrypt(s['turn_api_token'])}"})
+    if r.status_code >= 400:
+        raise ValueError(f"Cloudflare a refusé le relais (HTTP {r.status_code}) : vérifie le Turn Token ID et le API Token")
+    ice = r.json().get("iceServers") or []
+    ice = [ice] if isinstance(ice, dict) else ice
+    out = []
+    for e in ice:                                  # le port 53 est bloqué par les navigateurs : retiré
+        urls = e.get("urls") or []
+        urls = [urls] if isinstance(urls, str) else urls
+        urls = [u for u in urls if not u.split("?")[0].endswith(":53")]
+        if urls:
+            out.append({**e, "urls": urls})
+    _TURN[s["id"]] = (time.time() + TURN_TTL / 2, out)
+    return out
 
 
 async def remove(db, sid: str):

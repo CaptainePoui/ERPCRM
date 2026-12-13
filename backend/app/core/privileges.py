@@ -11,6 +11,7 @@ import re
 import uuid
 
 from fastapi import HTTPException, Request
+from starlette.requests import HTTPConnection
 from jose import JWTError
 from sqlalchemy import select
 
@@ -130,11 +131,12 @@ def _token(request: Request) -> str | None:
     return request.query_params.get("token")
 
 
-async def guard(request: Request):
+async def guard(request: HTTPConnection):
     """Dependance de toute l'application : refuse a un employe ce que ses privileges ne permettent pas. Les jetons qui
     ne sont pas ceux d'un employe (portail client, cle de service SIPV, aucun) passent : la route fait sa propre
     verification, comme avant."""
-    section, level = section_for(request.url.path, request.method)
+    # HTTPConnection (TASK-064 point 2, 2026-12-10) : une route WebSocket n'a pas de Request ; elle compte comme une lecture
+    section, level = section_for(request.url.path, getattr(request, "method", "GET"))
     if section is None:
         return
     tok = _token(request)

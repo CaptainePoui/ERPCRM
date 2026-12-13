@@ -176,7 +176,7 @@ def _who() -> dict:
 
 
 # ── Ce qui n'est pas inscrit ──────────────────────────────────────────────────
-SKIP_TABLES = {"entity_logs", "alembic_version", "backup_run_logs", "backup_cycles", "cdr_report_run_logs", "email_opens", "telephony_locks"}
+SKIP_TABLES = {"entity_logs", "user_activity_days", "alembic_version", "backup_run_logs", "backup_cycles", "cdr_report_run_logs", "email_opens", "telephony_locks"}
 SKIP_WHEN_AUTOMATIC = {"mail_messages"}           # copie automatique des courriels ; un courriel envoye ou classe par quelqu'un est inscrit
 SKIP_COLUMNS = {"created_at", "updated_at"}
 INTERNAL_TABLES = {"entities"}                   # base commune compagnie/contact : la fiche elle-meme est inscrite

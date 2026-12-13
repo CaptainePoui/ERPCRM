@@ -571,6 +571,8 @@ async def presence_heartbeat(db: AsyncSession = Depends(get_db), current_user: U
     chronos du technicien continuent ; voir services/ticket_presence.py. Repond ses chronos actifs (bandeau, rappels)."""
     user = await db.get(User, current_user.id)
     user.presence_at = _now()
+    from app.core.activity import touch
+    await touch(db, current_user.id, "erp")      # TASK-007.6 : jours d'utilisation d'ERPCRM (tableau de bord de l'employé)
     await db.commit()
     return await _active_timers(db, current_user)
 

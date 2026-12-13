@@ -25,3 +25,20 @@ class VoipRinging(Base):
     contact_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("contacts.id", ondelete="SET NULL"))
     company_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="SET NULL"))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class VoipCallLog(Base):
+    """Derniers appels reçus sur le poste d'un utilisateur (TASK-012.5) : une ligne par appel (pas par appareil qui
+    sonne), écrite quand le poste se met à sonner. Sert à « Ajouter ce numéro à un contact » après l'appel. Le contact
+    et la compagnie sont recalculés à la lecture (un numéro ajouté ensuite est reconnu tout de suite)."""
+    __tablename__ = "voip_call_log"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    extension: Mapped[str] = mapped_column(String(20), nullable=False)
+    caller_num: Mapped[str | None] = mapped_column(String(40))
+    caller_name: Mapped[str | None] = mapped_column(String(120))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    # 2026-12-12 (Philippe : historique des appels sous le clavier de l'app, « voir ce que j'ai composé ») : « in » = reçu
+    # (caller_num = qui appelait), « out » = fait par l'app (caller_num = le numéro composé), noté par le relais SIP
+    direction: Mapped[str] = mapped_column(String(3), nullable=False, default="in", server_default="in")

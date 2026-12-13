@@ -319,25 +319,28 @@ export default function DevisDetail() {
 }
 
 function SendDevisModal({ devisId, companyId, onClose, onSent }) {
+  // TASK-002.23 : adresse proposée = le contact qui décide des devis (pastille qui donne « devis » au portail : achats,
+  // direction, propriétaire…) ; s'il n'en porte aucune, on propose de lui mettre « Achats » (comme « Comptes payables »
+  // pour une facture)
   const [email, setEmail] = useState('')
+  const [who, setWho] = useState(null)
   const [loadingEmail, setLoadingEmail] = useState(true)
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
+  const [ask, setAsk] = useState(null)
 
   useEffect(() => {
-    api.get(`/v1/companies/${companyId}`).then(r => {
-      const contacts = r.data.contacts || []
-      const primary = contacts.find(c => c.is_primary && c.email) || contacts.find(c => c.email)
-      if (primary) setEmail(primary.email)
+    api.get(`/v1/devis/${devisId}/recipient`).then(r => {
+      const d = r.data.defaut
+      if (d?.courriel) { setEmail(d.courriel); setWho(d) }
     }).finally(() => setLoadingEmail(false))
-  }, [companyId])
+  }, [devisId])
 
-  async function send() {
-    if (!email.trim()) return
+  async function doSend(pastille) {
     setSending(true)
     setError('')
     try {
-      const r = await api.post(`/v1/devis/${devisId}/send`, { to_email: email.trim() })
+      const r = await api.post(`/v1/devis/${devisId}/send`, { to_email: email.trim(), pastille })
       onSent(r.data)
     } catch (e) {
       setError(e.response?.data?.detail || 'Erreur envoi courriel')
@@ -345,25 +348,63 @@ function SendDevisModal({ devisId, companyId, onClose, onSent }) {
     }
   }
 
+  async function send() {
+    if (!email.trim()) return
+    setSending(true)
+    setError('')
+    try {
+      const r = await api.get(`/v1/devis/${devisId}/recipient`, { params: { email: email.trim() } })
+      const a = r.data.adresse
+      if (!a || a.etat === 'deja') return doSend(false)
+      setAsk({ ...a, on: true })
+      setSending(false)
+    } catch (e) {
+      setError(e.response?.data?.detail || 'Erreur')
+      setSending(false)
+    }
+  }
+
+  function label(x) {
+    if (x.etat === 'aucun_contact') return <>Aucun contact n'a l'adresse <b>{x.courriel}</b> : créer un contact « Achats » avec cette adresse</>
+    if (x.etat === 'autre_fiche') return <><b>{x.nom || x.courriel}</b> ({x.courriel}) n'est pas un contact de ce client : le relier avec la pastille <b>Achats</b></>
+    return <>Le contact <b>{x.nom || x.courriel}</b> ({x.courriel}) n'a aucune pastille qui décide des devis : lui mettre <b>Achats</b></>
+  }
+
+  const same = who && email.trim().toLowerCase() === who.courriel.toLowerCase()
   return (
     <div className="modal-overlay">
       <div className="modal-box" onClick={e => e.stopPropagation()}>
         <h3 className="modal-title">Envoyer le devis</h3>
         {error && <div style={{ color: '#DC2626', marginBottom: 12, fontSize: 13 }}>{error}</div>}
-        <div className="form-group">
-          <label>Courriel du destinataire</label>
-          <input
-            type="email"
-            autoFocus
-            value={email}
-            onChange={e => setEmail(e.target.value)}
-            placeholder={loadingEmail ? 'Chargement...' : 'courriel@exemple.com'}
-          />
-        </div>
-        <div className="modal-actions">
-          <button className="btn-secondary" onClick={onClose}>Annuler</button>
-          <button className="btn-primary" onClick={send} disabled={sending || !email.trim()}>{sending ? '...' : 'Envoyer'}</button>
-        </div>
+        {!ask && <>
+          <div className="form-group">
+            <label>Courriel du destinataire</label>
+            <input
+              type="email"
+              autoFocus
+              value={email}
+              onChange={e => setEmail(e.target.value)}
+              placeholder={loadingEmail ? 'Chargement...' : 'courriel@exemple.com'}
+            />
+            {same && <div style={{ fontSize: 12, color: 'var(--c-muted)', marginTop: 4 }}>
+              {who.decide ? `${who.nom || who.courriel} : celui qui décide des devis` : `${who.nom || who.courriel} : aucun contact de ce client n'a de pastille qui décide des devis (Achats, Direction…)`}</div>}
+          </div>
+          <div className="modal-actions">
+            <button className="btn-secondary" onClick={onClose}>Annuler</button>
+            <button className="btn-primary" onClick={send} disabled={sending || !email.trim()}>{sending ? '...' : 'Envoyer'}</button>
+          </div>
+        </>}
+        {ask && <>
+          <div style={{ fontSize: 14, marginBottom: 6 }}>Avant d'envoyer, voulez-vous que ce contact reçoive les devis de ce client ?</div>
+          <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 14, lineHeight: 1.45, cursor: 'pointer' }}>
+            <input type="checkbox" checked={ask.on} style={{ marginTop: 3 }} onChange={e => setAsk({ ...ask, on: e.target.checked })} />
+            <span>{label(ask)}</span>
+          </label>
+          <div className="modal-actions">
+            <button className="btn-secondary" onClick={() => setAsk(null)}>Retour</button>
+            <button className="btn-primary" onClick={() => doSend(ask.on)} disabled={sending}>{sending ? '...' : 'Envoyer'}</button>
+          </div>
+        </>}
       </div>
     </div>
   )

@@ -135,6 +135,50 @@ async def update_user(user_id: uuid.UUID, payload: UserUpdate, db: AsyncSession 
     return _user_out(u)
 
 
+# Mot de passe SIP de l'app cellulaire (TASK-064 point 2, Philippe 2026-12-10 : « ce setting-là dans l'employé… je peux le
+# configurer dans ERPCRM ; quand l'employé ouvre son portail web cellulaire, l'information serait rentrée »). Le poste est
+# celui de la fiche (users.voip_extension) ; le mot de passe est chiffré (core/crypto) et jamais réaffiché.
+
+class SipPasswordIn(BaseModel):
+    password: str
+
+
+@router.get("/users/{user_id}/sip-password")
+async def get_sip_password(user_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+    from app.models.mobile import MobileSipAccount
+    return {"set": bool(await db.get(MobileSipAccount, user_id))}
+
+
+@router.put("/users/{user_id}/sip-password")
+async def set_sip_password(user_id: uuid.UUID, payload: SipPasswordIn, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+    from app.core.crypto import encrypt
+    from app.models.mobile import MobileSipAccount
+    u = await db.get(User, user_id)
+    if not u:
+        raise HTTPException(status_code=404, detail="Utilisateur introuvable")
+    if not u.voip_extension:
+        raise HTTPException(status_code=400, detail="Entre d'abord son poste téléphonique")
+    if not payload.password.strip():
+        raise HTTPException(status_code=400, detail="Mot de passe SIP vide")
+    acc = await db.get(MobileSipAccount, user_id)
+    if acc:
+        acc.extension, acc.password_enc = u.voip_extension, encrypt(payload.password)
+    else:
+        db.add(MobileSipAccount(user_id=user_id, extension=u.voip_extension, password_enc=encrypt(payload.password)))
+    await db.commit()
+    return {"set": True}
+
+
+@router.delete("/users/{user_id}/sip-password")
+async def delete_sip_password(user_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+    from app.models.mobile import MobileSipAccount
+    acc = await db.get(MobileSipAccount, user_id)
+    if acc:
+        await db.delete(acc)
+        await db.commit()
+    return {"set": False}
+
+
 @router.put("/users/{user_id}/unlock", response_model=UserOut)
 async def unlock_user(user_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
     """Débloque un compte bloqué ou banni après des mauvais mots de passe (TASK-001.1)."""

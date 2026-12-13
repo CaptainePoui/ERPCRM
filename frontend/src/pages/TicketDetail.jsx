@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useBack } from '../components/navTrail'
 import EntityLink from '../components/EntityLink'
 import { useParams, useNavigate } from 'react-router-dom'
-import api from '../services/api'
+import api, { getToken } from '../services/api'
 import { useLiveRefresh } from '../services/live'
 import NewTaskModal from '../components/NewTaskModal'
 import { AssistModal } from '../components/AssistTab'
@@ -122,6 +122,22 @@ export default function TicketDetail() {
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState([])               // [{ file, url }]
   const draftRef = useRef(null)                        // TASK-006.31 : la boîte de texte
+  // Hauteur de la boîte (Philippe, 2026-12-11 : « doubler la hauteur » et garder la taille quand je l'agrandis) :
+  // 8 lignes par défaut ; la hauteur tirée au coin est retenue dans ce navigateur pour tous les tickets.
+  const [draftHeight] = useState(() => { try { return Number(localStorage.getItem('ticketDraftHeight')) || null } catch { return null } })
+  const draftObs = useRef(null)
+  const draftBox = el => {                             // ref de la boîte : observe sa taille et retient la hauteur tirée
+    draftRef.current = el
+    draftObs.current?.disconnect(); draftObs.current = null
+    if (!el || typeof ResizeObserver === 'undefined') return
+    let first = true
+    draftObs.current = new ResizeObserver(() => {
+      if (first) { first = false; return }             // la première mesure = la taille d'ouverture, pas un geste
+      const h = el.offsetHeight
+      try { if (h) localStorage.setItem('ticketDraftHeight', String(h)) } catch { /* stockage bloqué */ }
+    })
+    draftObs.current.observe(el)
+  }
   const caretRef = useRef(null)                        // dernière position du curseur (gardée quand on clique 📎)
   const [sending, setSending] = useState(false)
   const lastLocalEditRef = useRef(0)
@@ -187,6 +203,41 @@ export default function TicketDetail() {
   async function pauseTimer() {
     applyTicket((await api.post(`/v1/tickets/${id}/timer/pause`)).data)
   }
+
+  // ── Garder actif (Philippe 2026-12-10) ──
+  // Par défaut, le chrono se met en pause quand on quitte la page du ticket, et après 2 min sans bouger la souris ni
+  // taper (fenêtre qui reste jusqu'au retour). « Garder actif » (halo, éteint par défaut, retenu par ticket sur cet
+  // ordinateur) le laisse tourner hors de la page et sans activité.
+  const KEEP_KEY = `erpcrm.chrono.garder.${id}`
+  const [keepActive, setKeepActive] = useState(() => { try { return localStorage.getItem(KEEP_KEY) === '1' } catch { return false } })
+  const [idlePause, setIdlePause] = useState(null)        // heure de la mise en pause pour inactivité
+  const keepRef = useRef(keepActive)
+  const runningRef = useRef(false)
+  const lastActRef = useRef(Date.now())
+  useEffect(() => { try { setKeepActive(localStorage.getItem(KEEP_KEY) === '1') } catch { /* */ } }, [id])
+  useEffect(() => { keepRef.current = keepActive; try { localStorage.setItem(KEEP_KEY, keepActive ? '1' : '0') } catch { /* */ } }, [keepActive, KEEP_KEY])
+  useEffect(() => { runningRef.current = !!ticket?.my_running }, [ticket?.my_running])
+  const pauseNow = () => fetch(`/api/v1/tickets/${id}/timer/pause`, { method: 'POST', keepalive: true, headers: { Authorization: `Bearer ${getToken()}` } })
+    .then(() => window.dispatchEvent(new Event('erpcrm-timers'))).catch(() => {})
+  // On quitte la page (autre page, autre ticket, onglet fermé) : pause, sauf « Garder actif »
+  useEffect(() => {
+    const onUnload = () => { if (runningRef.current && !keepRef.current) pauseNow() }
+    window.addEventListener('beforeunload', onUnload)
+    return () => { window.removeEventListener('beforeunload', onUnload); onUnload() }
+  }, [id])
+  // 2 minutes sans souris ni clavier sur la page : pause + fenêtre au retour
+  useEffect(() => {
+    const act = () => { lastActRef.current = Date.now() }
+    const evs = ['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart']
+    evs.forEach(e => window.addEventListener(e, act, { passive: true }))
+    const iv = setInterval(() => {
+      if (!runningRef.current || keepRef.current || Date.now() - lastActRef.current < 120000) return
+      runningRef.current = false
+      setIdlePause(new Date())
+      api.post(`/v1/tickets/${id}/timer/pause`).then(r => { applyTicket(r.data); window.dispatchEvent(new Event('erpcrm-timers')) }).catch(() => {})
+    }, 10000)
+    return () => { evs.forEach(e => window.removeEventListener(e, act)); clearInterval(iv) }
+  }, [id])
 
   // Bouton PR — relations publiques (TASK-006.58, Philippe 2026-12-09) : questions du client, prévente… le chrono
   // continue, mais ce temps n'est jamais facturé ; il est compté à part pour les statistiques.
@@ -556,6 +607,13 @@ export default function TicketDetail() {
           {!editTime && !closed && (ticket.my_running
             ? <button onClick={pauseTimer} style={{ ...btn, background: 'transparent', border: '1px solid #CBD5E1', color: '#CBD5E1' }}>⏸ Pause</button>
             : <button onClick={() => { typingStartDeclinedRef.current = false; askNotificationPermission(); startTimer(false) }} style={{ ...btn, background: '#059669', border: 'none', color: '#fff' }}>▶ Démarrer</button>)}
+          {!editTime && !closed && <button onClick={() => setKeepActive(k => !k)}
+            title={keepActive ? 'Le chrono continue même si tu quittes ce ticket ou ne touches plus à la souris. Cliquer pour éteindre.'
+              : 'Éteint : le chrono se met en pause quand tu quittes ce ticket ou après 2 minutes sans bouger la souris. Allumer pour qu\'il continue sans toi devant l\'écran.'}
+            style={{ ...btn, background: keepActive ? '#F59E0B' : 'transparent', color: keepActive ? '#1F2937' : '#CBD5E1',
+              border: keepActive ? '1px solid #FCD34D' : '1px solid #64748B',
+              boxShadow: keepActive ? '0 0 0 3px rgba(245,158,11,.35), 0 0 14px 4px rgba(245,158,11,.55)' : 'none' }}>
+            📌 Garder actif{keepActive ? ' — allumé' : ''}</button>}
           {!editTime && othersRunning > 0 && <span style={{ fontSize: 12, color: '#4ADE80' }}>{othersRunning === 1 ? 'Le chrono d’un autre technicien tourne' : `${othersRunning} autres chronos tournent`}</span>}
           {!editTime && (
             <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 13 }}>
@@ -729,10 +787,10 @@ export default function TicketDetail() {
                 ))}
               </div>
             )}
-            <textarea ref={draftRef} rows={4} value={draft} onSelect={e => { caretRef.current = e.target.selectionStart }} onChange={e => onDraftChange(e.target.value)} onPaste={onPaste}
+            <textarea ref={draftBox} rows={8} value={draft} onSelect={e => { caretRef.current = e.target.selectionStart }} onChange={e => onDraftChange(e.target.value)} onPaste={onPaste}
               onKeyDown={e => { if (isSendKey(e, enterSends)) { e.preventDefault(); if (!zekoBusy) sendMessage() } }}
               placeholder="Écrivez librement… (photo, image, fichier ou capture collée avec Ctrl+V : placé où est le curseur). Zéko répond à chaque message."
-              style={{ width: '100%', border: 'none', outline: 'none', fontSize: 14, resize: 'vertical', boxSizing: 'border-box', lineHeight: 1.5, background: 'transparent', color: 'var(--c-text)' }} />
+              style={{ width: '100%', height: draftHeight || undefined, border: 'none', outline: 'none', fontSize: 14, resize: 'vertical', boxSizing: 'border-box', lineHeight: 1.5, background: 'transparent', color: 'var(--c-text)' }} />
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               {/* Cellulaire (Philippe, 2026-10-21) : « Photo » ouvre directement l'appareil photo ; « Image » choisit
                   dans la galerie ou les fichiers. Sur ordinateur, « Photo » ouvre simplement le choix de fichier. */}
@@ -755,6 +813,19 @@ export default function TicketDetail() {
         )}
       </div>
 
+      {idlePause && (
+        <div className="modal-overlay" style={{ zIndex: 3000 }}>
+          <div className="modal-box" style={{ maxWidth: 520 }}>
+            <h3 className="modal-title">⏸ Chrono mis en pause</h3>
+            <p style={{ marginTop: 0 }}>Le chrono de ce ticket a été mis en pause à <b>{idlePause.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' })}</b> : 2 minutes sans bouger la souris ni taper.</p>
+            <p style={{ fontSize: 13, color: 'var(--c-muted)' }}>Pour qu'il continue quand tu n'es pas devant l'écran (travail chez le client, appel…), allume « 📌 Garder actif » à côté du chrono.</p>
+            <div className="modal-actions">
+              <button className="btn-secondary" onClick={() => setIdlePause(null)}>OK</button>
+              <button className="btn-primary" onClick={() => { setIdlePause(null); lastActRef.current = Date.now(); startTimer(false) }}>▶ Reprendre le chrono</button>
+            </div>
+          </div>
+        </div>
+      )}
       {startAsk && (
         <div className="modal-overlay">
           <div className="modal-box" style={{ width: 520 }}>
@@ -1364,7 +1435,7 @@ function TicketRdvs({ ticket, onChanged }) {
               <div key={r.id} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, flexWrap: 'wrap',
                                        color: gone || past ? 'var(--c-muted)' : 'var(--c-text)', textDecoration: gone ? 'line-through' : 'none' }}>
                 <strong style={{ minWidth: 150 }}>{fmtRdv(r.start)}</strong>
-                <span>{r.minutes} min</span>
+                <span>{durLabel(r.minutes)}</span>
                 <span>{r.kind === 'appel' ? <IconPhone style={{ verticalAlign: '-2px' }} /> : '📅'} {r.title}</span>
                 {r.contact_name && <span>avec <strong>{r.contact_name}</strong></span>}
                 {r.location && <span>· {r.location}</span>}
@@ -1381,6 +1452,15 @@ function TicketRdvs({ ticket, onChanged }) {
       {modal && <RdvModal ticket={ticket} rdv={modal.rdv} onClose={() => setModal(null)} onDone={() => { setModal(null); onChanged() }} />}
     </div>
   )
+}
+
+// Durées d'un RDV (2026-12-10 : jusqu'à 7 h, puis 1 à 5 journées complètes de 8 h ; N jours = (N-1) x 24 h + 8 h)
+const DAY = 480
+const DURATIONS = [15, 30, 45, 60, 90, 120, 180, 240, 300, 360, 420, ...[1, 2, 3, 4, 5].map(n => (n - 1) * 1440 + DAY)]
+function durLabel(m) {
+  m = Number(m)
+  if (m >= DAY && (m - DAY) % 1440 === 0) { const n = (m - DAY) / 1440 + 1; return n === 1 ? '1 jour (8 h)' : `${n} jours` }
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60}` : ''}`
 }
 
 function RdvModal({ ticket, rdv, onClose, onDone }) {
@@ -1442,11 +1522,13 @@ function RdvModal({ ticket, rdv, onClose, onDone }) {
           <div className="form-group" style={{ flex: 2 }}><label>Date</label><input type="date" value={f.date} onChange={e => set('date', e.target.value)} /></div>
           <div className="form-group" style={{ flex: 1 }}><label>Heure</label><input type="time" value={f.time} onChange={e => set('time', e.target.value)} /></div>
           <div className="form-group" style={{ flex: 1 }}><label>Durée</label>
-            <select value={f.minutes} onChange={e => set('minutes', e.target.value)}>
-              {[15, 30, 45, 60, 90, 120, 180, 240].concat(rdv && ![15, 30, 45, 60, 90, 120, 180, 240].includes(rdv.minutes) ? [rdv.minutes] : [])
-                .map(m => <option key={m} value={m}>{m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60}` : ''}`}</option>)}
+            <select value={f.minutes} onChange={e => { set('minutes', e.target.value); if (Number(e.target.value) >= 480 && !rdv) set('time', '08:00') }}>
+              {DURATIONS.concat(rdv && !DURATIONS.includes(rdv.minutes) ? [rdv.minutes] : [])
+                .map(m => <option key={m} value={m}>{durLabel(m)}</option>)}
             </select></div>
         </div>
+        {Number(f.minutes) >= 480 && <div style={{ fontSize: 12, color: 'var(--c-muted)', margin: '-6px 0 10px' }}>
+          {Number(f.minutes) === 480 ? 'Toute la journée' : `${durLabel(f.minutes)} complets`} : 8 h par jour à partir de {f.time}, jusqu'au {(() => { const d = new Date(`${f.date}T${f.time}`); d.setMinutes(d.getMinutes() + Number(f.minutes)); return isNaN(d) ? '…' : d.toLocaleString('fr-CA', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) })()} ; ces jours sont pris dans l'agenda.</div>}
         <div className="form-group"><label>Titre</label><input value={f.title} placeholder={defaultTitle} onChange={e => set('title', e.target.value)} /></div>
         <div className="form-group"><label>Lieu</label><input value={f.location} placeholder="(facultatif)" onChange={e => set('location', e.target.value)} /></div>
         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>

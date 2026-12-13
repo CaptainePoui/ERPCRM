@@ -1,4 +1,5 @@
 import PrivilegesAdmin from '../components/PrivilegesAdmin'
+import Employees from './Employees'      // Administration › Employés (ex-Utilisateurs, Philippe 2026-12-10)
 import { useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import api from '../services/api'
@@ -25,9 +26,9 @@ const ROLE_COLORS = { admin: '#DC2626', manager: '#7C3AED', tech: 'var(--brand)'
 
 const fmtDate = s => s ? parseDay(s).toLocaleDateString('fr-CA', { year:'numeric', month:'short', day:'numeric' }) : '—'
 
-const TABS = ['Utilisateurs', 'Portail client', 'Intégrations', 'Zéko', 'Backup cloud', 'Configuration générale', 'Deuxième cerveau', 'Entreprise', 'Journal', 'Privilèges']
+const TABS = ['Employés', 'Portail client', 'Intégrations', 'Zéko', 'Backup cloud', 'Configuration générale', 'Deuxième cerveau', 'Entreprise', 'Journal', 'Privilèges']
 // Slugs stables (pas l'index) pour que l'URL survive un reordonnancement de TABS.
-const TAB_SLUGS = ['utilisateurs', 'portail-client', 'integrations', 'zeko', 'backup-cloud', 'configuration', 'graphe-connaissance', 'entreprise', 'journal', 'privileges']
+const TAB_SLUGS = ['employes', 'portail-client', 'integrations', 'zeko', 'backup-cloud', 'configuration', 'graphe-connaissance', 'entreprise', 'journal', 'privileges']
 // anciens onglets regroupes dans Configuration generale (2026-10-16)
 const OLD_TABS = { tickets: 'tickets', 'methodes-paiement': 'paiements', pastilles: 'pastilles' }
 
@@ -38,6 +39,7 @@ export default function Admin() {
   // les effacent eux-memes une fois le message affiche, voir plus bas).
   const initialTab = searchParams.get('google_calendar') ? 2
     : searchParams.get('backup') ? 4
+    : searchParams.get('tab') === 'utilisateurs' ? 0          // ancien lien « Utilisateurs » -> Employés
     : Math.max(0, TAB_SLUGS.indexOf(OLD_TABS[searchParams.get('tab')] ? 'configuration' : searchParams.get('tab')))
   const [tab, setTab] = useState(initialTab)
 
@@ -61,9 +63,10 @@ export default function Admin() {
         ))}
       </div>
       <div className="adm-body">
-        {tab === 0 && <UsersPanel />}
+        {tab === 0 && <Employees embedded />}
         {tab === 1 && <PortalUsersPanel />}
-        {tab === 2 && <><MailboxesPanel /><IntegrationsPanel /><SmsSettingsPanel /><VoipServersPanel /><PortalSecurityPanel /></>}
+        {/* Philippe 2026-12-13 : « tous écrits un après l'autre… des petites boîtes » : une boîte par option */}
+        {tab === 2 && <>{[MailboxesPanel, IntegrationsPanel, SmsSettingsPanel, VoipServersPanel, PortalSecurityPanel].map((P, i) => <div key={i} className="int-box"><P /></div>)}</>}
         {tab === 3 && <ZekoAdmin initial={searchParams.get('section')} />}
         {tab === 4 && <BackupPanel />}
         {tab === 5 && <ConfigPanel initial={OLD_TABS[searchParams.get('tab')] || searchParams.get('section')} />}
@@ -1000,9 +1003,11 @@ function VoipServersPanel() {
             {t && <span style={{ fontSize: 13, color: t.ok ? '#059669' : '#DC2626' }}>{t.text}</span>}
             <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
               <button className="btn-secondary" onClick={() => test(s.id)} disabled={busy}>Tester</button>
-              <button className="btn-secondary" onClick={() => setEdit({ id: s.id, provider: s.provider, name: s.name, base_url: s.base_url, username: s.username, password: '', has_phone_password: s.has_phone_password })} disabled={busy}>Modifier</button>
+              <button className="btn-secondary" onClick={() => setEdit({ id: s.id, provider: s.provider, name: s.name, base_url: s.base_url, username: s.username, password: '', has_phone_password: s.has_phone_password, public_address: s.public_address || '' })} disabled={busy}>Modifier</button>
               <button className="btn-secondary" onClick={() => remove(s)} disabled={busy}>Retirer</button>
             </div>
+            {/* Philippe 2026-12-13 : « c'est là qu'il faut avoir les informations du UCM, pas dans Modifier » */}
+            {s.provider === 'ucm' && <UcmInfo s={s} reload={load} input={input} />}
           </div>
         )
       })}
@@ -1024,6 +1029,11 @@ function VoipServersPanel() {
             <span>Mot de passe des téléphones</span>
             <input type="password" value={edit.phone_password || ''} onChange={e => setEdit(p => ({ ...p, phone_password: e.target.value }))} autoComplete="new-password"
               placeholder={edit.has_phone_password ? 'vide = inchangé' : 'admin des téléphones, pour « Répondre »'} style={{ ...input, width: 420 }} />
+            <span>Adresse publique</span>
+            <div>
+              <input value={edit.public_address || ''} onChange={e => setEdit(p => ({ ...p, public_address: e.target.value }))} placeholder="ex. 203.0.113.10 (IP fixe du bureau)" style={{ ...input, width: 320 }} />
+              <div style={{ fontSize: 12, color: 'var(--c-muted)', marginTop: 3 }}>Pour la voix du téléphone de l'app cellulaire hors du bureau (ports RTP redirigés vers ce serveur).</div>
+            </div>
           </>}
           <span />
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1035,6 +1045,54 @@ function VoipServersPanel() {
       ) : (
         <button className="btn-primary" style={{ marginTop: 14 }} onClick={() => setEdit({ provider: Object.keys(c.providers)[0], name: '', base_url: '', username: '', password: '' })}>+ Ajouter un serveur</button>
       )}
+    </div>
+  )
+}
+
+// Ce qui est réglé sur un UCM, toujours visible sous sa ligne (adresse publique, téléphones, relais de voix de l'app)
+function UcmInfo({ s, reload, input }) {
+  const [f, setF] = useState(null)               // {turn_key_id, turn_api_token} pendant le réglage du relais
+  const [msg, setMsg] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const turnOn = !!(s.turn_key_id && s.has_turn_token)
+  const row = { display: 'grid', gridTemplateColumns: '260px 1fr', gap: 10, alignItems: 'center', padding: '5px 0' }
+  const muted = { color: 'var(--c-muted)' }
+  async function save() {
+    setBusy(true); setMsg(null)
+    try {
+      await api.put('/v1/settings/voip-servers', { id: s.id, turn_key_id: f.turn_key_id, ...(f.turn_api_token ? { turn_api_token: f.turn_api_token } : {}) })
+      setF(null); await reload(); await test()
+    } catch (e) { setMsg({ ok: false, text: e.response?.data?.detail || 'Refusé' }) } finally { setBusy(false) }
+  }
+  async function test() {
+    setBusy(true); setMsg({ ok: true, text: 'Essai…' })
+    try { const r = await api.post(`/v1/settings/voip-servers/${s.id}/test-turn`); setMsg({ ok: true, text: r.data.detail }) }
+    catch (e) { setMsg({ ok: false, text: e.response?.data?.detail || 'Refusé' }) } finally { setBusy(false) }
+  }
+  return (
+    <div style={{ flexBasis: '100%', margin: '4px 0 2px', padding: '8px 14px', background: 'var(--c-surface-2)', borderRadius: 8, fontSize: 13 }}>
+      <div style={row}><span style={muted}>Adresse publique (voix hors du bureau)</span><span>{s.public_address || <span style={muted}>pas réglée</span>}</span></div>
+      <div style={row}><span style={muted}>Mot de passe des téléphones</span><span>{s.has_phone_password ? '✓ réglé (bouton « Répondre »)' : <span style={muted}>pas réglé</span>}</span></div>
+      <div style={{ ...row, alignItems: 'start' }}>
+        <span style={muted}>Relais de voix de l'app (Cloudflare TURN)</span>
+        <div>
+          {!f && <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span style={{ color: turnOn ? '#059669' : undefined }}>{turnOn ? `✓ réglé (Turn Token ID …${s.turn_key_id.slice(-6)})` : 'pas réglé'}</span>
+            <button className="btn-secondary" style={{ padding: '2px 10px', fontSize: 12 }} disabled={busy}
+              onClick={() => { setMsg(null); setF({ turn_key_id: s.turn_key_id || '', turn_api_token: '' }) }}>{turnOn ? 'Changer' : 'Régler'}</button>
+            {turnOn && <button className="btn-secondary" style={{ padding: '2px 10px', fontSize: 12 }} disabled={busy} onClick={test}>Tester le relais</button>}
+          </div>}
+          {f && <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <input value={f.turn_key_id} onChange={e => setF(x => ({ ...x, turn_key_id: e.target.value }))} placeholder="Turn Token ID" autoComplete="off" style={{ ...input, width: 300 }} />
+            <input type="password" value={f.turn_api_token} onChange={e => setF(x => ({ ...x, turn_api_token: e.target.value }))} autoComplete="new-password"
+              placeholder={s.has_turn_token ? 'API Token (vide = inchangé)' : 'API Token'} style={{ ...input, width: 300 }} />
+            <button className="btn-secondary" disabled={busy} onClick={() => { setF(null); setMsg(null) }}>Annuler</button>
+            <button className="btn-primary" disabled={busy || !f.turn_key_id.trim() || (!s.has_turn_token && !f.turn_api_token.trim())} onClick={save}>Enregistrer et tester</button>
+          </div>}
+          {msg && <div style={{ marginTop: 4, color: msg.ok ? '#059669' : '#DC2626' }}>{msg.text}</div>}
+          <div style={{ ...muted, fontSize: 12, marginTop: 3 }}>Fait passer la voix des appels de l'app cellulaire hors du bureau (LTE, Wi-Fi d'un client). Le jeton reste chiffré sur le serveur.</div>
+        </div>
+      </div>
     </div>
   )
 }
@@ -1494,179 +1552,8 @@ function CycleModal({ cycle, onClose, onSaved }) {
 }
 
 
-// ── Users ─────────────────────────────────────────────────────────────────────
-
-function UsersPanel() {
-  const [users, setUsers] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [showNew, setShowNew] = useState(false)
-  const [editing, setEditing] = useState(null)
-  const [error, setError] = useState('')
-
-  useEffect(() => { load() }, [])
-
-  async function load() {
-    try {
-      const r = await api.get('/v1/admin/users')
-      setUsers(r.data)
-    } catch (e) {
-      setError(e.response?.data?.detail || 'Accès refusé')
-    } finally { setLoading(false) }
-  }
-
-  async function toggle(user) {
-    const r = await api.put(`/v1/admin/users/${user.id}`, { is_active: !user.is_active })
-    setUsers(p => p.map(u => u.id === user.id ? r.data : u))
-  }
-
-  async function unlock(user) {
-    const r = await api.put(`/v1/admin/users/${user.id}/unlock`)
-    setUsers(p => p.map(u => u.id === user.id ? r.data : u))
-  }
-
-  async function deleteUser(user) {
-    if (!await askConfirm(`Supprimer ${user.full_name} ?`)) return
-    await api.delete(`/v1/admin/users/${user.id}`)
-    setUsers(p => p.filter(u => u.id !== user.id))
-  }
-
-  if (loading) return <div className="loading">Chargement...</div>
-  if (error) return <div className="adm-error">{error}</div>
-
-  return (
-    <div>
-      <div className="adm-panel-header">
-        <span className="adm-count">{users.length} utilisateur{users.length !== 1 ? 's' : ''}</span>
-        <button className="btn-primary" onClick={() => setShowNew(true)}>+ Nouvel utilisateur</button>
-      </div>
-      <table className="adm-table">
-        <thead>
-          <tr>{['Nom', 'Courriel', 'Rôle', 'Statut', 'Dernier accès', ''].map(h => <th key={h}>{h}</th>)}</tr>
-        </thead>
-        <tbody>
-          {users.map(u => (
-            <tr key={u.id} className={u.is_active ? '' : 'adm-row-inactive'}>
-              <td className="adm-name">{u.full_name}</td>
-              <td style={{ color: 'var(--c-muted)', fontSize: 13 }}>{u.email}</td>
-              <td>
-                <span className="adm-role" style={{ background: ROLE_COLORS[u.role] + '20', color: ROLE_COLORS[u.role] }}>
-                  {ROLE_LABELS[u.role] || u.role}
-                </span>
-              </td>
-              <td>
-                <button className={`adm-toggle ${u.is_active ? 'active' : 'inactive'}`} onClick={() => toggle(u)}>
-                  {u.is_active ? 'Actif' : 'Inactif'}
-                </button>
-                {(u.lock?.banned || u.lock?.locked_until) && (
-                  <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, fontWeight: 700, color: '#DC2626' }}
-                      title="Trop de mauvais mots de passe (Administration → Configuration → Sécurité)">
-                      {u.lock.banned ? 'Bloqué (mots de passe)' : `Bloqué jusqu'à ${new Date(u.lock.locked_until).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' })}`}
-                    </span>
-                    <button className="adm-edit-btn" onClick={() => unlock(u)}>Débloquer</button>
-                  </div>
-                )}
-              </td>
-              <td style={{ color: 'var(--c-faint)', fontSize: 13 }}>{fmtDate(u.last_login)}</td>
-              <td>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button className="adm-edit-btn" onClick={() => setEditing(u)}>Modifier</button>
-                  <button className="adm-del-btn" onClick={() => deleteUser(u)}>✕</button>
-                </div>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-
-      {showNew && (
-        <UserModal onClose={() => setShowNew(false)}
-          onSaved={u => { setUsers(p => [...p, u]); setShowNew(false) }} />
-      )}
-      {editing && (
-        <UserModal user={editing} onClose={() => setEditing(null)}
-          onSaved={u => { setUsers(p => p.map(x => x.id === u.id ? u : x)); setEditing(null) }} />
-      )}
-    </div>
-  )
-}
-
-function UserModal({ user, onClose, onSaved }) {
-  const [form, setForm] = useState({
-    full_name: user?.full_name || '',
-    email: user?.email || '',
-    role: user?.role || 'readonly',
-    password: '',
-    voip_extension: user?.voip_extension || '',
-    voip_server_id: user?.voip_server_id || '',
-  })
-  const [voipServers, setVoipServers] = useState([])
-  useEffect(() => { api.get('/v1/settings/voip-servers').then(r => setVoipServers(r.data.servers.filter(x => x.provider === 'ucm'))).catch(() => {}) }, [])
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
-  const f = (k, v) => setForm(p => ({ ...p, [k]: v }))
-
-  async function save() {
-    if (!form.full_name.trim() || !form.email.trim()) return
-    if (!user && !form.password) { setError('Mot de passe requis'); return }
-    setSaving(true)
-    setError('')
-    try {
-      const payload = { full_name: form.full_name, email: form.email, role: form.role }
-      if (form.password) payload.password = form.password
-      let r
-      if (user) {
-        r = await api.put(`/v1/admin/users/${user.id}`, payload)
-      } else {
-        r = await api.post('/v1/admin/users', payload)
-      }
-      if (form.voip_extension !== (user?.voip_extension || '') || form.voip_server_id !== (user?.voip_server_id || ''))
-        r = await api.put(`/v1/admin/users/${r.data.id}`, { voip_extension: form.voip_extension, voip_server_id: form.voip_server_id || null })
-      onSaved(r.data)
-    } catch (e) {
-      setError(e.response?.data?.detail || 'Erreur')
-    } finally { setSaving(false) }
-  }
-
-  return (
-    <div className="modal-overlay">
-      <div className="modal-box" onClick={e => e.stopPropagation()}>
-        <h3 className="modal-title">{user ? 'Modifier utilisateur' : 'Nouvel utilisateur'}</h3>
-        {error && <div className="adm-form-error">{error}</div>}
-        <div className="form-group"><label>Nom complet *</label><input value={form.full_name} onChange={e => f('full_name', e.target.value)} autoFocus /></div>
-        <div className="form-group"><label>Courriel *</label><input type="email" value={form.email} onChange={e => f('email', e.target.value)} /></div>
-        <div className="form-group">
-          <label>Rôle</label>
-          <select value={form.role} onChange={e => f('role', e.target.value)}>
-            {ROLES.map(r => <option key={r} value={r}>{ROLE_LABELS[r]}</option>)}
-          </select>
-        </div>
-        <div className="form-group">
-          <label>{user ? 'Nouveau mot de passe (laisser vide = inchangé)' : 'Mot de passe *'}</label>
-          <input type="password" value={form.password} onChange={e => f('password', e.target.value)} />
-        </div>
-        <div className="form-group">
-          <label>Poste téléphonique (ex. 221)</label>
-          <input value={form.voip_extension} onChange={e => f('voip_extension', e.target.value.replace(/\D/g, ''))} placeholder="vide = aucun" />
-        </div>
-        {voipServers.length > 1 && <div className="form-group">
-          <label>Serveur de ce poste</label>
-          <select value={form.voip_server_id} onChange={e => f('voip_server_id', e.target.value)}>
-            <option value="">{voipServers[0].name} (par défaut)</option>
-            {voipServers.slice(1).map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
-          </select>
-        </div>}
-        <div className="modal-actions">
-          <button className="btn-secondary" onClick={onClose}>Annuler</button>
-          <button className="btn-primary" onClick={save} disabled={saving}>{saving ? '...' : 'Enregistrer'}</button>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-
-// ── Portal Users ──────────────────────────────────────────────────────────────
+// Les comptes de connexion des employés (ex-Utilisateurs) se règlent dans Administration › Employés :
+// components/EmployeeAccess.jsx (2026-12-10).
 
 function PortalUsersPanel() {
   const [users, setUsers] = useState([])

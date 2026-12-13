@@ -1,0 +1,2 @@
+# Mise à jour mensuelle des cartes de l'app mobile (TASK-064) : 1er du mois à 3 h. À ajouter avec `crontab -e`.
+0 3 1 * * /home/simpleip/erpcrm/tools/mobile_geo/install_or_update.sh >> /home/simpleip/geo-data/logs/update.log 2>&1

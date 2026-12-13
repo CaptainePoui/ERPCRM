@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, lazy, Suspense } from 'react'
 import DialogHost from './components/Dialog'
 import { createBrowserRouter, createRoutesFromElements, RouterProvider, Routes, Route, Navigate, useLocation } from 'react-router-dom'
+import RouteError from './RouteError'
 import Login from './pages/Login'
 import Layout from './components/Layout'
 import ZekoPanel from './components/ZekoPanel'
@@ -30,6 +31,7 @@ import Privacy from './pages/Privacy'
 import { EcomOrderDetail } from './pages/EcomOrders'
 import MyAccount from './pages/MyAccount'
 import Employees from './pages/Employees'
+import EmployeePage from './pages/EmployeePage'     // TASK-007.6 : page d'un employé (bouton Modifier)
 import Tasks from './pages/Tasks'
 import Mail from './pages/Mail'
 import Sms from './pages/Sms'
@@ -114,7 +116,9 @@ function InternalApp() {
         <Route path="/ecom-orders" element={<Navigate to="/commandes?tab=web" replace />} />
         <Route path="/ecom-orders/:id" element={<EcomOrderDetail />} />
         <Route path="/settings" element={<MyAccount />} />
-        <Route path="/employees" element={<Employees />} />
+        {/* Administration › Employés est la place de l'employé (2026-12-10) ; sans le privilège Administration, la page seule */}
+        <Route path="/employees/:id" element={<EmployeePage />} />
+        <Route path="/employees" element={can('administration', 'modifier') ? <Navigate to="/admin?tab=employes" replace /> : <Employees />} />
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/mail" element={<Mail />} />
         <Route path="/sms" element={<Sms />} />
@@ -142,8 +146,12 @@ function InternalApp() {
   )
 }
 
+// TASK-064 : app mobile des employés (PWA sous /m), chargée à part pour ne pas alourdir l'ERP web
+const MobileApp = lazy(() => import('./mobile/MobileApp'))
+
 const router = createBrowserRouter(createRoutesFromElements(
-  <Route>
+  <Route errorElement={<RouteError />}>
+    <Route path="/m/*" element={<Suspense fallback={null}><MobileApp /></Suspense>} />
     <Route path="/portal/annuler/:token" element={<PortalCancel />} />
     <Route path="/portal/*" element={<Portal />} />
     <Route path="/shop/*" element={<Shop />} />

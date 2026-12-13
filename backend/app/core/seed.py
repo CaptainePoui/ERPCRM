@@ -39,7 +39,6 @@ DEFAULT_FUNCTIONS = [
     "reseau",
     "direction",
     "achats",
-    "facturation",
     "proprietaire",
     "reception",
     "gestionnaire",

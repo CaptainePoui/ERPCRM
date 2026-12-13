@@ -20,6 +20,8 @@ class BankAccount(Base):
     account_last4: Mapped[str | None] = mapped_column(String(4))
     # TASK-044.10 : carte de credit -- nom du beneficiaire des retraits qui la remboursent (ex. « MASTERCARD WORLD ELI »)
     repayment_payee: Mapped[str | None] = mapped_column(String(100))
+    # Compte « reimbursement » d'un employé (2026-12-12, Philippe : le reste à lui rembourser dans sa fiche d'employé)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text)
 
     # Connexion bancaire (flux) -- aucune source branchee pour l'instant

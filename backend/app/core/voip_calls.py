@@ -190,11 +190,13 @@ def ringing_extensions(channels: list) -> dict:
     out = {}
     for ch in channels or []:
         m = _CHAN.match(str(ch.get("channel") or ""))
-        if not m or "ring" not in str(ch.get("state") or "").lower():
+        # « Ringing » = le poste sonne (appel entrant). « Ring » = le poste compose lui-même (appel sortant, avec le numéro
+        # sortant de l'entreprise comme appelant) : 2026-12-13, chaque appel fait du cellulaire s'affichait comme entrant.
+        if not m or str(ch.get("state") or "").strip().lower() != "ringing":
             continue
         num, name = str(ch.get("callernum") or ""), str(ch.get("callername") or "")
-        if num == m.group(1):                     # le poste lui-même (appel sortant) : pas un appel entrant
-            num, name = str(ch.get("connectednum") or ""), str(ch.get("connectedname") or "")
+        if num == m.group(1):                     # le poste lui-même (appel sortant) : pas de pop-up
+            continue
         out[(m.group(1), str(ch["channel"]))] = (num if num not in ("s", "") else None, name or None)
     return out
 
@@ -220,7 +222,9 @@ async def _poll_server(db, s: dict, users: list):
         return
     if gone:
         await db.execute(delete(VoipRinging).where(VoipRinging.id.in_(gone)))
+    from app.core.caller_card import log_call
     for (uid, chan), (ext, num, name) in new:
+        await log_call(db, uid, ext, num, name)        # derniers appels (TASK-012.5) : un seul par appel, pas par appareil
         contact_id, company_id = await match_caller(db, num) if num else (None, None)
         db.add(VoipRinging(user_id=uid, server_id=s["id"], extension=ext, channel=chan, caller_num=num,
                            caller_name=name, contact_id=contact_id, company_id=company_id))

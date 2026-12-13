@@ -2,6 +2,7 @@
 // ses fonctions (tickets, factures, devis : une fonction = une seule boite) ; les avis Interac sont reconnus dans
 // toutes les boites actives. Mot de passe chiffre, jamais reaffiche. Backend : api/v1/endpoints/mailboxes.py.
 import { useState, useEffect } from 'react'
+import TestResult, { mailFailText } from './TestResult'
 import api from '../services/api'
 import { askConfirm } from './Dialog'
 
@@ -26,7 +27,7 @@ export default function MailboxesPanel() {
     try {
       const r = await api.post(`/v1/mailboxes/${m.id}/test`)
       setTests(t => ({ ...t, [m.id]: { ok: true, text: `Connexion réussie : réception (${r.data.inbox_count} courriel(s) dans la boîte, ${r.data.unseen_count} non lu(s)) et envoi` } }))
-    } catch (e) { setTests(t => ({ ...t, [m.id]: { ok: false, text: errText(e) } })) }
+    } catch (e) { const raw = errText(e); setTests(t => ({ ...t, [m.id]: { ok: false, text: mailFailText(raw), raw } })) }
     load()
   }
 
@@ -74,7 +75,7 @@ export default function MailboxesPanel() {
                     ` · ${m.message_count} courriel(s) copié(s)${m.sync_error ? '' : m.last_sync_at ? ` · copiée ${new Date(m.last_sync_at).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' })}` : ''}`}
                 </div>
                 {m.sync_error && <div style={{ fontSize: 12, color: '#DC2626' }}>Copie impossible : {m.sync_error}</div>}
-                {tests[m.id]?.text && <div style={{ fontSize: 12, marginTop: 4, color: tests[m.id].ok ? '#059669' : '#DC2626' }}>{tests[m.id].text}</div>}
+                <TestResult res={tests[m.id]} />
               </td>
               <td>
                 {m.functions.length ? m.functions.map(f => (
@@ -84,6 +85,7 @@ export default function MailboxesPanel() {
               <td style={{ fontSize: 12 }}>
                 {!m.is_active ? <span style={{ color: 'var(--c-muted)' }}>Désactivée</span>
                   : !m.has_password ? <span style={{ color: '#D97706' }}>Mot de passe à entrer</span>
+                  : m.sync_error ? <span style={{ color: '#DC2626' }} title={m.sync_error}>✗ Déconnectée (nouvel essai aux 10 min)</span>
                   : m.last_error ? <span style={{ color: '#DC2626' }} title={m.last_error}>Erreur de connexion</span>
                   : m.last_check_at ? <span style={{ color: '#059669' }}>✓ Connectée</span>
                   : <span style={{ color: 'var(--c-muted)' }}>Pas encore testée</span>}

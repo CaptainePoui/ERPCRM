@@ -7,6 +7,7 @@ import api from '../services/api'
 import { subscribeLive } from '../services/live'
 import { showNotification } from './ticketReminder'
 import { showAlert } from './Dialog'
+import { AddNumberModal, OverdueLine } from './CallerTools'     // TASK-012.5
 
 let mePromise = null
 function loadMe(force) {
@@ -56,6 +57,7 @@ export function IncomingCalls() {
   const [calls, setCalls] = useState([])
   const [hidden, setHidden] = useState(() => new Set())
   const [busy, setBusy] = useState('')
+  const [adding, setAdding] = useState(null)       // TASK-012.5 : numéro à ajouter à un contact
   const [pos, setPos] = useState(() => load(POS_KEY))
   const seen = useRef(new Set())
   const box = useRef(null)
@@ -82,7 +84,8 @@ export function IncomingCalls() {
 
   if (!active) return null
   const list = calls.filter(c => !hidden.has(c.id))
-  if (!list.length) return null
+  const addModal = adding && <AddNumberModal number={adding} onClose={() => setAdding(null)} onDone={msg => { setAdding(null); showAlert(msg) }} />
+  if (!list.length) return addModal || null      // l'appel est fini : la fenêtre d'ajout reste (saisie gardée)
 
   async function pick(c, where) {
     setBusy(c.id + where)
@@ -131,6 +134,7 @@ export function IncomingCalls() {
           <div style={{ fontSize: 13, color: 'var(--c-muted)', marginBottom: c.ticket || c.company_open_tickets ? 4 : 12 }}>{fmtNumber(c.caller_num) || 'Numéro masqué'}</div>
           {c.ticket && <div style={{ fontSize: 13, color: 'var(--c-text)', marginBottom: 12, maxWidth: 560, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={c.ticket.title}>Ticket ouvert : {c.ticket.title}</div>}
           {!c.ticket && c.company_open_tickets > 0 && <div style={{ fontSize: 13, color: 'var(--c-text)', marginBottom: 12 }}>{c.company_open_tickets} ticket{c.company_open_tickets > 1 ? 's' : ''} ouvert{c.company_open_tickets > 1 ? 's' : ''} pour l'entreprise</div>}
+          <OverdueLine o={c.overdue} style={{ marginTop: -6, marginBottom: 12 }} />
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {[(c.ticket || c.company_open_tickets > 0) && ['ticket', c.ticket ? 'Ticket' : 'Tickets', c.ticket ? `${c.ticket.number || ''} ${c.ticket.title}` : "Tickets ouverts de l'entreprise"],
               c.contact && ['contact', 'Contact', c.contact.name],
@@ -141,8 +145,10 @@ export function IncomingCalls() {
               ))}
           </div>
           {!c.company && !c.contact && <div style={{ fontSize: 12, color: 'var(--c-muted)', marginTop: 8 }}>Numéro inconnu dans ERPCRM.</div>}
+          {!c.contact && c.caller_num && <button className="btn-secondary" style={{ marginTop: 8 }} onClick={() => setAdding(c.caller_num)}>Ajouter ce numéro à un contact</button>}
         </div>
       ))}
+      {addModal}
     </div>
   )
 }

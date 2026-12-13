@@ -51,29 +51,83 @@ async def dial(body: DialIn, db: AsyncSession = Depends(get_db), user: User = De
 
 @router.get("/ringing")
 async def ringing(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Appels qui sonnent sur mon poste. TASK-012.5 : un poste à plusieurs appareils (bureau + app du cellulaire,
+    « Concurrent Registrations ») donne un canal par appareil pour le même appel -> une seule fenêtre par appelant.
+    Philippe : « si c'est le contact, on met le ticket du contact ; sinon on s'en va à la page des tickets de
+    l'entreprise » ; TASK-012.5 : + factures en souffrance (core/caller_card.py)."""
+    from app.core.caller_card import card
     rows = (await db.execute(select(VoipRinging).where(VoipRinging.user_id == user.id)
                              .order_by(VoipRinging.started_at))).scalars().all()
-    out = []
+    out, seen = [], set()
     for r in rows:
-        c = await db.get(Contact, r.contact_id) if r.contact_id else None
-        co = await db.get(Company, r.company_id) if r.company_id else None
-        # Philippe : « si c'est le contact, on met le ticket du contact ; sinon on s'en va à la page des tickets de
-        # l'entreprise » -> ticket ouvert le plus récent du contact, sinon le nombre de tickets ouverts de la compagnie
-        t, co_open = None, 0
-        if r.contact_id:
-            t = (await db.execute(select(Ticket).where(Ticket.contact_id == r.contact_id, Ticket.status.not_in(("ferme", "facture")))
-                                  .order_by(Ticket.updated_at.desc()).limit(1))).scalar()
-        if not t and r.company_id:
-            from sqlalchemy import func
-            co_open = (await db.execute(select(func.count()).select_from(Ticket).where(
-                Ticket.company_id == r.company_id, Ticket.status.not_in(("ferme", "facture"))))).scalar() or 0
+        key = (r.extension, r.caller_num) if r.caller_num else (r.extension, r.channel)
+        if key in seen:
+            continue
+        seen.add(key)
         out.append({"id": str(r.id), "extension": r.extension, "caller_num": r.caller_num, "caller_name": r.caller_name,
-                    "started_at": r.started_at.isoformat(),
-                    "contact": {"id": str(c.id), "name": f"{c.first_name or ''} {c.last_name or ''}".strip()} if c else None,
-                    "company": {"id": str(co.id), "name": co.name} if co else None,
-                    "ticket": {"id": str(t.id), "number": t.number, "title": t.title} if t else None,
-                    "company_open_tickets": co_open})
+                    "started_at": r.started_at.isoformat(), **await card(db, r.contact_id, r.company_id)})
     return out
+
+
+@router.get("/recent")
+async def recent(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Derniers appels reçus sur mon poste (TASK-012.5), avec le contact reconnu maintenant."""
+    from app.core.caller_card import recent_calls
+    return await recent_calls(db, user.id)
+
+
+@router.get("/last-unknown")
+async def last_unknown(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Bouton « ajouter le dernier appel en contact » : seulement 10 min après un appel d'un numéro inconnu."""
+    from app.core.caller_card import last_unknown as last
+    return {"call": await last(db, user.id)}
+
+
+@router.get("/contact-search")
+async def contact_search(q: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Recherche de contact tolérante aux fautes et aux accents (« Joanne » trouve Johanne), TASK-012.5."""
+    from app.core.caller_card import search_contacts
+    return await search_contacts(db, q)
+
+
+class AddNumberIn(BaseModel):
+    contact_id: uuid.UUID
+    number: str
+    field: str = "mobile"
+    replace: bool = False
+
+
+class NewContactIn(BaseModel):
+    first_name: str
+    last_name: str = ""
+    number: str
+    kind: str = "mobile"
+    other: str | None = None
+    company_id: uuid.UUID | None = None
+    allow_duplicate: bool = False
+
+
+@router.post("/create-contact")
+async def create_contact_from_call(body: NewContactIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Nouveau contact depuis un appel : cellulaire ou numéro de l'entreprise, + l'autre numéro (TASK-012.5)."""
+    from app.core.caller_card import NumberError, create_from_call
+    try:
+        return await create_from_call(db, user, body.first_name, body.last_name, body.number, body.kind, body.other,
+                                      body.company_id, body.allow_duplicate)
+    except NumberError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.post("/add-number")
+async def add_number(body: AddNumberIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """« Ajouter ce numéro à un contact » (TASK-012.5) : le prochain appel de ce numéro sera reconnu."""
+    from app.core.caller_card import NumberError, add_number as add
+    try:
+        r = await add(db, body.contact_id, body.number, body.field, user.id, body.replace)
+    except NumberError as e:
+        raise HTTPException(status_code=409 if "contient déjà" in str(e) else 422, detail=str(e))
+    await db.commit()
+    return r
 
 
 @router.post("/ringing/{ring_id}/answer")
