@@ -27,7 +27,7 @@ Chercher l'existant avant d'inventer :
 - composant frontend equivalent (`frontend/src/pages/telephony/` d'abord, pas `CompanyDetail.jsx`)
 - template de generation SIPV (dialplan, XML)
 - tests existants
-- documentation/decisions dans Graphiti et BUILD_HISTORY
+- documentation/decisions dans le deuxieme cerveau (orienter.py) et BUILD_HISTORY
 
 ## C -- Tracer le flux complet
 
@@ -59,7 +59,7 @@ Une option n'est consideree terminee que si CHAQUE couche applicable est prouvee
 - [ ] Effet reel confirme sur SIPV (dialplan/XML genere, ou runtime si applicable)
 - [ ] Tests
 - [ ] docs/platform/PLATFORM_TASKS.md mis a jour (procedure existante : chercher le TASK-XXX/TASK-SXXX du module avant de creer un nouveau numero)
-- [ ] Graphiti/BUILD_HISTORY si la decision est structurante
+- [ ] BUILD_HISTORY si la decision est structurante ; `actualiser.py` du deuxieme cerveau
 
 ## Ne jamais faire
 

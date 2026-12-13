@@ -14,7 +14,7 @@ Regle fondatrice du projet Simple IP Platform : ne jamais remplir un trou par un
 3. **Verifier la DB** si la question porte sur des donnees (requete reelle, pas une supposition sur le schema).
 4. **Verifier le runtime** si la question porte sur un comportement observable (services actifs, logs, config reellement chargee -- pas juste ce qui est sur disque).
 5. **Utiliser Git** pour l'historique (`git log`, `git blame`) plutot que de deviner pourquoi quelque chose existe.
-6. **Utiliser Graphiti** (`graphiti-platform`, une fois OPENAI_API_KEY fourni) pour le contexte/decisions passees, PLATFORM_TASKS, BUILD_HISTORY, ERRORS_LESSONS.
+6. **Utiliser le deuxieme cerveau** (`python3 -I /home/simpleip/cerveau/cerveau/orienter.py "la demande"`) pour s'orienter, puis PLATFORM_TASKS, BUILD_HISTORY, ERRORS_LESSONS pour le contexte/decisions passees (Graphiti abandonne le 2026-12-09).
 7. **Comparer les sources** si plusieurs existent. En cas de contradiction, le code/runtime gagne pour l'etat actuel ; l'ancienne doc reste utile comme historique.
 8. **Produire un niveau de confiance explicite** dans la reponse finale.
 
@@ -24,10 +24,10 @@ Regle fondatrice du projet Simple IP Platform : ne jamais remplir un trou par un
 |---|---|
 | Que fait le code aujourd'hui ? | Serena + lecture du code |
 | Quel est le comportement actuel ? | Runtime / logs / DB / config reellement chargee |
-| Pourquoi ca a ete construit ainsi ? | BUILD_HISTORY.md + Graphiti |
-| Quelles erreurs deja rencontrees ? | ERRORS_LESSONS.md + Graphiti |
+| Pourquoi ca a ete construit ainsi ? | BUILD_HISTORY.md + deuxieme cerveau |
+| Quelles erreurs deja rencontrees ? | ERRORS_LESSONS.md + deuxieme cerveau |
 | Qu'est-ce qu'il reste a faire ? | PLATFORM_TASKS.md |
-| Quelle architecture est decidee ? | ARCHITECTURE_PLATFORM.md + Graphiti |
+| Quelle architecture est decidee ? | ARCHITECTURE_PLATFORM.md + deuxieme cerveau |
 | Preference/habitude du projet | Auto Memory (memoire de travail, pas une source durable) |
 
 ## Vocabulaire de conclusion obligatoire

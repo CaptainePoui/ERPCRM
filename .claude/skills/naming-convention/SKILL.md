@@ -66,7 +66,7 @@ Pour un travail identifiable (phase de mission, migration, audit, chantier ponct
 - `TYPE/PHASE` -- `PhaseR`, `PhaseS`, etc. si une lettre de continuite du plan est utile a garder ; sinon un type explicite (`Migration`, `Audit`, `Refactor`, ...).
 - `YYYYMMDD` -- toujours ce format, pour un tri chronologique naturel.
 
-Exemples : `ERPCRM_Facturation_PhaseR_20260822`, `SIPV_Provisioning_PhaseS_20260822`, `PLATFORM_Graphiti_PhaseT_20260822`, `SIPV_FreeSWITCH_Audit_20260822`.
+Exemples : `ERPCRM_Facturation_PhaseR_20260822`, `SIPV_Provisioning_PhaseS_20260822`, `SIPV_FreeSWITCH_Audit_20260822`.
 
 **Application concrete pour la suite R→W de la mission Simple IP Platform** : si le libelle original exact d'une phase reste introuvable (voir `NOM ORIGINAL INTROUVABLE` ci-dessus), ne pas continuer a chercher indefiniment. Determiner le perimetre reel du travail restant, appliquer cette convention, documenter le nom choisi dans `PLATFORM_TASKS.md`/`BUILD_HISTORY.md`, et continuer. Verifier seulement qu'aucun nom n'existe deja pour exactement le meme objet (etape 1 de la procedure ci-dessus) avant d'en creer un nouveau.
 
