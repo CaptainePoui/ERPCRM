@@ -9,6 +9,7 @@ import EmployeeAccess from '../components/EmployeeAccess'
 import VoiceSection from '../components/VoiceSection'
 import EmployeeVehicle from '../components/EmployeeVehicle'
 import EmployeeReimbursements from '../components/EmployeeReimbursements'
+import EmployeeAppExpenses from '../components/EmployeeAppExpenses'   // TASK-064.1 : dépenses de l'app gérées ici
 import { AgendaModal, EmployeeDash, InlineBox, SignatureModal } from './Employees'
 
 const MONTHS = ['Jan', 'Fév', 'Mar', 'Avr', 'Mai', 'Jun', 'Jul', 'Aoû', 'Sep', 'Oct', 'Nov', 'Déc']
@@ -35,6 +36,7 @@ export function EmployeeDetails({ id, page = false, onChanged }) {
   const [payForm, setPayForm] = useState({ amount: '', period_year: new Date().getFullYear(), period_month: new Date().getMonth() + 1, notes: '' })
   const [interac, setInterac] = useState({})
   const [msg, setMsg] = useState(null)
+  const [rv, setRv] = useState(0)               // relit « Dépenses à lui rembourser » après un remboursement / retrait
 
   async function load() {
     const r = await api.get('/v1/employees')
@@ -89,7 +91,8 @@ export function EmployeeDetails({ id, page = false, onChanged }) {
       <AgendaModal employee={e} inline onClose={() => {}} />
 
       {admin && <EmployeeVehicle employee={e} />}
-      <EmployeeReimbursements employee={e} />
+      <EmployeeReimbursements key={rv} employee={e} />
+      {admin && <EmployeeAppExpenses employee={e} onChanged={() => setRv(v => v + 1)} />}
 
       <InlineBox>
         <h3 className="modal-title">🎙️ Voix</h3>

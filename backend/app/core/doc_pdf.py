@@ -122,6 +122,8 @@ async def generate_devis_pdf(devis_id, db: AsyncSession, html_only: bool = False
         sums += f'<tr><td class="k">TVQ {float(d.tvq_rate):.4g}%</td><td>{_money(d.tvq_amount)}</td></tr>'
     sums += f'<tr class="total"><td class="k">Total</td><td>{_money(d.total)}</td></tr>'
     notes = f'<div class="notes"><span>Remarques</span><p>{_esc(d.notes)}</p></div>' if d.notes else ""
+    from app.core.owner import bank_html               # TASK-005.42 : compte bancaire pour payer par virement / dépôt
+    notes += await bank_html(db)
     footer = " · ".join(x for x in [f"TPS {info['tps']}" if info["tps"] else "", f"TVQ {info['tvq']}" if info["tvq"] else ""] if x)
     css = _CSS2
     for w in ("400", "600", "700"):

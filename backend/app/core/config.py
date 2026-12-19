@@ -73,6 +73,9 @@ class Settings(BaseSettings):
     VALHALLA_URL: str = "http://127.0.0.1:8002"
     PHOTON_URL: str = "http://127.0.0.1:2322"
     MAP_STYLE_URL: str = "https://tiles.openfreemap.org/styles/liberty"
+    # Carte de nuit (Philippe 2026-12-17 : « elle brille très fort dans mon auto le soir ») : une heure avant le coucher
+    # du soleil jusqu'au lever.
+    MAP_STYLE_DARK_URL: str = "https://tiles.openfreemap.org/styles/dark"
     # Poste SIP de l'app mobile (TASK-064 point 2) : serveurs STUN donnés au téléphone pour que la voix WebRTC trouve
     # son chemin hors du réseau (adresse publique). Remplaçable par un serveur STUN/TURN à nous.
     SIP_STUN_URLS: list[str] = ["stun:stun.l.google.com:19302"]

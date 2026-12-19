@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
 import { login, errMsg } from '../mapi'
 
 export default function Login({ onLogin }) {
@@ -23,7 +22,6 @@ export default function Login({ onLogin }) {
         <input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} required /></label>
       {err && <div className="m-err">{err}</div>}
       <button className="m-btn" disabled={busy}>{busy ? 'Connexion…' : 'Se connecter'}</button>
-      <p className="m-center" style={{ marginTop: 20 }}><Link to="/m/aide-installation">Comment installer l'app sur mon téléphone</Link></p>
     </form>
   )
 }

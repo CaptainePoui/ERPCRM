@@ -47,7 +47,9 @@ async def overdue(db, company_id) -> dict | None:
         Invoice.company_id == company_id, Invoice.credit_of_id.is_(None),
         Invoice.status.in_(["envoyee", "en_retard", "partiellement_payee"]),
         Invoice.due_date.is_not(None), Invoice.due_date < today))).scalars().all()
-    invs = [i for i in invs if not i.barter_settlement]
+    from app.core import barter as bt
+    troc_cos = await bt.troc_company_ids(db)
+    invs = [i for i in invs if not bt.is_troc(i, troc_cos)]      # TASK-005.41 : facture ou pastille « troc »
     if not invs:
         return None
     paid = await settled_amounts(db, [i.id for i in invs])

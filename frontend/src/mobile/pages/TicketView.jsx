@@ -33,7 +33,7 @@ export default function TicketView() {
       <button className="m-btn green" style={{ minHeight: 64, fontSize: 20, marginBottom: 10 }}
         onClick={() => {
           const link = { kind: 'ticket', company_id: t.company_id, company_name: t.company, ticket_id: t.id, ticket_label: t.number }
-          if (addr) goTo({ ...link, address: addr })
+          if (addr) goTo({ ...link, address: addr, unit: t.unit })
           else nav('/m/nav', { state: { find: { q: t.company || '', notice: 'Aucune adresse pour ce client dans l\'ERP : cherche-la ou tape-la.', link } } })
         }}>
         🚗 Aller chez le client</button>
@@ -47,7 +47,7 @@ export default function TicketView() {
       {!t.is_mine && <button className="m-btn sec" style={{ marginBottom: 10 }} disabled={busy} onClick={() => act(() => mapi.post(`/tickets/${id}/assign-me`))}>
         ✋ M'assigner</button>}
       <div className="m-card">
-        <Link to={`/m/c/${t.company_id}`} className="m-row"><span>🏢</span><div className="m-grow"><div className="t">{t.company}</div>{addr && <div className="s" style={{ whiteSpace: 'normal' }}>{addr}</div>}</div><span className="m-muted">›</span></Link>
+        <Link to={`/m/c/${t.company_id}`} className="m-row"><span>🏢</span><div className="m-grow"><div className="t">{t.company}</div>{addr && <div className="s" style={{ whiteSpace: 'normal' }}>{t.unit && <b>{t.unit} · </b>}{addr}</div>}</div><span className="m-muted">›</span></Link>
         {t.contact && <Link to={`/m/p/${t.contact.id}`} className="m-row"><span>👤</span><div className="m-grow"><div className="t">{t.contact.name}</div><div className="s">{t.contact.phone}</div></div>
           {t.contact.phone && <a className="m-chip blue" href={`tel:${tel(t.contact.phone)}`} onClick={e => e.stopPropagation()}>Appeler</a>}</Link>}
         {t.description && <><h3>Description</h3><div style={{ whiteSpace: 'pre-wrap' }}>{t.description}</div></>}

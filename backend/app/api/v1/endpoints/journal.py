@@ -63,7 +63,7 @@ FIELDS = {**ENTITY_FIELDS, "price": "Prix", "cost": "Coût", "status": "Statut",
           "invoice_date": "Date de facture", "issue_date": "Date", "paid_at": "Payé le", "assigned_to": "Assigné à",
           "company_id": "Compagnie", "contact_id": "Contact", "vendor_id": "Fournisseur", "category_id": "Catégorie",
           "rate_multiplier": "Multiplicateur du taux", "image_path": "Image", "hourly_rate": "Taux horaire",
-          "labour_round_minutes": "Arrondi du temps", "commission_rate": "Commission vendeur (%)",
+          "labour_round_minutes": "Bloc de facturation du temps (clients sans récurrence)", "labour_tolerance_enabled": "Tolérance du bloc", "labour_tolerance_minutes": "Minutes de tolérance", "commission_rate": "Commission vendeur (%)",
           "audit_views_enabled": "Noter les consultations", "email_signature": "Signature", "work_email": "Courriel professionnel"}
 SOURCES = {"ecran": "Employé", "portail": "Client (portail)", "automatique": "Automatique", "sipv": "SIPV"}
 

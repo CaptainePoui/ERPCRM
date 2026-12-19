@@ -1,58 +1,12 @@
-// Mes dépenses (employé) et détail d'une dépense (tracé du déplacement, photo du reçu, retrait par l'administrateur).
-import { Suspense, lazy, useMemo, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+// Mes dépenses (employé) et détail d'une dépense (tracé du déplacement, photo du reçu). Retrait, remboursement : dans l'ERP.
+import { Suspense, lazy, useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
 import mapi, { errMsg, fileUrl } from '../mapi'
 import { BackTitle, Loading, dateFr, dateTime, expenseStatus, km, money, useLoad } from '../common'
 
 const TripMap = lazy(() => import('./TripMap'))
 
-function iso(d) { return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10) }
-
-export function periodRange(kind, offset = 0) {
-  const now = new Date()
-  if (kind === 'semaine') {
-    const d = new Date(now); const dow = (d.getDay() + 6) % 7
-    d.setDate(d.getDate() - dow + offset * 7)
-    const e = new Date(d); e.setDate(d.getDate() + 6)
-    return [iso(d), iso(e), `Semaine du ${d.toLocaleDateString('fr-CA', { day: 'numeric', month: 'long' })}`]
-  }
-  if (kind === 'mois') {
-    const d = new Date(now.getFullYear(), now.getMonth() + offset, 1)
-    const e = new Date(d.getFullYear(), d.getMonth() + 1, 0)
-    return [iso(d), iso(e), d.toLocaleDateString('fr-CA', { month: 'long', year: 'numeric' })]
-  }
-  const y = now.getFullYear() + offset
-  return [`${y}-01-01`, `${y}-12-31`, String(y)]
-}
-
-export function PeriodBar({ kind, setKind, offset, setOffset, label }) {
-  return (
-    <>
-      <div className="m-tabs">
-        {['semaine', 'mois', 'annee'].map(k => <button key={k} className={`m-tab ${kind === k ? 'on' : ''}`} onClick={() => { setKind(k); setOffset(0) }}>
-          {{ semaine: 'Semaine', mois: 'Mois', annee: 'Année' }[k]}</button>)}
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-        <button className="m-btn sec small" onClick={() => setOffset(offset - 1)}>‹</button>
-        <b style={{ flex: 1, textAlign: 'center' }}>{label}</b>
-        <button className="m-btn sec small" disabled={offset >= 0} onClick={() => setOffset(offset + 1)}>›</button>
-      </div>
-    </>
-  )
-}
-
-export function Totals({ t }) {
-  return (
-    <div className="m-kpis" style={{ marginBottom: 12 }}>
-      <div className="m-kpi"><small>Kilomètres</small><b>{km(t.km)}</b></div>
-      <div className="m-kpi"><small>Kilométrage</small><b>{money(t.km_amount)}</b></div>
-      <div className="m-kpi"><small>Reçus</small><b>{money(t.receipts_amount)}</b></div>
-      <div className="m-kpi" style={{ background: 'var(--m-blue)', color: '#fff' }}><small style={{ color: '#fff', opacity: .85 }}>À rembourser</small><b>{money(t.to_reimburse)}</b></div>
-    </div>
-  )
-}
-
-export function ExpenseRow({ e, showUser }) {
+export function ExpenseRow({ e, showUser, pendingList }) {
   return (
     <Link to={e.kind === 'recu' && !e.confirmed && e.status === 'active' ? `/m/recu/${e.id}` : `/m/depense/${e.id}`} className="m-row" style={e.status === 'retiree' ? { opacity: .6 } : {}}>
       <span>{e.kind === 'km' ? '🚗' : '🧾'}</span>
@@ -61,40 +15,56 @@ export function ExpenseRow({ e, showUser }) {
         <div className="s">{dateFr(e.date)}{showUser ? ` · ${e.user}` : ''}{e.company ? ` · ${e.company}` : ''}{e.kind === 'recu' && !e.reimbursable ? ' · carte de l\'entreprise' : ''}</div>
         {e.status === 'retiree' && <div className="s" style={{ color: 'var(--m-red)' }}>Retirée : {e.removed_reason}</div>}
       </div>
-      <div style={{ textAlign: 'right' }}><b style={e.status === 'retiree' ? { textDecoration: 'line-through' } : {}}>{money(e.amount)}</b><div>{expenseStatus(e)}</div>
+      <div style={{ textAlign: 'right' }}><b style={e.status === 'retiree' ? { textDecoration: 'line-through' } : {}}>{money(e.amount)}</b>{!(pendingList && e.status === 'active') && <div>{expenseStatus(e)}</div>}
         {e.rate_to_confirm && e.status === 'active' && <span className="m-chip orange">taux à confirmer</span>}</div>
     </Link>
   )
 }
 
+// Mes dépenses (TASK-064.2, Philippe 2026-12-17 : « ça fait combien de temps que je me suis pas fait rembourser, en haut
+// au complet… mes dépenses de kilomètres, mes dépenses de factures… je veux le total, pas les 2 ») : en haut, tout ce que
+// Simple IP lui doit (app + avant l'app, UN seul total) et depuis quand il n'a pas été remboursé ; deux cases (kilométrage,
+// factures) et la liste des dépenses de l'app pas encore remboursées, la plus récente d'abord. Tout repart à zéro après
+// un remboursement. Rapports et remboursements : dans l'ERP.
+function sinceText(iso) {
+  const d = Math.max(0, Math.round((Date.now() - new Date(iso + 'T12:00:00').getTime()) / 86400000))
+  return d === 0 ? "aujourd'hui" : d === 1 ? 'hier' : `il y a ${d} jours`
+}
+
 export default function Expenses() {
-  const [kind, setKind] = useState('mois')
-  const [offset, setOffset] = useState(0)
-  const [start, end, label] = useMemo(() => periodRange(kind === 'annee' ? 'annee' : kind, offset), [kind, offset])
-  const { data, error } = useLoad(`/expenses?start=${start}&end=${end}`)
+  const { data, error } = useLoad('/expenses?pending=true')
+  if (!data) return <Loading error={error} />
+  const t = data.totals
+  const items = data.items
+  const oldest = items.length ? items[items.length - 1].date : null
   return (
     <div>
-      <PeriodBar kind={kind} setKind={setKind} offset={offset} setOffset={setOffset} label={label} />
-      {!data ? <Loading error={error} /> : (
-        <>
-          <Totals t={data.totals} />
-          <div className="m-card">
-            {!data.items.length && <div className="m-muted">Aucune dépense sur cette période.</div>}
-            {data.items.map(e => <ExpenseRow key={e.id} e={e} />)}
-          </div>
-        </>
-      )}
+      <div className="m-kpi" style={{ marginBottom: 10, padding: '18px 16px', background: 'var(--m-blue)', color: '#fff' }}>
+        <small style={{ color: '#fff', opacity: .85 }}>Simple IP te doit</small>
+        <b style={{ fontSize: 34 }}>{money(data.owed?.total)}</b>
+        <div style={{ fontSize: 15, marginTop: 4 }}>
+          {data.last_reimbursed ? <>Dernier remboursement : <b>{sinceText(data.last_reimbursed)}</b> ({dateFr(data.last_reimbursed)})</>
+            : oldest ? <>Jamais remboursé · dépense la plus vieille : <b>{sinceText(oldest)}</b></> : 'Jamais remboursé'}
+        </div>
+      </div>
+      <div className="m-kpis" style={{ marginBottom: 12 }}>
+        <div className="m-kpi"><small>🚗 Kilométrage</small><b>{money(t.km_amount)}</b><small>{km(t.km)}</small></div>
+        <div className="m-kpi"><small>🧾 Factures</small><b>{money(t.receipts_owed)}</b><small>{items.filter(e => e.kind === 'recu').length} reçu(s)</small></div>
+      </div>
+      <div className="m-card">
+        <h2>Pas encore remboursées</h2>
+        {!items.length && <div className="m-muted">Aucune dépense en attente.</div>}
+        {items.map(e => <ExpenseRow key={e.id} e={e} pendingList />)}
+      </div>
     </div>
   )
 }
 
 export function ExpenseView({ user }) {
   const { id } = useParams()
-  const nav = useNavigate()
   const { data: e, setData, error, reload } = useLoad(`/expenses/${id}`)
   const trip = useLoad(e?.trip_id ? `/trips/${e.trip_id}` : null, [e?.trip_id])
   const [corr, setCorr] = useState('')
-  const [reason, setReason] = useState('')
   const [err, setErr] = useState(null)
   const [busy, setBusy] = useState(false)
   const [showMap, setShowMap] = useState(false)
@@ -154,21 +124,7 @@ export function ExpenseView({ user }) {
             onClick={() => act(() => mapi.put(`/expenses/${id}`, { clear_km_correction: true }))}>Revenir au km GPS</button>}
         </div>
       )}
-      {user?.is_admin && e.status === 'active' && (
-        <div className="m-card">
-          <h2>Retirer la dépense</h2>
-          <div className="m-muted" style={{ fontSize: 14, marginBottom: 8 }}>Pas une suppression : elle reste visible, marquée « retirée », et l'employé voit la raison.</div>
-          <input className="m-search" value={reason} onChange={x => setReason(x.target.value)} placeholder="Raison (obligatoire)" />
-          <button className="m-btn red" style={{ marginTop: 8 }} disabled={busy || !reason.trim()} onClick={() => act(() => mapi.post(`/admin/expenses/${id}/remove`, { reason }))}>Retirer</button>
-        </div>
-      )}
-      {user?.is_admin && e.status === 'retiree' && <button className="m-btn sec" disabled={busy} onClick={() => act(() => mapi.post(`/admin/expenses/${id}/restore`))}>Annuler le retrait</button>}
-      {/* Nettoyage (Philippe 2026-12-11) : une dépense déjà retirée peut être effacée pour de bon, avec son trajet */}
-      {user?.is_admin && e.status === 'retiree' && <button className="m-btn red" style={{ marginTop: 8 }} disabled={busy} onClick={async () => {
-        if (!window.confirm(`Supprimer définitivement cette dépense${e.kind === 'km' ? ', son trajet et ses points GPS' : ' et la photo du reçu'} ? Impossible de revenir en arrière.`)) return
-        setBusy(true); setErr(null)
-        try { await mapi.delete(`/admin/expenses/${id}`); nav(-1) } catch (x) { setErr(errMsg(x)); setBusy(false) }
-      }}>Supprimer définitivement</button>}
+      {/* Retirer / rétablir / supprimer : dans l'ERP, fiche de l'employé › Dépenses de l'app (TASK-064.1) */}
       {user?.is_admin && e.log && (
         <div className="m-card">
           <h2>Journal</h2>

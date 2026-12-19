@@ -1,0 +1,2 @@
+FROM simpleip-app-build:1
+RUN rustup toolchain install 1.93.0 --profile minimal && rustup default 1.93.0 && rustup target add x86_64-pc-windows-msvc && rustc --version

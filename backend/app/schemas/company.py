@@ -1,4 +1,5 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+from app.core import email_format
 from datetime import datetime
 import uuid
 from app.schemas.common import StatusOut, AddressOut, CommunicationOut, UserRefOut
@@ -48,6 +49,8 @@ class CompanyCreate(BaseModel):
     communications: list[dict] = []
     allow_duplicate: bool = False      # « Créer quand même » apres l'avertissement (TASK-003.3)
 
+    check_courriel = field_validator("billing_email")(lambda cls, v: email_format.valid(v))  # TASK-003.10
+
 
 class CompanyUpdate(BaseModel):
     name: str | None = None
@@ -72,6 +75,8 @@ class CompanyUpdate(BaseModel):
     tvq_applicable: bool | None = None
     is_active: bool | None = None
     no_late_fees: bool | None = None   # TASK-005.26 : entente sans frais de retard
+
+    check_courriel = field_validator("billing_email")(lambda cls, v: email_format.valid(v))  # TASK-003.10
 
 
 class CompanyListItem(BaseModel):

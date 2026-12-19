@@ -346,6 +346,9 @@ async def update_status(status_id: uuid.UUID, payload: StatusAdminIn, db: AsyncS
     if not s:
         raise HTTPException(status_code=404, detail="Pastille introuvable")
     data = _clean_status(payload)
+    # TASK-005.41 : le programme reconnaît la pastille « troc » par son nom (factures en troc) : elle ne se renomme pas
+    if s.is_system and s.name.lower() == "troc" and data.get("name") and data["name"].strip().lower() != "troc":
+        raise HTTPException(status_code=400, detail="La pastille « troc » ne se renomme pas : le programme s'en sert pour les factures en troc")
     if "name" in data and await _name_taken(db, data["name"], exclude=s.id):
         raise HTTPException(status_code=409, detail="Cette pastille existe déjà")
     for k, v in data.items():

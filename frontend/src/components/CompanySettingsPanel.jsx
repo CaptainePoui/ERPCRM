@@ -25,6 +25,8 @@ export default function CompanySettingsPanel({ only = null }) {
       const r = await api.put('/v1/settings', {
         hourly_rate: parseFloat(settings.hourly_rate),
         labour_round_minutes: parseInt(settings.labour_round_minutes),
+        labour_tolerance_enabled: !!settings.labour_tolerance_enabled,
+        labour_tolerance_minutes: parseInt(settings.labour_tolerance_minutes) || 0,
         fiscal_year_start_month: parseInt(settings.fiscal_year_start_month),
         tax_lock_date: settings.tax_lock_date || '',
         tax_filing_frequency: settings.tax_filing_frequency || '',
@@ -52,6 +54,7 @@ export default function CompanySettingsPanel({ only = null }) {
         <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 16, color: 'var(--c-text)' }}>Taux de service Simple IP</h3>
         <p style={{ fontSize: 13, color: 'var(--c-muted)', marginBottom: 16 }}>
           Ce taux s'applique aux tickets, factures et tous les articles catalogue liés au taux horaire.
+          {' '}Temps d'un ticket : client avec une facture récurrente = à la minute ; sans facture récurrente = par bloc (minimum un bloc), les minutes de tolérance après un bloc facturées à la minute.
         </p>
         <div style={{ display: 'flex', gap: 16, alignItems: 'flex-end', flexWrap: 'wrap' }}>
           <div className="form-group" style={{ marginBottom: 0 }}>
@@ -60,10 +63,19 @@ export default function CompanySettingsPanel({ only = null }) {
               onChange={e => setSettings(p => ({ ...p, hourly_rate: e.target.value }))}
               style={{ width: 120 }} />
           </div>
+          {/* TASK-006.80 : client sans facture récurrente = bloc + tolérance ; client récurrent = à la minute */}
           <div className="form-group" style={{ marginBottom: 0 }}>
-            <label>Arrondi temps (min)</label>
-            <input type="number" value={settings.labour_round_minutes}
+            <label title="Clients sans facture récurrente : le temps d'un ticket est facturé par bloc (minimum un bloc). Clients avec une facture récurrente : à la minute.">Bloc de facturation (min)</label>
+            <input type="number" min="1" value={settings.labour_round_minutes}
               onChange={e => setSettings(p => ({ ...p, labour_round_minutes: e.target.value }))}
+              style={{ width: 80 }} />
+          </div>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label title="Après chaque bloc complet, ces premières minutes sont facturées à la minute avant de passer au bloc suivant (bloc 30, tolérance 5 : 35 min = 35 min, 36 min = 60 min)">
+              <input type="checkbox" checked={!!settings.labour_tolerance_enabled} style={{ width: 'auto', marginRight: 6, verticalAlign: 'middle' }}
+                onChange={e => setSettings(p => ({ ...p, labour_tolerance_enabled: e.target.checked }))} />Tolérance (min)</label>
+            <input type="number" min="0" value={settings.labour_tolerance_minutes} disabled={!settings.labour_tolerance_enabled}
+              onChange={e => setSettings(p => ({ ...p, labour_tolerance_minutes: e.target.value }))}
               style={{ width: 80 }} />
           </div>
           {/* TASK-042 : annee imposable du graphique Banque */}
@@ -234,6 +246,14 @@ function BusinessSection() {
         {field('tvq', 'N° de TVQ', { placeholder: '1234567890 TQ0001' })}
         {field('phone', 'Téléphone')}
         {field('email', 'Courriel', { type: 'email' })}
+      </div>
+      <h4 style={{ fontSize: 13, fontWeight: 700, margin: '18px 0 4px', color: 'var(--c-text)' }}>Compte bancaire</h4>
+      <p style={{ fontSize: 12, color: 'var(--c-muted)', margin: '0 0 10px' }}>Imprimé sous les totaux des factures et des devis (« Paiement » : Virement, puis Virement Interac). Une ligne vide n'est pas imprimée.</p>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
+        {field('bank_transit', 'Transit', { placeholder: '00000' })}
+        {field('bank_institution', 'Institution', { placeholder: '000' })}
+        {field('bank_account', 'Compte', { placeholder: '0000000' })}
+        <div style={{ gridColumn: '1 / -1' }}>{field('bank_interac', 'Virement Interac : adresse du dépôt automatique', { type: 'email', placeholder: 'paiement@exemple.com' })}</div>
       </div>
       <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginTop: 16 }}>
         <button className="btn-primary" onClick={save} disabled={!changed}>Enregistrer</button>

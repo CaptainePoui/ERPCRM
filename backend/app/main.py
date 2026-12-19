@@ -91,6 +91,22 @@ app = FastAPI(
     dependencies=[Depends(privileges.guard)],
 )
 
+
+# TASK-003.10 : courriel mal formé = 400 avec une phrase simple (l'écran l'affiche en fenêtre) ; le reste = 422 habituel
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import JSONResponse
+from app.core import email_format
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request, exc):
+    for e in exc.errors():
+        msg = str(e.get("msg", ""))
+        if email_format.PREFIX in msg:
+            return JSONResponse(status_code=400, content={"detail": msg[msg.index(email_format.PREFIX):]})
+    return await request_validation_exception_handler(request, exc)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3010", f"http://{settings.ERPCRM_HOST}:3010"],

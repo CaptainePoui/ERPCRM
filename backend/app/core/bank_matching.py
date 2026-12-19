@@ -41,6 +41,24 @@ def payee_key(s: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
 
 
+# TASK-042.28 (Philippe 2026-12-16 : « on avait réglé le problème du nom coupé, rajoute ça comme règle au cas où ça
+# arrive encore ») : l'ancien relevé coupait le payeur à 20 caractères ; une règle apprise alors (« halte des 103 iles 2 »)
+# ne reconnaissait plus le nom au long (« la halte des 103 iles 2016 inc », relevé ou avis Interac). Une règle reconnaît
+# aussi un nom qui la CONTIENT, si elle a au moins 12 caractères et qu'elle est la seule à correspondre.
+RULE_MIN_CONTAINED = 12
+
+
+def rule_key_for(key: str, keys) -> str | None:
+    """La clé de règle qui reconnaît ce payeur : la même, sinon l'unique règle (12 caractères et plus) contenue dedans."""
+    if not key:
+        return None
+    if key in keys:
+        return key
+    padded = f" {key} "
+    found = [k for k in keys if len(k) >= RULE_MIN_CONTAINED and f" {k}" in padded]
+    return found[0] if len(found) == 1 else None
+
+
 def _tokens(s: str | None) -> set[str]:
     return {t for t in payee_key(s).split() if len(t) > 1 and t not in _STOP}
 
@@ -428,7 +446,7 @@ async def apply_rules(db: AsyncSession, account_id=None, only_key: str | None = 
     n = 0
     rest = []
     for tx in (await db.execute(q)).scalars().all():
-        cid = by_key.get(payee_key(tx.payee))
+        cid = by_key.get(rule_key_for(payee_key(tx.payee), by_key))
         if cid:
             tx.company_id, tx.company_source = cid, "rule"
             n += 1

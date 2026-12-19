@@ -10,7 +10,7 @@ from datetime import timedelta
 
 from sqlalchemy import func, or_, select, text, update
 
-from app.core import mail_junk, mail_match, mail_rules, mail_store, zeko, zeko_mail
+from app.core import mail_junk, mail_match, mail_rules, mail_store, ticket_mail_link, zeko, zeko_mail
 from app.core.database import AsyncSessionLocal, engine
 
 log = logging.getLogger("mail_sync")
@@ -103,6 +103,15 @@ async def _sync_box(mb_id) -> int:
                 if msg.junk_at:                                  # une règle l'a mis dans « À jeter » : rien d'autre
                     n += 1
                     continue
+                # TASK-006.82 : réponse au billet d'un autre système lié à un ticket (« [## 12420 ##] ») -> dans le ticket
+                try:
+                    async with db.begin_nested():
+                        t = await ticket_mail_link.linked_ticket(db, msg) \
+                            if mail_match.domain_of(msg.from_email) not in own else None    # jamais nos propres courriels
+                        if t:
+                            await ticket_mail_link.enter(db, msg, t, auto=True)
+                except Exception as exc:
+                    log.warning("Courriel %s pas entré dans son ticket : %s", uid, exc)
                 # TASK-006.22 (Philippe : « pourquoi il ne passe pas par Zéko ? ») : ni règle ni adresse connue -> Zéko le lit
                 # (comme TASK-047.5, qui n'avait tourné qu'une fois sur les anciens) ; jamais nos propres adresses
                 if not (msg.company_id or msg.contact_id) and zeko_on and _recent(msg) \

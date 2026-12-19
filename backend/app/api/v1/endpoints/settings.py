@@ -13,6 +13,10 @@ router = APIRouter()
 DEFAULTS = {
     "hourly_rate": "145.00",
     "labour_round_minutes": "15",
+    # TASK-006.80 : client SANS facture récurrente = bloc labour_round_minutes ; tolérance : les N premières minutes
+    # après un bloc complet sont facturées à la minute avant de passer au bloc suivant. Client récurrent = à la minute.
+    "labour_tolerance_enabled": "true",
+    "labour_tolerance_minutes": "5",
     "commission_rate": "10.0",
     "default_vendor_contact_id": "",
     # Rappels de chrono de ticket actif (TASK-006.5, 2026-10-17 ; remplace le seuil de confirmation TASK-015.12) :
@@ -24,6 +28,16 @@ DEFAULTS = {
     "ticket_reminder_visual": "true",     # notification du navigateur (en plus du message dans l'ecran)
     # TASK-006.44 : minutes de support incluses chaque mois par service coche « donne des minutes » au catalogue
     "support_minutes_per_service": "5",
+    # TASK-006.72 : une réponse courriel à un ticket fermé depuis plus de N jours (ou facturé) ouvre un nouveau ticket
+    # « Suite du Ticket-… » au lieu de rouvrir l'ancien (Philippe, 2026-12-16 : 30 jours)
+    "ticket_reopen_days": "30",
+    # TASK-006.74 : ticket « En attente d'une réponse » sans réponse depuis N jours -> cloche du technicien (0 = aucune)
+    "ticket_wait_reminder_days": "7",
+    # TASK-006.73 : section « Tâches liées » dans les tickets (un ticket qui a déjà des tâches les montre toujours)
+    "ticket_tasks_enabled": "false",
+    # TASK-006.76 : après N minutes sans souris ni clavier, le ticket demande s'il faut mettre la pause à ce moment-là
+    # (le chrono continue en attendant ; 0 = ne jamais demander)
+    "ticket_idle_minutes": "2",
     # Conditions de paiement des factures (jours apres la date de facture), Administration -> Configuration generale
     # (Philippe, 2026-10-16 : « pour tout le monde c'est 30 jours net »)
     "payment_terms_days": "30",
@@ -92,6 +106,14 @@ async def get_setting(db: AsyncSession, key: str) -> str:
     return s.value if s else DEFAULTS.get(key, "")
 
 
+async def ticket_reopen_days(db: AsyncSession) -> int:
+    """TASK-006.72 : au-delà de N jours après sa fermeture, une réponse courriel ouvre un nouveau ticket (0 = toujours)."""
+    try:
+        return max(0, int(await get_setting(db, "ticket_reopen_days")))
+    except ValueError:
+        return 30
+
+
 async def devis_valid_days(db: AsyncSession) -> int:
     """Validite des devis : « Valide jusqu'au » = date du devis + N jours (30 par defaut) -- TASK-005.37."""
     try:
@@ -132,6 +154,8 @@ class SettingsOut(BaseModel):
     devis_valid_days: int = 30
     hourly_rate: float
     labour_round_minutes: int
+    labour_tolerance_enabled: bool = True
+    labour_tolerance_minutes: int = 5
     commission_rate: float
     default_vendor_contact_id: str
     ticket_reminder_minutes: int
@@ -139,6 +163,10 @@ class SettingsOut(BaseModel):
     ticket_reminder_volume: int
     ticket_reminder_visual: bool
     support_minutes_per_service: int = 5
+    ticket_reopen_days: int = 30
+    ticket_wait_reminder_days: int = 7
+    ticket_tasks_enabled: bool = False
+    ticket_idle_minutes: int = 2
     fiscal_year_start_month: int
     tax_lock_date: str
     tax_portal_url: str = ""
@@ -176,7 +204,9 @@ class SettingsIn(BaseModel):
     payment_terms_days: int | None = Field(default=None, ge=0, le=365)
     devis_valid_days: int | None = Field(default=None, ge=1, le=365)
     hourly_rate: float | None = None
-    labour_round_minutes: int | None = None
+    labour_round_minutes: int | None = Field(default=None, ge=1, le=480)
+    labour_tolerance_enabled: bool | None = None
+    labour_tolerance_minutes: int | None = Field(default=None, ge=0, le=120)
     commission_rate: float | None = None
     default_vendor_contact_id: str | None = None
     ticket_reminder_minutes: int | None = Field(default=None, ge=0, le=1440)
@@ -184,6 +214,10 @@ class SettingsIn(BaseModel):
     ticket_reminder_volume: int | None = Field(default=None, ge=0, le=100)
     ticket_reminder_visual: bool | None = None
     support_minutes_per_service: int | None = Field(default=None, ge=0, le=600)
+    ticket_reopen_days: int | None = Field(default=None, ge=0, le=3650)
+    ticket_wait_reminder_days: int | None = Field(default=None, ge=0, le=365)
+    ticket_tasks_enabled: bool | None = None
+    ticket_idle_minutes: int | None = Field(default=None, ge=0, le=240)
     fiscal_year_start_month: int | None = Field(default=None, ge=1, le=12)
     tax_lock_date: str | None = Field(default=None, pattern=r"^(\d{4}-\d{2}-\d{2})?$")
     tax_portal_url: str | None = Field(default=None, pattern=r"^(https://\S+)?$")
@@ -243,6 +277,8 @@ async def get_settings(db: AsyncSession = Depends(get_db), _: User = Depends(get
         devis_valid_days=await devis_valid_days(db),
         hourly_rate=float(await get_setting(db, "hourly_rate")),
         labour_round_minutes=int(await get_setting(db, "labour_round_minutes")),
+        labour_tolerance_enabled=(await get_setting(db, "labour_tolerance_enabled")) == "true",
+        labour_tolerance_minutes=int(await get_setting(db, "labour_tolerance_minutes")),
         commission_rate=float(await get_setting(db, "commission_rate")),
         default_vendor_contact_id=await get_setting(db, "default_vendor_contact_id"),
         ticket_reminder_minutes=int(await get_setting(db, "ticket_reminder_minutes")),
@@ -250,6 +286,10 @@ async def get_settings(db: AsyncSession = Depends(get_db), _: User = Depends(get
         ticket_reminder_volume=int(await get_setting(db, "ticket_reminder_volume")),
         ticket_reminder_visual=(await get_setting(db, "ticket_reminder_visual")) == "true",
         support_minutes_per_service=int(await get_setting(db, "support_minutes_per_service") or 0),
+        ticket_reopen_days=await ticket_reopen_days(db),
+        ticket_wait_reminder_days=int(await get_setting(db, "ticket_wait_reminder_days") or 0),
+        ticket_tasks_enabled=(await get_setting(db, "ticket_tasks_enabled")) == "true",
+        ticket_idle_minutes=int(await get_setting(db, "ticket_idle_minutes") or 0),
         fiscal_year_start_month=int(await get_setting(db, "fiscal_year_start_month")),
         tax_lock_date=await get_setting(db, "tax_lock_date"),
         tax_portal_url=await get_setting(db, "tax_portal_url"),
@@ -285,6 +325,10 @@ async def update_settings(payload: SettingsIn, db: AsyncSession = Depends(get_db
         await set_setting(db, "devis_valid_days", str(payload.devis_valid_days))
     if payload.labour_round_minutes is not None:
         await set_setting(db, "labour_round_minutes", str(payload.labour_round_minutes))
+    if payload.labour_tolerance_enabled is not None:
+        await set_setting(db, "labour_tolerance_enabled", "true" if payload.labour_tolerance_enabled else "false")
+    if payload.labour_tolerance_minutes is not None:
+        await set_setting(db, "labour_tolerance_minutes", str(payload.labour_tolerance_minutes))
     if payload.commission_rate is not None:
         await set_setting(db, "commission_rate", str(payload.commission_rate))
     if payload.default_vendor_contact_id is not None:
@@ -299,6 +343,14 @@ async def update_settings(payload: SettingsIn, db: AsyncSession = Depends(get_db
         await set_setting(db, "ticket_reminder_visual", "true" if payload.ticket_reminder_visual else "false")
     if payload.support_minutes_per_service is not None:
         await set_setting(db, "support_minutes_per_service", str(payload.support_minutes_per_service))
+    if payload.ticket_reopen_days is not None:
+        await set_setting(db, "ticket_reopen_days", str(payload.ticket_reopen_days))
+    if payload.ticket_wait_reminder_days is not None:
+        await set_setting(db, "ticket_wait_reminder_days", str(payload.ticket_wait_reminder_days))
+    if payload.ticket_idle_minutes is not None:
+        await set_setting(db, "ticket_idle_minutes", str(payload.ticket_idle_minutes))
+    if payload.ticket_tasks_enabled is not None:
+        await set_setting(db, "ticket_tasks_enabled", "true" if payload.ticket_tasks_enabled else "false")
     if payload.zeko_enabled is not None:
         await set_setting(db, "zeko_enabled", "true" if payload.zeko_enabled else "false")
     for k in ("zeko_url", "zeko_model_tasks", "zeko_model_chat", "zeko_model_vision", "zeko_url_backup", "zeko_model_tasks_backup", "zeko_model_chat_backup"):
@@ -408,6 +460,14 @@ class BusinessInfo(BaseModel):
     tvq: str = Field(default="", max_length=40)
     phone: str = Field(default="", max_length=40)
     email: str = Field(default="", max_length=200)
+    # TASK-005.42 : compte bancaire imprimé sur les factures et les devis (paiement par virement / dépôt)
+    bank_transit: str = Field(default="", max_length=20)
+    bank_institution: str = Field(default="", max_length=20)
+    bank_account: str = Field(default="", max_length=40)
+    bank_interac: str = Field(default="", max_length=200)     # adresse du dépôt automatique Interac
+
+
+_BANK_KEYS = ("bank_transit", "bank_institution", "bank_account", "bank_interac")
 
 
 async def _business(db: AsyncSession) -> BusinessInfo:
@@ -417,7 +477,8 @@ async def _business(db: AsyncSession) -> BusinessInfo:
         return BusinessInfo()
     a = await ow.billing_address(db, co.id)
     em = await ow.primary_email(db, co.id)
-    return BusinessInfo(company_id=str(co.id), name=co.name, street=a.street_1 if a else "", unit=(a.street_2 or "") if a else "",
+    bank = {k: (await get_setting(db, f"pdf_{k}")) or "" for k in _BANK_KEYS}
+    return BusinessInfo(**bank, company_id=str(co.id), name=co.name, street=a.street_1 if a else "", unit=(a.street_2 or "") if a else "",
                         city=a.city if a else "", province=a.province if a else "QC", postal_code=a.postal_code if a else "",
                         tps=co.tps_number or "", tvq=co.tvq_number or "", phone=co.office_phone or "", email=em.value if em else "")
 
@@ -440,6 +501,8 @@ async def update_business(payload: BusinessInfo, db: AsyncSession = Depends(get_
     co.name = payload.name.strip()
     co.tps_number, co.tvq_number = payload.tps.strip() or None, payload.tvq.strip() or None
     co.office_phone = payload.phone.strip() or None
+    for k in _BANK_KEYS:
+        await set_setting(db, f"pdf_{k}", getattr(payload, k).strip())
     if payload.street.strip():
         a = await ow.billing_address(db, co.id)
         if not a or a.address_type != AddressType.billing:

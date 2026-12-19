@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Fenêtre principale locale seulement. Les fenêtres du portail (contenu distant) n'ont aucun accès à l'application.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

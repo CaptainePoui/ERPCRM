@@ -44,7 +44,8 @@ function InlineField({ label, value, onSave, type = 'text', multiline, call }) {
 
   async function confirm() {
     setSaving(true)
-    try { await onSave(val) } finally { setSaving(false); setActive(false) }
+    // TASK-003.10 : refusé (ex. courriel invalide, fenêtre déjà affichée) -> la saisie reste ouverte pour la corriger
+    try { await onSave(val); setActive(false) } catch { /* reste en modification */ } finally { setSaving(false) }
   }
 
   return (
@@ -112,6 +113,68 @@ function ContactFunctionsEditor({ companyId, contactId, current, onSaved }) {
       ))}
       <button className="ifield-ok" onClick={save} disabled={saving}>✓</button>
       <button className="ifield-x" onClick={() => setEditing(false)}>✕</button>
+    </div>
+  )
+}
+
+// TASK-003.9 : compagnie(s) du contact, chacune avec « Changer » (le lien passe à l'autre compagnie ; tickets,
+// factures et courriels restent à l'ancienne)
+function ContactCompaniesField({ contact, onChanged }) {
+  const navigate = useNavigate()
+  const [editing, setEditing] = useState(null)      // company_id du lien en cours de changement, 'new' = ajout (« + »)
+  const [companies, setCompanies] = useState(null)
+  const [choice, setChoice] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const links = contact.companies || []
+
+  function start(companyId) {
+    setEditing(companyId); setChoice(null)
+    if (!companies) api.get('/v1/companies').then(r => setCompanies(r.data))
+  }
+  async function confirm(from) {
+    if (!choice) return
+    setSaving(true)
+    try {
+      if (from) {
+        const r = await api.put(`/v1/contacts/${contact.id}/change-company`, { from_company_id: from.company_id, to_company_id: choice.id })
+        setEditing(null); onChanged(r.data)
+      } else {                                         // « + » : une compagnie de plus, les autres restent
+        await api.post(`/v1/companies/${choice.id}/contacts`, { contact_id: contact.id })
+        const r = await api.get(`/v1/contacts/${contact.id}`)
+        setEditing(null); onChanged(r.data)
+      }
+    } catch (e) {
+      showAlert(e.response?.data?.detail || (from ? 'Le changement de compagnie a échoué.' : "L'ajout de la compagnie a échoué."))
+    } finally { setSaving(false) }
+  }
+
+  const picker = (key, from) => (
+    <div key={key} style={{ display: 'flex', alignItems: 'flex-end', gap: 6 }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <Autocomplete items={(companies || []).filter(x => !links.some(l => l.company_id === x.id)).map(x => ({ id: x.id, label: x.name }))}
+          value={choice} onSelect={setChoice} placeholder={companies ? (from ? 'Nouvelle compagnie…' : 'Compagnie à ajouter…') : 'Chargement…'} autoFocus openOnFocus />
+      </div>
+      <button className="ifield-ok" onClick={() => confirm(from)} disabled={!choice || saving} title="Confirmer">✓</button>
+      <button className="ifield-x" onClick={() => setEditing(null)} title="Annuler">✕</button>
+    </div>
+  )
+
+  return (
+    <div className="ifield">
+      <div className="ifield-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        {links.length > 1 ? 'Compagnies' : 'Compagnie'}
+        {editing !== 'new' && <button onClick={() => start('new')} title="Ajouter une autre compagnie à ce contact"
+          style={{ border: '1px solid var(--c-border-strong)', background: 'none', color: 'var(--brand)', borderRadius: 10,
+            width: 18, height: 18, lineHeight: '14px', padding: 0, fontSize: 13, cursor: 'pointer' }}>+</button>}
+      </div>
+      {!links.length && editing !== 'new' && <div className="ifield-value" style={{ color: 'var(--c-muted)', fontSize: 14 }}>Aucune</div>}
+      {links.map(co => editing === co.company_id ? picker(co.company_id, co) : (
+        <div key={co.company_id} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <a style={{ cursor: 'pointer', fontSize: 15 }} onClick={() => navigate(`/companies/${co.company_id}?tab=contacts`)}>{co.company_name}</a>
+          <button className="btn-secondary" style={{ fontSize: 12, padding: '2px 10px' }} onClick={() => start(co.company_id)}>Changer</button>
+        </div>
+      ))}
+      {editing === 'new' && picker('new', null)}
     </div>
   )
 }
@@ -1411,6 +1474,7 @@ export default function ContactDetail({ isNew }) {
             <div className="ifields-grid">
               <InlineField label="Prénom" value={c.first_name} onSave={v => saveField('first_name', v)} />
               <InlineField label="Nom" value={c.last_name} onSave={v => saveField('last_name', v)} />
+              <ContactCompaniesField contact={c} onChanged={data => { setContact(data); loadTabs() }} />
               {(c.office_phone_options || []).length > 1 ? (
                 <div className="ifield">
                   <div className="ifield-label">Téléphone bureau</div>

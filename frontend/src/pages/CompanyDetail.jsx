@@ -53,7 +53,8 @@ function InlineField({ label, value, display, onSave, type = 'text', options, mu
 
   async function confirm() {
     setSaving(true)
-    try { await onSave(val === '' ? null : val) } finally { setSaving(false); setActive(false) }
+    // TASK-003.10 : refusé (ex. courriel invalide, fenêtre déjà affichée) -> la saisie reste ouverte pour la corriger
+    try { await onSave(val === '' ? null : val); setActive(false) } catch { /* reste en modification */ } finally { setSaving(false) }
   }
   function cancel() { setVal(value ?? ''); setActive(false) }
 
@@ -396,6 +397,7 @@ function payState(t) {
   if (t.status === 'annulee') return { label: 'Annulée', color: '#9CA3AF' }
   if (t.kind === 'credit') return t.remaining > 0.005 ? { label: 'Avoir ouvert', color: '#D97706' } : { label: 'Avoir appliqué', color: '#059669' }
   if (t.remaining <= 0.005) return { label: t.credited >= t.total - 0.005 ? 'Créditée' : 'Payée', color: '#059669' }
+  if (t.troc) return { label: 'Troc', color: '#A855F7' }          // TASK-005.41 : dette en troc, jamais en retard
   if (t.overdue) return { label: t.paid > 0 ? 'En retard (partielle)' : 'En retard', color: '#DC2626' }
   if (t.paid > 0) return { label: 'Partiellement payée', color: '#D97706' }
   return { label: 'Non payée', color: 'var(--brand)' }
@@ -998,8 +1000,9 @@ function AddressesSection({ entityId, company, onRefresh }) {
             <option value="mailing">Courrier</option>
             <option value="911">911</option>
           </select>
-          <input placeholder="Adresse ligne 1 *" value={form.street_1} onChange={e => setForm(p => ({ ...p, street_1: e.target.value }))} />
-          <input placeholder="Adresse ligne 2" value={form.street_2} onChange={e => setForm(p => ({ ...p, street_2: e.target.value }))} />
+          <input placeholder="Numéro et rue *" value={form.street_1} onChange={e => setForm(p => ({ ...p, street_1: e.target.value }))} />
+          {/* à part : jamais envoyé à la carte de l'app (la recherche ne trouve plus rien avec), montré sur l'écran de navigation (TASK-064.6) */}
+          <input placeholder="Suite / bureau / local" value={form.street_2} onChange={e => setForm(p => ({ ...p, street_2: e.target.value }))} />
           <div style={{ display: 'flex', gap: 8 }}>
             <input placeholder="Ville *" value={form.city} onChange={e => setForm(p => ({ ...p, city: e.target.value }))} style={{ flex: 2 }} />
             <input placeholder="Province" value={form.province} onChange={e => setForm(p => ({ ...p, province: e.target.value }))} style={{ flex: 1 }} />

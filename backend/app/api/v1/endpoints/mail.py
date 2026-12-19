@@ -5,6 +5,7 @@ Qui voit quoi : les boites partagees (service@, facturation@, portabilite@) -> t
 (philippe@) -> son proprietaire, le patron (mbx.sees_all), et l'equipe pour les courriels qu'il a partages.
 """
 import asyncio
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -147,8 +148,8 @@ async def folders(db: AsyncSession = Depends(get_db), user: User = Depends(get_c
     boxes = (await db.execute(select(Mailbox).where(Mailbox.kind.in_(("shared", "personal"))).order_by(Mailbox.kind.desc(), Mailbox.email))).scalars().all()
     out = []
     for b in boxes:
-        if "tickets" in (b.functions or []):
-            continue
+        # TASK-047.30 (Philippe 2026-12-16) : support@ (boîte des tickets) aussi -- ses courriels sont gardés par le
+        # programme des tickets (imap_poller.keep_mail), pas par la copie de Courriels
         if b.kind == "personal" and not mbx.sees_all(user) and b.owner_user_id != user.id and b.id not in counts:
             continue
         n, u = counts.get(b.id, (0, 0))
@@ -718,13 +719,37 @@ def _signature_lines(body: str | None) -> list[str]:
     return [l for l in lines if l][-15:]
 
 
+_CLOSINGS = re.compile(r"(?i)^(merci|thanks|thank you|cordialement|salutations|bonne (journ[ée]e|fin de semaine|soir[ée]e)|"
+                       r"au plaisir|bien [àa] vous|regards|best|kind regards|sinc[èe]rement|amicalement|a\+|à bient[ôo]t)\b")
+
+
+def _signature_block(m) -> list[str]:
+    """TASK-006.68 (Philippe 2026-12-15) : SEULEMENT la signature de l'expéditeur, jamais le texte du message (un numéro
+    cité dans le message, « Mathieu Lagacé : 450-271-6924 », n'est pas celui de l'expéditeur). La signature commence à la
+    dernière ligne avec son nom (prénom ou nom de famille), sinon après la dernière formule de fin (« Merci », « Cordialement »…).
+    Ni l'un ni l'autre : rien (le technicien écrit le numéro lui-même)."""
+    from app.core.duplicates import norm
+    lines = _signature_lines(m.body_text)
+    first, last = mail_match._split_name(m.from_name, (m.from_email or "").lower())
+    names = [n for n in (norm(first), norm(last)) if len(n) >= 3]
+    start = None
+    for i, l in enumerate(lines):
+        if names and any(n in norm(l) for n in names) and len(l.split()) <= 6:
+            start = i
+    if start is None:
+        for i, l in enumerate(lines):
+            if _CLOSINGS.match(l):
+                start = i + 1
+    return [] if start is None else lines[start:]
+
+
 def _read_signature(m) -> dict:
     """Téléphone, poste, cellulaire et fonction lus dans la signature PAR LE PROGRAMME (recopiés tels qu'écrits, jamais
     devinés) — pour pré-remplir « Ajouter ce contact »."""
     import re
-    rx = re.compile(r"(\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})(?:\s*\(?\s*(?:poste|post\.?|ext\.?|x)\s*[.:#]?\s*(\d{1,6})\)?)?", re.I)
+    rx = re.compile(r"(\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})(?:[\s—–,-]*\(?\s*(?:poste|post\.?|ext\.?|x)\s*[.:#]?\s*(\d{1,6})\)?)?", re.I)
     out = {}
-    for ln in _signature_lines(m.body_text):
+    for ln in _signature_block(m):
         for g in rx.finditer(ln):
             num = f"{g.group(2)}-{g.group(3)}-{g.group(4)}"
             low = ln.lower()
@@ -739,6 +764,10 @@ def _read_signature(m) -> dict:
     return out
 
 
+# Deuxieme niveau d'un domaine (province, « com » de .com.au…) : le nom de la compagnie est la partie d'avant
+_SECOND_LEVEL = {"qc", "on", "bc", "ab", "mb", "sk", "ns", "nb", "nl", "pe", "yt", "nt", "nu", "gc", "gouv", "co", "com", "org", "net", "ac", "gov"}
+
+
 def _company_name_guess(m, addr: str) -> str:
     """TASK-047.23 : nom proposé pour « Créer la compagnie », PAR LE PROGRAMME (recopié tel qu'écrit, jamais deviné) :
     1) ligne de la signature avec une forme légale (inc., ltée, enr.…) ; 2) ligne courte de la signature qui contient le
@@ -746,7 +775,11 @@ def _company_name_guess(m, addr: str) -> str:
     Philippe le corrige dans la fenêtre avant de créer."""
     import re
     dom = addr.rsplit("@", 1)[-1] if "@" in addr else ""
-    label = "" if dom in mail_match.PUBLIC_DOMAINS else dom.split(".")[-2] if dom.count(".") >= 1 else ""
+    # TASK-006.68 : @culturelanaudiere.qc.ca -> « culturelanaudiere » (avant : « qc », trop court, rien proposé)
+    parts = [] if dom in mail_match.PUBLIC_DOMAINS else dom.split(".")[:-1]
+    while len(parts) > 1 and parts[-1] in _SECOND_LEVEL:
+        parts.pop()
+    label = parts[-1] if parts else ""
     # pied de page légal (« Copyright © 2026 Grandstream Networks, Inc. All rights reserved. ») : on garde le nom seulement
     junk = re.compile(r"(?i)copyright|©|\(c\)|\b(19|20)\d{2}\b|(all rights reserved|tous droits r[ée]serv[ée]s)\.?")
     lines = [junk.sub(" ", l) for l in _signature_lines(m.body_text)
@@ -760,7 +793,7 @@ def _company_name_guess(m, addr: str) -> str:
             return l
     if label and len(label) >= 3:
         for l in lines:
-            if label.replace("-", " ") in mail_match._norm(l) and len(l.split()) <= 6:
+            if label.replace("-", "") in mail_match._norm(l).replace(" ", "") and len(l.split()) <= 6:
                 return l
         return " ".join(w.capitalize() for w in re.split(r"[-_]+", label))
     return ""
@@ -901,6 +934,50 @@ async def link(mid: uuid.UUID, p: LinkIn, db: AsyncSession = Depends(get_db), us
         m.company_id, m.contact_id, m.classified_by = src.company_id, src.contact_id, "manual"
     await db.commit()
     return {"ticket_id": str(m.ticket_id) if m.ticket_id else None, "task_id": str(m.task_id) if m.task_id else None}
+
+
+@router.get("/{mid}/ticket-choices")
+async def ticket_choices(mid: uuid.UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """TASK-006.82 : tickets proposés pour « Lier à un ticket » : celui déjà lié au billet nommé dans l'objet, puis ceux
+    de la compagnie du courriel, puis les autres (non facturés), les plus récents d'abord."""
+    from app.core import ticket_mail_link
+    from app.models.ticket import Ticket
+    m = await _get(db, mid, user)
+    rows = (await db.execute(select(Ticket, Company.name).outerjoin(Company, Company.id == Ticket.company_id)
+                             .where(Ticket.status != "facture").order_by(Ticket.created_at.desc()).limit(800))).all()
+    hint = await ticket_mail_link.linked_ticket(db, m)
+    first = lambda t: 0 if hint and t.id == hint.id else 1 if m.company_id and t.company_id == m.company_id else 2
+    out = sorted(rows, key=lambda r: first(r[0]))
+    return [{"id": str(t.id), "label": f"{t.number} — {t.title or ''}".strip(" —"), "sub": name or '',
+             "search": [name or '', t.number or ''], "suggested": first(t) == 0} for t, name in out]
+
+
+class ToTicketIn(BaseModel):
+    ticket_id: uuid.UUID
+
+
+@router.post("/{mid}/to-ticket")
+async def to_ticket(mid: uuid.UUID, p: ToTicketIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """TASK-006.82 : le courriel entre dans ce ticket existant, à son heure ; le billet d'un autre système nommé dans
+    son objet est lié au ticket, et les autres courriels de ce fil déjà reçus y entrent aussi."""
+    from app.core import ticket_mail_link
+    from app.models.ticket import Ticket
+    m = await _get(db, mid, user)
+    t = await db.get(Ticket, p.ticket_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="Ticket introuvable")
+    if m.ticket_id and m.ticket_id != t.id:
+        raise HTTPException(status_code=409, detail="Ce courriel est déjà dans un autre ticket.")
+    try:
+        r = await ticket_mail_link.link_ref(db, m, t)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    n = 1 if await ticket_mail_link.enter(db, m, t) else 0
+    if r:
+        n += await ticket_mail_link.pull_thread(db, t, r)
+    await db.commit()
+    return {"ticket_id": str(t.id), "number": t.number, "entered": n, "ref": r.label if r else None,
+            "ref_domain": r.domain if r else None}
 
 
 async def _ensure_scanned(db: AsyncSession, m: MailMessage) -> None:

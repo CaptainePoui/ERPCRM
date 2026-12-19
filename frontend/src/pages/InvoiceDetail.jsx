@@ -273,6 +273,9 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
   // TASK-005.33 (Philippe 2026-11-16) : créditer ou donner ce qui reste à payer, quel que soit l'état de la facture
   // (envoyée, en retard, partiellement payée) -- avoir du solde, émis et appliqué tout de suite ; « Donner » : pas envoyé
   async function creditRemainder(gift) {
+    // TASK-005.41 (Philippe 2026-12-16 : « j'ai crédité cette facture-là qui n'était pas supposée d'être créditée »)
+    if (inv.troc && !await askConfirm(`La facture ${inv.number} est réglée en troc.\n${gift ? 'La donner' : 'La créditer'} quand même ?`,
+      { okLabel: gift ? 'Donner quand même' : 'Créditer quand même' })) return
     const msg = gift
       ? `Donner la facture ${inv.number} ?\nCe qui reste à payer est crédité ; le client ne reçoit pas d'avoir.`
       : `Créditer ce qui reste à payer sur la facture ${inv.number} ?\nUn avoir du solde est créé et appliqué à la facture.`
@@ -310,7 +313,9 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
 
   const isCredit = !!inv.credit_of_id
   const labels = isCredit ? CREDIT_STATUS_LABELS : STATUS_LABELS
-  const s = inv.offered_at ? OFFERED : isSent(inv) ? SENT : creditedLabel(inv) || (labels[inv.status] || STATUS_LABELS.brouillon)
+  // TASK-005.41 : facture ouverte en troc (sa case ou la pastille « troc » de la compagnie) -> « Troc », jamais « En retard »
+  const trocOpen = !isCredit && inv.troc && ['envoyee', 'en_retard', 'partiellement_payee'].includes(inv.status)
+  const s = trocOpen ? { label: 'Troc', color: '#A855F7' } : inv.offered_at ? OFFERED : isSent(inv) ? SENT : creditedLabel(inv) || (labels[inv.status] || STATUS_LABELS.brouillon)
   const transitions = (isCredit && inv.credit_of_id && inv.status === 'brouillon') ? [] : (isCredit ? CREDIT_TRANSITIONS : STATUS_TRANSITIONS)[inv.status] || []
   const canOffer = !isCredit && inv.status === 'brouillon'
   const editable = inv.status === 'brouillon'
@@ -445,7 +450,7 @@ export default function InvoiceDetail({ invoiceId, embedded = false, onBack, onO
             <span>Date d'échéance</span>
             {editable
               ? <input type="date" value={inv.due_date} onChange={e => saveField('due_date', e.target.value)} className="inv-date-input" />
-              : <strong className={inv.status === 'en_retard' ? 'overdue' : ''}>{new Date(inv.due_date + 'T00:00:00').toLocaleDateString('fr-CA')}</strong>}
+              : <strong className={inv.status === 'en_retard' && !trocOpen ? 'overdue' : ''}>{new Date(inv.due_date + 'T00:00:00').toLocaleDateString('fr-CA')}</strong>}
           </div>
           {inv.is_recurring && (
             <div className="inv-info-row">

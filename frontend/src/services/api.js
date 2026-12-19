@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { showAlert } from '../components/Dialog'
 
 const api = axios.create({ baseURL: '/api' })
 
@@ -47,6 +48,10 @@ api.interceptors.response.use(
     // ticket xxxx ou à RDV date ou autre ») : la raison donnée par le serveur s'affiche toujours, partout
     else if ((err.config?.method || '') === 'delete' && [400, 409, 422].includes(err.response?.status) && typeof detail === 'string') {
       window.dispatchEvent(new CustomEvent('erpcrm-refus', { detail: `Suppression refusée : ${detail}` }))
+    }
+    // TASK-003.10 : courriel mal formé refusé par le serveur -> petite fenêtre, partout où un courriel s'enregistre
+    if (err.response?.status === 400 && typeof detail === 'string' && detail.startsWith('Impossible : courriel invalide')) {
+      showAlert(detail)
     }
     return Promise.reject(err)
   }

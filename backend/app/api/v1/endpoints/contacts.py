@@ -1053,6 +1053,47 @@ async def set_office_phone_link(contact_id: uuid.UUID, payload: OfficePhoneLink,
     return _build_contact_out(result.scalar_one())
 
 
+class ChangeCompanyIn(BaseModel):
+    from_company_id: uuid.UUID
+    to_company_id: uuid.UUID
+
+
+@router.put("/{contact_id}/change-company", response_model=ContactOut)
+async def change_company(contact_id: uuid.UUID, payload: ChangeCompanyIn, db: AsyncSession = Depends(get_db),
+                         current_user: User = Depends(get_current_user)):
+    """TASK-003.9 : le lien du contact passe d'une compagnie à une autre (fonctions et « principal » suivent ; tickets,
+    factures et courriels restent à l'ancienne). Même déplacement que la migration de postes (migration.move_contact)."""
+    from app.api.v1.endpoints.migration import move_contact
+    from app.models.portal import PortalUser
+    contact = (await db.execute(select(Contact).where(Contact.id == contact_id).options(*_load_opts()))).scalar_one_or_none()
+    if not contact:
+        raise HTTPException(status_code=404, detail="Contact introuvable")
+    link = next((cc for cc in contact.contact_companies if cc.company_id == payload.from_company_id), None)
+    if not link:
+        raise HTTPException(status_code=400, detail="Ce contact n'est pas lié à cette compagnie")
+    if payload.to_company_id == payload.from_company_id:
+        raise HTTPException(status_code=400, detail="C'est déjà sa compagnie")
+    src, dst = link.company, await db.get(Company, payload.to_company_id)
+    if not dst:
+        raise HTTPException(status_code=404, detail="Compagnie introuvable")
+    if contact.sipv_sync and _office_link(contact) is link:
+        raise HTTPException(status_code=400, detail=f"Ce contact a un poste SIP chez {src.name} : son poste doit être "
+                                                    "déplacé par Serveur › Migration (le contact suit son poste).")
+    if (await db.execute(select(PortalUser.id).where(PortalUser.contact_id == contact_id, PortalUser.company_id == src.id))).first():
+        raise HTTPException(status_code=400, detail=f"Ce contact a un accès au portail de {src.name} : retire cet accès "
+                                                    "(onglet Portail client) avant de changer sa compagnie.")
+    await move_contact(db, contact, src, dst, current_user,
+                       why_in=f"changé de compagnie, venait de {src.name}", why_out=f"changé de compagnie, maintenant chez {dst.name}")
+    db.add(EntityLog(entity_id=contact_id, user_id=current_user.id, action="field_change", field_name="Compagnie",
+                     old_value=src.name, new_value=dst.name, description=f"Compagnie changée : {src.name} → {dst.name}"))
+    from app.core import portal_perms                      # comme « Lier un contact » (TASK-017.4)
+    await db.flush()
+    await portal_perms.sync_contact(db, contact_id)
+    await db.commit()
+    result = await db.execute(select(Contact).where(Contact.id == contact_id).options(*_load_opts()).execution_options(populate_existing=True))
+    return _build_contact_out(result.scalar_one())
+
+
 @router.get("/{contact_id}/company-statuses")
 async def company_statuses(contact_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
     """Pastilles des compagnies du contact, en lecture seulement (Philippe 2026-11-02 : « on peut mettre l'info des pastilles

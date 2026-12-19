@@ -100,6 +100,7 @@ class MobileTrip(Base):
     dest_label: Mapped[str | None] = mapped_column(Text)
     dest_lat: Mapped[float | None] = mapped_column(Float)
     dest_lon: Mapped[float | None] = mapped_column(Float)
+    dest_unit: Mapped[str | None] = mapped_column(Text)              # suite/bureau/local, montré à la navigation (TASK-064.6)
     motive: Mapped[str | None] = mapped_column(String(20))           # ticket_client | livraison | materiel | autre
     motive_other: Mapped[str | None] = mapped_column(Text)
     note: Mapped[str | None] = mapped_column(Text)

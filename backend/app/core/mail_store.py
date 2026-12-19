@@ -26,14 +26,28 @@ BATCH = 200                  # courriels copies par tour, les plus anciens d'abo
 _INLINE_MAX = 2_000_000      # image integree (cid:) gardee dans le HTML si elle fait moins de 2 Mo
 
 
+# Outlook (et d'autres) annoncent « iso-8859-1 » mais écrivent en Windows-1252 : ’ « » … deviennent des caractères
+# de contrôle invisibles (carrés à l'écran). Comme les navigateurs (norme WHATWG), ces étiquettes se lisent en
+# Windows-1252, qui est identique à iso-8859-1 sauf pour ces caractères (2026-12-18, courriel de B.E.N. PRODUITS D'AUTOS).
+_AS_CP1252 = {"iso-8859-1", "iso8859-1", "latin-1", "latin1", "l1", "iso_8859-1", "cp819", "ibm819", "us-ascii", "ascii"}
+
+
+def decode_bytes(raw: bytes, charset: str | None) -> str:
+    """Texte d'une partie ou d'un en-tête de courriel selon son jeu de caractères annoncé (utf-8 par défaut)."""
+    enc = (charset or "utf-8").strip().lower()
+    if enc in _AS_CP1252:
+        enc = "cp1252"
+    try:
+        return raw.decode(enc, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
 def decode(value) -> str:
     out = []
     for b, enc in email.header.decode_header(str(value or "")):
         if isinstance(b, bytes):
-            try:
-                out.append(b.decode(enc or "utf-8", errors="replace"))
-            except LookupError:
-                out.append(b.decode("utf-8", errors="replace"))
+            out.append(decode_bytes(b, enc))
         else:
             out.append(b)
     return re.sub(r"\s+", " ", "".join(out)).strip()
@@ -45,18 +59,25 @@ def _addresses(msg, header: str) -> str:
 
 
 def _payload_text(part) -> str:
-    raw = part.get_payload(decode=True) or b""
-    try:
-        return raw.decode(part.get_content_charset() or "utf-8", errors="replace")
-    except LookupError:
-        return raw.decode("utf-8", errors="replace")
+    return decode_bytes(part.get_payload(decode=True) or b"", part.get_content_charset())
 
 
 def html_to_text(h: str) -> str:
-    h = re.sub(r"(?is)<(script|style|head).*?</\1>", " ", h)
-    h = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</li>|</h\d>", "\n", h)
-    t = htmlmod.unescape(re.sub(r"<[^>]+>", " ", h))
-    return re.sub(r"\n[ \t]*\n[\s]*", "\n\n", re.sub(r"[ \t\xa0]+", " ", t)).strip()
+    """Texte d'un courriel HTML, comme le navigateur le montre (TASK-047.32) : un retour de ligne DANS le code HTML est
+    une espace (Outlook coupe son code à ~76 caractères) ; seuls <br>, la fin d'un paragraphe, d'un bloc ou d'une ligne
+    de tableau changent de ligne -- le texte collé ailleurs se replace seul."""
+    h = re.sub(r"(?is)<(script|style|head|title)\b.*?</\1>", " ", h)
+    h = re.sub(r"(?s)<!--.*?-->", " ", h)
+    h = re.sub(r"[\r\n\t]+", " ", h)
+    h = re.sub(r"(?i)</?br\b[^>]*>", "\n", h)           # « </br> » aussi (Zoho)
+    # début ou fin d'un bloc (paragraphe, div, ligne de tableau…) : une seule ligne nouvelle, même pour plusieurs à la suite
+    h = re.sub(r"(?i)</?(?:p|div|tr|li|ul|ol|h\d|blockquote|table|tbody|thead|center|section|article|header|footer)\b[^>]*>", "\x00", h)
+    h = re.sub(r"(?i)</t[dh]>", " ", h)
+    t = htmlmod.unescape(re.sub(r"<[^>]+>", "", h))
+    t = re.sub(r"\x00(?:[ \t]*\x00)*", "\n", t)
+    t = re.sub(r"[ \xa0]+", " ", t)
+    t = re.sub(r" *\n *", "\n", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
 
 
 def parse(raw: bytes) -> dict:
@@ -98,7 +119,8 @@ def parse(raw: bytes) -> dict:
         "cc_addrs": _addresses(msg, "Cc") or None,
         "subject": decode(msg.get("Subject"))[:1000] or None,
         "sent_at": sent,
-        "body_text": (plain.strip() or html_to_text(rich))[:200_000] or None,
+        # TASK-047.32 : la version HTML d'abord -- la version texte d'Outlook est coupée à ~76 caractères par ligne
+        "body_text": ((html_to_text(rich) if rich else "") or plain.strip())[:200_000] or None,
         "body_html": rich[:3_000_000] or None,
         "attachments": attachments,
     }

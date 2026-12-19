@@ -22,7 +22,7 @@ from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 from dateutil.relativedelta import relativedelta
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 from app.core import clock
 from app.models.barter import BarterExchange, BarterApplication
@@ -68,6 +68,35 @@ async def credits_for(db, rb) -> list[list]:
 
 
 OPEN_STATUSES = ("envoyee", "en_retard", "partiellement_payee")
+
+# TASK-005.41 (Philippe 2026-12-16 : « cette pastille troc, je puisse l'attribuer à une entreprise… cette entreprise-là je
+# ne la vois jamais en retard, je vais l'avoir dans troc ») : pastille système « troc » sur une compagnie = TOUTES ses
+# factures sont à régler en troc, calculé à chaque lecture (rien n'est copié sur les factures ; la pastille enlevée, elles
+# redeviennent normales). La case « À régler en troc » d'une facture (barter_settlement) reste pour un cas ponctuel.
+TROC = "troc"
+
+
+def troc_companies_q():
+    """Compagnies qui portent la pastille « troc » (id de compagnie = id d'entité)."""
+    from app.models.status import EntityStatus, Status
+    return (select(EntityStatus.entity_id).join(Status, Status.id == EntityStatus.status_id)
+            .where(func.lower(Status.name) == TROC))
+
+
+async def troc_company_ids(db) -> set:
+    return set((await db.execute(troc_companies_q())).scalars().all())
+
+
+def is_troc_clause():
+    """Filtre SQL : facture à régler en troc (elle-même, ou sa compagnie porte la pastille)."""
+    from app.models.invoice import Invoice
+    return or_(Invoice.barter_settlement.is_(True), Invoice.company_id.in_(troc_companies_q()))
+
+
+def is_troc(inv, troc_cos: set) -> bool:
+    if inv.credit_of_id is not None:          # un avoir n'est jamais une dette en troc
+        return False
+    return bool(inv.barter_settlement) or inv.company_id in troc_cos
 
 
 async def pay_open_invoices(db, company_id, only_ids=None) -> int:

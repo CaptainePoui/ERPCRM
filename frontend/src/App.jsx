@@ -46,6 +46,9 @@ import { PurchaseVendors, PurchaseExpenses, PurchaseRecurringExpenses, PurchaseB
 import api, { clearToken } from './services/api'
 import { setPrivileges, can } from './utils/privileges'
 import './App.css'
+import { installPlainCopy } from './utils/plainCopy'
+
+installPlainCopy()     // TASK-047.33 : copie en texte simple depuis les messages du ticket
 
 // Première page permise (TASK-007.4) : Compagnies, sinon la première section que la personne peut voir
 function firstPage() {

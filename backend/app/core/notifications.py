@@ -162,8 +162,10 @@ async def collect(db, user) -> dict:
                                    "path": "/mail?view=verifier"} for m in rows]})
 
     if cfg["invoices"] and privileges.allows(privs, "ventes"):
+        from app.core.barter import is_troc_clause
         q = (select(Invoice, Company.name).join(Company, Company.id == Invoice.company_id, isouter=True)
-             .where(Invoice.status == "en_retard", Invoice.credit_of_id.is_(None), Invoice.bell_ignored_at.is_(None)))
+             .where(Invoice.status == "en_retard", Invoice.credit_of_id.is_(None), Invoice.bell_ignored_at.is_(None),
+                    ~is_troc_clause()))      # TASK-005.41 : une dette en troc n'est jamais en retard
         rows = (await db.execute(q.order_by(Invoice.due_date.desc().nulls_last()))).all()
         if rows:
             out.append({"kind": "invoices", "label": "Factures en retard", "count": len(rows), "path": "/invoices?status=en_retard",
@@ -192,6 +194,28 @@ async def collect(db, user) -> dict:
                         "path": f"/tickets/{rows[0][0].id}" if len(rows) == 1 else "/tickets",
                         "lines": [{"text": f"{ticket_no(t)} · {name or '?'} · {t.title or ''} (à {t.client_reply_at.astimezone(tz):%H:%M})",
                                    "path": f"/tickets/{t.id}"} for t, name in rows[:5]]})
+
+    if privileges.allows(privs, "tickets"):       # TASK-006.74 : en attente d'une réponse, toujours rien après N jours
+        from datetime import timedelta
+        from app.api.v1.endpoints.settings import get_setting
+        try:
+            days = int(await get_setting(db, "ticket_wait_reminder_days") or 0)
+        except ValueError:
+            days = 7
+        if days > 0:
+            limit = clock.now() - timedelta(days=days)
+            rows = (await db.execute(select(Ticket, Company.name).join(Company, Company.id == Ticket.company_id, isouter=True)
+                                     .where(Ticket.status == "en_attente_client", Ticket.waiting_user_id == user.id,
+                                            Ticket.client_reply_at.is_(None), Ticket.waiting_since <= limit)
+                                     .order_by(Ticket.waiting_since))).all()
+            if rows:
+                from app.core.zeko_tools import ticket_no
+                tz = clock.business_tz()
+                out.append({"kind": "ticket_no_reply", "label": f"Sans réponse depuis {days} jours", "count": len(rows),
+                            "path": f"/tickets/{rows[0][0].id}" if len(rows) == 1 else "/tickets?statuts=en_attente_client",
+                            "lines": [{"text": f"{ticket_no(t)} · {name or '?'} · {t.title or ''} (en attente depuis le "
+                                               f"{t.waiting_since.astimezone(tz):%Y-%m-%d})", "path": f"/tickets/{t.id}"}
+                                      for t, name in rows[:5]]})
 
     if cfg["tickets"] and cfg["ticket_statuses"] and privileges.allows(privs, "tickets"):
         from datetime import datetime, timezone

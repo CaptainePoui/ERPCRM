@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import String, Text, Boolean, DateTime, Integer, ForeignKey, UniqueConstraint
+from decimal import Decimal
+from sqlalchemy import String, Text, Boolean, DateTime, Integer, ForeignKey, UniqueConstraint, Numeric
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from app.core.database import Base
@@ -29,6 +30,8 @@ class Ticket(Base):
     # (cloche de ce technicien jusqu'à ce qu'il ouvre le ticket)
     waiting_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     client_reply_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # TASK-006.74 : heure du « En attente d'une réponse » ; sans réponse du client après N jours, la cloche le rappelle
+    waiting_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # TASK-006.25 : bouton cliqué (attente / suivi / ferme) qui attend que Zéko ait écrit le texte du client ; le courriel
     # part et l'état change tout seuls ensuite (Philippe : « je ne veux pas avoir à cliquer plusieurs fois »)
     pending_summary_kind: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True)
@@ -37,6 +40,9 @@ class Ticket(Base):
     # TASK-006.33 : demande du client que Zeko regle (core/zeko_request.py) : {etat, action, valeurs, question, resultat...}
     zeko_request: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     is_billable: Mapped[bool] = mapped_column(Boolean, default=False)
+    # TASK-006.72 : nouveau ticket ouvert par une réponse à un vieux ticket (fermé depuis plus de N jours, ou facturé),
+    # ou séparé à la main d'un ticket ; « Ramener dans le Ticket-… » le refond dans celui-ci
+    follows_ticket_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id", ondelete="SET NULL"), nullable=True, index=True)
     # TASK-006.58 : bouton PR actif -> les nouvelles périodes de chrono sont du temps PR (non facturable)
     pr_mode: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     # Service facture, choisi une fois pour tout le ticket (TASK-006.5, 2026-10-17) -- plus de service par note.
@@ -45,6 +51,8 @@ class Ticket(Base):
     invoiced_seconds: Mapped[int] = mapped_column(Integer, default=0)
     # TASK-006.48 : temps offert déjà montré sur une facture du ticket (un ticket rouvert ne remontre pas l'ancien cadeau)
     invoiced_offered_seconds: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    # TASK-006.61 : temps RP déjà montré (à 0 $) sur une facture du ticket
+    invoiced_pr_seconds: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     # Brouillon du message en cours, garde cote serveur (survit a un rechargement, suit l'appareil).
     draft_message: Mapped[str | None] = mapped_column(Text)
 
@@ -68,6 +76,8 @@ class Ticket(Base):
     messages: Mapped[list["TicketMessage"]] = relationship("TicketMessage", back_populates="ticket", cascade="all, delete-orphan", order_by="TicketMessage.created_at")
     periods: Mapped[list["TicketTimePeriod"]] = relationship("TicketTimePeriod", back_populates="ticket", cascade="all, delete-orphan", order_by="TicketTimePeriod.started_at")
     adjustments: Mapped[list["TicketTimeAdjustment"]] = relationship("TicketTimeAdjustment", back_populates="ticket", cascade="all, delete-orphan", order_by="TicketTimeAdjustment.created_at")
+    extra_lines: Mapped[list["TicketLine"]] = relationship("TicketLine", back_populates="ticket", cascade="all, delete-orphan", order_by="TicketLine.sort_order")
+    external_refs: Mapped[list["TicketExternalRef"]] = relationship("TicketExternalRef", cascade="all, delete-orphan", order_by="TicketExternalRef.created_at")
     # TASK-015.21 : les autres personnes qui suivent le ticket (le contact principal reste contact_id)
     followers: Mapped[list["TicketContact"]] = relationship("TicketContact", back_populates="ticket", cascade="all, delete-orphan", order_by="TicketContact.created_at")
 
@@ -104,6 +114,11 @@ class TicketMessage(Base):
     client_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     client_text_ai: Mapped[str | None] = mapped_column(Text, nullable=True)
     client_text_state: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True)
+    # TASK-006.72 : cette réponse du client a rouvert le ticket ; son état d'avant (ferme, facture) pour le remettre
+    # si le message est sorti dans un nouveau ticket
+    reopened_from: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # TASK-006.77 : réponse reçue par courriel -> le courriel gardé dans la boîte des tickets (ses pièces jointes)
+    mail_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("mail_messages.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
@@ -165,3 +180,41 @@ class TicketTimeAdjustment(Base):
 
     ticket: Mapped["Ticket"] = relationship("Ticket", back_populates="adjustments")
     user: Mapped["User | None"] = relationship("User")
+
+
+class TicketLine(Base):
+    """TASK-006.62 (Philippe 2026-12-15 : « je veux pouvoir indiquer où inscrire d'autres affaires … des droits d'auteur de
+    parole à inscrire dedans ») : article ajouté au ticket (catalogue ou libre), mis sur la facture à la fermeture avec le
+    temps. invoice_id vide = pas encore facturé (modifiable) ; rempli = déjà sur cette facture (on le change là)."""
+    __tablename__ = "ticket_lines"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    catalogue_item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("catalogue_items.id", ondelete="SET NULL"), nullable=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    qty: Mapped[Decimal] = mapped_column(Numeric(12, 4), default=Decimal("1"))
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0"))
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    invoice_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    ticket: Mapped["Ticket"] = relationship("Ticket", back_populates="extra_lines")
+
+
+class TicketExternalRef(Base):
+    """TASK-006.71 (Philippe 2026-12-15) : billet ouvert pour CE ticket dans le système de billets d'un autre (ScopServ :
+    « Billet #12403 », Zoho Desk). Leurs courriels avec « #12403 » entrent dans ce ticket ; nos courriels du ticket
+    portent leur numéro, leur répondent (In-Reply-To) et vont aussi à leur adresse. Un numéro par domaine."""
+    __tablename__ = "ticket_external_refs"
+    __table_args__ = (UniqueConstraint("domain", "ref", name="uq_ticket_external_refs_domain_ref"),)
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    domain: Mapped[str] = mapped_column(String(255), nullable=False)        # scopserv.com
+    ref: Mapped[str] = mapped_column(String(50), nullable=False)            # 12403
+    label: Mapped[str] = mapped_column(String(100), nullable=False)         # Billet #12403
+    address: Mapped[str | None] = mapped_column(String(255))                # service@scopserv.com (leur système)
+    message_id: Mapped[str | None] = mapped_column(String(500))             # leur accusé : nos réponses y répondent
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

@@ -5,7 +5,7 @@ import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'reac
 import './mobile.css'
 import mapi, { getUser, isLoggedIn, logout } from './mapi'
 import { initTracker, subscribe, clearInterruption, currentTrip, gpsPermission, askGps, GPS_DENIED } from './tracker'
-import { elapsed, hhmm, km, useTick } from './common'
+import { canSms, elapsed, hhmm, km, setCanSms, useTick } from './common'
 import Login from './pages/Login'
 import Home from './pages/Home'
 import Clients from './pages/Clients'
@@ -14,15 +14,19 @@ import Tickets from './pages/Tickets'
 import TicketView from './pages/TicketView'
 import Receipt from './pages/Receipt'
 import Expenses, { ExpenseView } from './pages/Expenses'
-import AdminExpenses from './pages/AdminExpenses'
-import AdminSettings from './pages/AdminSettings'
-import Help from './pages/Help'
-import Calls from './pages/Calls'
+import Texts, { TextThread } from './pages/Texts'         // TASK-064.2 : textos dans l'app
 import { MyVehicle } from './pages/Vehicles'   // D34 : véhicules de compagnie
-import { PhoneLayer, PhonePage, usePhone } from './PhoneUI'      // TASK-064 point 2 : poste SIP          // TASK-012.5 : derniers appels
+import { PhoneLayer, PhonePage, usePhone } from './PhoneUI'      // TASK-064 point 2 : poste SIP ; derniers appels dans la page Téléphone (TASK-064.2)
 import Privacy from './pages/Privacy'
 import StopTrip from './pages/StopTrip'
-import { setMapStyle } from './pages/mapStyle'
+import { mapDiag, sendMapHosts, setMapStyle } from './pages/mapStyle'
+
+// Erreurs du téléphone envoyées au journal du serveur (2026-12-17 : page grise sur iPhone, introuvable sur l'ordinateur)
+if (typeof window !== 'undefined' && !window.__mErrHook) {
+  window.__mErrHook = true
+  window.addEventListener('error', e => mapDiag('erreur page', `${e.message} @ ${(e.filename || '').split('/').pop()}:${e.lineno}`))
+  window.addEventListener('unhandledrejection', e => mapDiag('erreur promesse', e.reason?.message || e.reason))
+}
 
 const Navigation = lazy(() => import('./pages/Navigation'))
 
@@ -56,9 +60,10 @@ function useHeadForPwa() {
           ;(reg.active || reg.waiting || reg.installing)?.postMessage({ type: 'cache-urls', urls })
         }
         if (reg.active) send(); else navigator.serviceWorker.ready.then(send)
+        navigator.serviceWorker.ready.then(r => sendMapHosts(r.active))
       }).catch(() => {})
     }
-    // Mises à jour sans réinstaller : la page vient toujours du réseau (service worker « réseau d'abord ») ; une app
+    // Mises à jour sans réinstaller : la page s'ouvre avec sa copie et le réseau la met à jour pour la fois suivante ; une app
     // restée ouverte en mémoire se recharge au retour après 30 min, jamais pendant un déplacement (suivi GPS en cours).
     let hiddenSince = null
     const onVis = () => {
@@ -94,14 +99,18 @@ function TripBanner({ s, onStop }) {
   )
 }
 
-function Menu({ user, vehicle, onClose, onLogout }) {
+function Menu({ user, vehicle, sms, onClose, onLogout }) {
+  // TASK-064.2 (Philippe 2026-12-17) : « Aide à l'installation » retirée au complet ; « Derniers appels » seulement dans la
+  // page Téléphone (ouvrable pendant un appel) ; « Textos » si le privilège Courriels le permet (comme dans l'ERP)
   const items = [
-    ['/m', '🏠', 'Accueil'], ['/m/clients', '👥', 'Clients'], ['/m/tickets', '🎫', 'Tickets'], ['/m/telephone', '☎️', 'Téléphone'], ['/m/appels', '📞', 'Derniers appels'],
-    ['/m/depenses', '💵', 'Mes dépenses'], ['/m/recu', '🧾', 'Reçu'], ['/m/aide', '📲', 'Aide à l\'installation'],
+    ['/m', '🏠', 'Accueil'], ['/m/clients', '👥', 'Clients'], ['/m/tickets', '🎫', 'Tickets'], ['/m/telephone', '☎️', 'Téléphone'],
+    ...(sms ? [['/m/textos', '💬', 'Textos']] : []),
+    ['/m/depenses', '💵', 'Mes dépenses'], ['/m/recu', '🧾', 'Reçu'],
   ]
-  if (vehicle) items.splice(6, 0, ['/m/vehicule', '🚚', 'Mon véhicule'])                       // D34
+  if (vehicle) items.push(['/m/vehicule', '🚚', 'Mon véhicule'])                       // D34
   // Véhicules de compagnie : réglés dans ERPCRM, fiche de l'employé (Philippe 2026-12-11), plus dans le menu de l'app
-  if (user?.is_admin) items.splice(vehicle ? 7 : 6, 0, ['/m/admin/depenses', '📊', 'Dépenses des employés'], ['/m/admin/parametres', '⚙️', 'Paramètres'])
+  // TASK-064.1 (Philippe 2026-12-17) : plus aucun menu d'administration dans l'app ; « Dépenses des employés » et
+  // « Paramètres » sont dans l'ERP (Employés › Réglages de l'app, fiche de l'employé › Dépenses de l'app)
   return (
     <div className="m-menu">
       <nav>
@@ -181,7 +190,7 @@ function Shell() {
     return () => { clearInterval(i); document.removeEventListener('visibilitychange', beat) }
   }, [])
   useEffect(() => {
-    mapi.get('/me').then(r => { setMe(r.data); setMapStyle(r.data.map_style_url) }).catch(() => setMe(m => m || { offline: true }))
+    mapi.get('/me').then(r => { setMe(r.data); setCanSms(r.data.sms); setMapStyle(r.data.map_style_url, r.data.map_style_dark_url) }).catch(() => setMe(m => m || { offline: true }))
   }, [loc.pathname === '/m'])
   useEffect(() => {
     const f = e => setGpsErr(e.detail)
@@ -195,18 +204,19 @@ function Shell() {
 
   if (me && me.privacy_accepted === false) return <Privacy onAccepted={() => setMe({ ...me, privacy_accepted: true })} />
   const onNav = loc.pathname.startsWith('/m/nav')
-  const title = { '/m': 'Simple IP', '/m/clients': 'Clients', '/m/tickets': 'Tickets', '/m/depenses': 'Mes dépenses', '/m/aide': 'Installer l\'app',
-    '/m/admin/depenses': 'Dépenses des employés', '/m/admin/parametres': 'Paramètres', '/m/recu': 'Reçu', '/m/appels': 'Derniers appels', '/m/telephone': 'Téléphone', '/m/vehicule': 'Mon véhicule' }[loc.pathname] || 'Simple IP'
+  const title = { '/m': 'Simple IP', '/m/clients': 'Clients', '/m/tickets': 'Tickets', '/m/depenses': 'Mes dépenses', '/m/textos': 'Textos',
+    '/m/recu': 'Reçu', '/m/telephone': 'Téléphone', '/m/vehicule': 'Mon véhicule' }[loc.pathname] || (loc.pathname.startsWith('/m/textos/') ? 'Textos' : 'Simple IP')
 
   return (
     <div className="m-app">
       {!onNav && (
         <header className="m-header">
-          <button className="m-iconbtn" onClick={() => setMenu(true)} aria-label="Menu">☰</button>
+          {/* Philippe 2026-12-11 : le bouton accueil sur toutes les pages (la carte a le sien) ; 2026-12-18 (TASK-064.5) :
+              « la maison est à gauche, le menu est à droite » — le menu s'ouvre aussi par la droite */}
+          <button className="m-iconbtn" onClick={() => nav('/m')} aria-label="Accueil" disabled={loc.pathname === '/m'} style={loc.pathname === '/m' ? { opacity: .45 } : undefined}>🏠</button>
           <h1>{title}</h1>
           {s && <SyncBadge s={s} />}
-          {/* Philippe 2026-12-11 : le bouton accueil sur toutes les pages, en haut à droite (la carte a le sien) */}
-          <button className="m-iconbtn" onClick={() => nav('/m')} aria-label="Accueil" disabled={loc.pathname === '/m'} style={loc.pathname === '/m' ? { opacity: .45 } : undefined}>🏠</button>
+          <button className="m-iconbtn" onClick={() => setMenu(true)} aria-label="Menu">☰</button>
         </header>
       )}
       {s && !onNav && <TripBanner s={s} onStop={() => setStopping(true)} />}
@@ -225,23 +235,21 @@ function Shell() {
           <Route path="clients" element={<Clients />} />
           <Route path="c/:id" element={<CompanyView />} />
           <Route path="p/:id" element={<ContactView />} />
-          <Route path="tickets" element={<Tickets user={user} />} />
+          <Route path="tickets" element={<Tickets />} />
           <Route path="t/:id" element={<TicketView />} />
           <Route path="recu" element={<Receipt />} />
           <Route path="recu/:id" element={<Receipt />} />
           <Route path="depenses" element={<Expenses />} />
           <Route path="depense/:id" element={<ExpenseView user={user} />} />
-          <Route path="admin/depenses" element={user?.is_admin ? <AdminExpenses /> : <Navigate to="/m" />} />
-          <Route path="admin/parametres" element={user?.is_admin ? <AdminSettings /> : <Navigate to="/m" />} />
-          <Route path="aide" element={<Help />} />
-          <Route path="appels" element={<Calls />} />
+          <Route path="textos" element={<Texts />} />
+          <Route path="textos/:num" element={<TextThread />} />
           <Route path="telephone" element={<PhonePage />} />
           <Route path="vehicule" element={<MyVehicle />} />
           <Route path="nav" element={<Suspense fallback={<div className="m-main">Chargement de la carte…</div>}><Navigation s={s} onStop={() => setStopping(true)} /></Suspense>} />
           <Route path="*" element={<Navigate to="/m" />} />
         </Routes>
       </main>
-      {menu && <Menu user={user} vehicle={me?.vehicle} onClose={() => setMenu(false)} onLogout={async () => { (await import('./phone')).stop(); await logout(); nav('/m/login') }} />}
+      {menu && <Menu user={user} vehicle={me?.vehicle} sms={me?.sms ?? canSms()} onClose={() => setMenu(false)} onLogout={async () => { (await import('./phone')).stop(); await logout(); nav('/m/login') }} />}
       <PhoneLayer />
       {stopping && <StopTrip onClose={() => setStopping(false)} onDone={id => { setStopping(false); nav(id === 'vehicule' ? '/m/vehicule' : id ? `/m/depense/${id}` : '/m/depenses') }} />}
     </div>
@@ -260,7 +268,6 @@ export default function MobileApp() {
   return (
     <Routes>
       <Route path="login" element={logged ? <Navigate to="/m" /> : <div className="m-app"><main className="m-main"><Login onLogin={() => { setLogged(true); nav('/m') }} /></main></div>} />
-      <Route path="aide-installation" element={<div className="m-app"><main className="m-main"><Help /></main></div>} />
       <Route path="*" element={logged ? <Shell /> : <Navigate to="/m/login" />} />
     </Routes>
   )

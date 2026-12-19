@@ -9,6 +9,7 @@ import { useLiveRefresh } from '../services/live'
 import ImportResultBox from './ImportResultBox'
 
 const DONE_CLOSE_MS = 8000
+const GREEN_CLOSE_MS = 5000     // relevé importé, suivi des transactions sans trou (crochet vert)
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
 export async function dropOnZeko(files, path) {
@@ -63,11 +64,14 @@ function Item({ d, onChange }) {
   const [hover, setHover] = useState(false)
   const [undone, setUndone] = useState(false)
   useEffect(() => {
-    // TASK-042.25 : une carte avec le suivi des transactions (crochet vert / triangle jaune) reste jusqu'a OK
-    if (d.status !== 'done' || hover || undone || d.result?.continuity) return
-    const t = setTimeout(() => call('dismiss'), DONE_CLOSE_MS)
+    // TASK-042.25 : le triangle jaune (trou dans le suivi des transactions) reste jusqu'a OK ;
+    // TASK-042.27 (Philippe 2026-12-16) : le crochet vert se ferme seul apres 5 s
+    // (la souris posee sur la carte ne la retient plus : le fichier vient d'y etre depose, elle est souvent dessus)
+    const green = !!d.result?.continuity
+    if (d.status !== 'done' || (hover && !green) || undone || d.result?.continuity === 'gap') return
+    const t = setTimeout(() => call('dismiss'), green ? GREEN_CLOSE_MS : DONE_CLOSE_MS)
     return () => clearTimeout(t)
-  }, [d.status, hover, undone])
+  }, [d.status, hover && !d.result?.continuity, undone])
   async function undo() {
     setBusy(true); setErr('')
     try { await api.delete(`/v1/bank/statements/${d.result.import_id}`); setUndone(true) }

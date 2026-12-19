@@ -11,6 +11,7 @@ import EmployeePrivileges from '../components/EmployeePrivileges'
 import { can } from '../utils/privileges'
 import EmployeeAccess, { ROLES } from '../components/EmployeeAccess'   // accès au gestionnaire ERPCRM (ex-Admin › Utilisateurs)
 import { EmployeeDetails } from './EmployeePage'
+import MobileAppSettings from '../components/MobileAppSettings'
 
 const MONTHS = ['Jan','Fév','Mar','Avr','Mai','Jun','Jul','Aoû','Sep','Oct','Nov','Déc']
 function fmt(n) { return new Intl.NumberFormat('fr-CA', { style: 'currency', currency: 'CAD' }).format(n) }
@@ -18,7 +19,8 @@ function fmt(n) { return new Intl.NumberFormat('fr-CA', { style: 'currency', cur
 // Onglets (TASK-007.2, 2026-10-22) : Employes, Vendeurs (chacun son module de commission) ; Privileges (TASK-007.4,
 // 2026-10-25) : compte de connexion, profil et exceptions de chacun. Chaque onglet n'apparait qu'avec son privilege.
 const TABS = [['employes', 'Employés', () => can('employes')], ['vendeurs', 'Vendeurs', () => can('commissions')],
-  ['privileges', 'Privilèges', () => can('administration', 'modifier')]]
+  ['privileges', 'Privilèges', () => can('administration', 'modifier')],
+  ['app', "⚙️ Réglages de l'app", () => can('administration', 'modifier')]]   // TASK-064.1 : ex-« Paramètres » de l'app du cellulaire
 
 // embedded : affiché dans Administration › Employés (Philippe 2026-12-10 : une seule place pour l'employé) ; l'onglet de
 // la page est alors gardé dans ?emp= pour ne pas se mêler à l'onglet d'Administration (?tab=).
@@ -41,6 +43,7 @@ export default function Employees({ embedded = false }) {
       {tab === 'employes' && <EmployeesTab />}
       {tab === 'vendeurs' && <SalesRepsPanel />}
       {tab === 'privileges' && <EmployeePrivileges />}
+      {tab === 'app' && <MobileAppSettings />}
     </div>
   )
 }

@@ -30,6 +30,7 @@ from app.models.user import User
 router = APIRouter()
 MAX_RECEIPT_BYTES = 15 * 1024 * 1024
 OFFICE_KEY = "mobile_office_address"
+TOLLS_KEY = "mobile_nav_allow_tolls"       # « 1 » = la navigation peut passer par un pont/route à péage (TASK-064.6, décoché par défaut)
 
 
 def _now():
@@ -62,6 +63,7 @@ class TripIn(BaseModel):
     start_lat: float | None = None
     start_lon: float | None = None
     dest_label: str | None = None
+    dest_unit: str | None = None          # suite / bureau / local (TASK-064.6)
     dest_lat: float | None = None
     dest_lon: float | None = None
 
@@ -112,7 +114,7 @@ async def start_trip(payload: TripIn, db: AsyncSession = Depends(get_db), user: 
     t = MobileTrip(user_id=user.id, client_ref=payload.client_ref, kind=payload.kind if payload.kind in ("ticket", "client", "rapide") else "rapide",
                    company_id=company_id, ticket_id=payload.ticket_id, started_at=payload.started_at or _now(),
                    start_lat=payload.start_lat, start_lon=payload.start_lon, dest_label=payload.dest_label,
-                   dest_lat=payload.dest_lat, dest_lon=payload.dest_lon)
+                   dest_unit=payload.dest_unit, dest_lat=payload.dest_lat, dest_lon=payload.dest_lon)
     from app.core.mobile_vehicles import vehicle_of
     v = await vehicle_of(db, user.id)
     if v:                                       # véhicule de compagnie (D34) : registre du véhicule, pas de dépense
@@ -150,7 +152,7 @@ async def current_trip(db: AsyncSession = Depends(get_db), user: User = Depends(
     k = await svc.trip_km(db, t)
     return {"id": str(t.id), "client_ref": t.client_ref, "started_at": t.started_at.isoformat(), "km": k["km"], "kind": t.kind,
             "company_id": str(t.company_id) if t.company_id else None, "ticket_id": str(t.ticket_id) if t.ticket_id else None,
-            "dest_label": t.dest_label, "dest_lat": t.dest_lat, "dest_lon": t.dest_lon,
+            "dest_label": t.dest_label, "dest_unit": t.dest_unit, "dest_lat": t.dest_lat, "dest_lon": t.dest_lon,
             "start_lat": t.start_lat, "start_lon": t.start_lon}
 
 
@@ -324,6 +326,7 @@ def _expense_out(e: EmployeeExpense, names: dict, cos: dict, tks: dict) -> dict:
 
 @router.get("/expenses")
 async def list_expenses(start: date | None = None, end: date | None = None, user_id: uuid.UUID | None = None, all_users: bool = False,
+                        pending: bool = False,
                         db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     """Les siennes ; l'administrateur peut demander un employé (user_id) ou tous (all_users)."""
     stmt = select(EmployeeExpense)
@@ -337,6 +340,8 @@ async def list_expenses(start: date | None = None, end: date | None = None, user
         stmt = stmt.where(EmployeeExpense.expense_date >= start)
     if end:
         stmt = stmt.where(EmployeeExpense.expense_date <= end)
+    if pending:                                  # TASK-064.2 : Mes dépenses = seulement ce qui n'est pas encore remboursé
+        stmt = stmt.where(EmployeeExpense.status == "active")
     rows = (await db.execute(stmt.order_by(EmployeeExpense.expense_date.desc(), EmployeeExpense.created_at.desc()).limit(2000))).scalars().all()
     names = await _names(db)
     cos, tks = await _labels(db, [e.company_id for e in rows], [e.ticket_id for e in rows])
@@ -347,8 +352,18 @@ async def list_expenses(start: date | None = None, end: date | None = None, user
         "receipts_amount": float(sum((e.amount or 0) for e in active if e.kind == "recu")),
         "to_reimburse": float(sum((e.amount or 0) for e in active if e.status == "active" and e.reimbursable)),
         "reimbursed": float(sum((e.amount or 0) for e in active if e.status == "remboursee" and e.reimbursable)),
+        "receipts_owed": float(sum((e.amount or 0) for e in active if e.kind == "recu" and e.status == "active" and e.reimbursable)),
     }
-    return {"items": [_expense_out(e, names, cos, tks) for e in rows], "totals": totals}
+    out = {"items": [_expense_out(e, names, cos, tks) for e in rows], "totals": totals}
+    if not (perms.is_admin(user) and all_users):
+        # 2026-12-16 (Philippe : « mes dépenses totales ») : tout ce qu'on lui doit, toutes périodes (app + avant l'app),
+        # le même calcul que sa fiche dans l'ERP
+        from app.core.employee_reimbursements import last_reimbursement, owed
+        uid = user_id if perms.is_admin(user) and user_id else user.id
+        out["owed"] = await owed(db, uid)
+        last = await last_reimbursement(db, uid)
+        out["last_reimbursed"] = last.isoformat() if last else None
+    return out
 
 
 @router.get("/expenses/{eid}")
@@ -813,6 +828,7 @@ async def get_settings(db: AsyncSession = Depends(get_db), user: User = Depends(
     cats = (await db.execute(select(EmployeeExpenseCategory).order_by(EmployeeExpenseCategory.sort_order, EmployeeExpenseCategory.name))).scalars().all()
     acc = {c.id: c.name for c in (await db.execute(select(ExpenseCategory))).scalars().all()}
     out = {"office_address": await get_setting(db, OFFICE_KEY) or "",
+           "allow_tolls": (await get_setting(db, TOLLS_KEY)) == "1",
            "rates": [{"year": r.year, "rate_tier1": float(r.rate_tier1), "rate_tier2": float(r.rate_tier2), "tier1_limit_km": r.tier1_limit_km} for r in rates],
            "bonuses": [{"id": str(b.id), "effective_date": b.effective_date.isoformat(), "bonus_per_km": float(b.bonus_per_km)} for b in bonuses],
            "categories": [{"id": str(c.id), "name": c.name, "is_active": c.is_active, "sort_order": c.sort_order,
@@ -840,6 +856,24 @@ async def put_office(payload: OfficeIn, db: AsyncSession = Depends(get_db), user
         s.value = payload.address.strip()
     else:
         db.add(AppSetting(key=OFFICE_KEY, value=payload.address.strip(), description="App mobile : adresse du bureau (bouton Retour)"))
+    await db.commit()
+    return {"ok": True}
+
+
+class TollsIn(BaseModel):
+    allow: bool
+
+
+@router.put("/settings/tolls")
+async def put_tolls(payload: TollsIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    _require_admin(user)
+    from app.models.app_settings import AppSetting
+    v = "1" if payload.allow else "0"
+    s = await db.get(AppSetting, TOLLS_KEY)
+    if s:
+        s.value = v
+    else:
+        db.add(AppSetting(key=TOLLS_KEY, value=v, description="App mobile : la navigation peut passer par les ponts et routes à péage"))
     await db.commit()
     return {"ok": True}
 

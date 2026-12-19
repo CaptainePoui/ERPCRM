@@ -28,6 +28,9 @@ CHAT_LOCK = 0x5A454B4F          # « ZEKO »
 # attend que les ressources arrivent !!! ») : UN seul appel au modele local a la fois, pour les deux services (8010/8011),
 # par un verrou Postgres exclusif ; une conversation passe avant les taches de fond (qui sont coupees, puis reprises).
 GPU_LOCK = 0x5A454B47           # « ZEKG »
+# TASK-006.65 (Philippe 2026-12-15) : le texte client d'un ticket (priority « ticket », ~15 s, un technicien attend son
+# courriel) passe avant les autres taches de fond (tri des courriels : 10 min et plus) ; il cede seulement a une conversation.
+TICKET_LOCK = 0x5A454B54        # « ZEKT »
 _OOM_TRIES = 8                  # memoire du modele pleine : autres modeles liberes, puis attente de plus en plus longue
 
 # Modele local (TASK-006.12) : aucune limite de duree, il peut reflechir 10 min et plus. Seule la connexion a une
@@ -201,20 +204,33 @@ async def ask_external(question: str, *, user_id=None, conversation_id=None) -> 
     return answer, sent
 
 
-async def chat_active() -> bool:
+async def _lock_held(key: int) -> bool:
     async with engine.connect() as conn:
         n = (await conn.execute(text(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND objid = :k"), {"k": CHAT_LOCK})).scalar()
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND objid = :k"), {"k": key})).scalar()
     return bool(n)
 
 
-async def _gpu_slot(background: bool):
+async def chat_active() -> bool:
+    return await _lock_held(CHAT_LOCK)
+
+
+async def _must_yield(priority: str) -> bool:
+    """Une tache de fond cede a une conversation ; une tache de fond ordinaire cede aussi au texte client d'un ticket."""
+    if priority == "chat":
+        return False
+    if await chat_active():
+        return True
+    return priority == "background" and await _lock_held(TICKET_LOCK)
+
+
+async def _gpu_slot(priority: str):
     """Connexion qui tient le tour du modele local (fermee = tour rendu, meme apres une erreur). Une tache de fond
     attend aussi qu'aucune conversation ne soit en cours ; une conversation attend seulement son tour."""
     while True:
-        if background:
-            while await chat_active():
-                await asyncio.sleep(3)
+        background = priority != "chat"
+        while await _must_yield(priority):
+            await asyncio.sleep(3)
         conn = await engine.connect()
         try:
             got = (await conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": GPU_LOCK})).scalar()
@@ -274,17 +290,34 @@ async def complete(messages: list[dict], *, purpose: str, model: str | None = No
                    reasoning_effort: str | None = "low", priority: str = "background",
                    user_id=None) -> str:
     """Un appel complet (sans flux) ; retourne le texte de la reponse. En priorite « background », cede la place a
-    toute conversation : attend qu'elle finisse, et s'il en commence une pendant l'appel, coupe et recommence apres."""
+    toute conversation : attend qu'elle finisse, et s'il en commence une pendant l'appel, coupe et recommence apres.
+    Priorite « ticket » (TASK-006.65) : cede seulement a une conversation ; les taches « background » lui cedent."""
     cfg = await config()
     if not cfg["enabled"]:
         raise ZekoUnavailable("Zéko n'est pas configuré (Administration → Intégrations)")
     payload = {"model": model or cfg["model_tasks"], "temperature": temperature, "messages": messages}
-    where = "local"
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
+    ticket_conn = None
+    if priority == "ticket":                                    # TASK-006.65 : signale qu'un ticket attend (verrou partage)
+        ticket_conn = await engine.connect()
+        await ticket_conn.execute(text("SELECT pg_advisory_lock_shared(:k)"), {"k": TICKET_LOCK})
+        await ticket_conn.commit()
+    try:
+        return await _complete_loop(cfg, messages, payload, purpose=purpose, model=model, priority=priority, user_id=user_id)
+    finally:
+        if ticket_conn is not None:
+            try:
+                await ticket_conn.close()                       # connexion fermee = verrou rendu
+            except Exception:
+                pass
+
+
+async def _complete_loop(cfg, messages, payload, *, purpose, model, priority, user_id) -> str:
     oom = 0
+    where = "local"
     for _attempt in range(20 + _OOM_TRIES):
-        slot = await _gpu_slot(priority == "background")       # TASK-006.27 : en file jusqu'a son tour
+        slot = await _gpu_slot(priority)                        # TASK-006.27 : en file jusqu'a son tour
         t0 = time.monotonic()
         url, payload["model"], where = await pick_server(cfg, "tasks", model)    # principal, sinon secours
         task = asyncio.create_task(_post(url, payload))
@@ -292,7 +325,7 @@ async def complete(messages: list[dict], *, purpose: str, model: str | None = No
         try:
             while not task.done():
                 await asyncio.wait({task}, timeout=2)
-                if not task.done() and priority == "background" and await chat_active():
+                if not task.done() and await _must_yield(priority):
                     task.cancel()
                     interrupted = True
             if interrupted:
@@ -302,7 +335,7 @@ async def complete(messages: list[dict], *, purpose: str, model: str | None = No
                     pass
                 await _journal(purpose=purpose, provider=where, model=payload["model"], status="interrompu",
                                duration_ms=int((time.monotonic() - t0) * 1000), user_id=user_id,
-                               error="Coupé pour laisser passer une conversation ; repris ensuite")
+                               error="Coupé pour laisser passer une conversation ou le texte client d’un ticket ; repris ensuite")
                 await asyncio.sleep(5)
                 continue
             data = task.result()
@@ -375,7 +408,7 @@ async def stream_chat(messages: list[dict], *, tools: list[dict] | None = None, 
         while True:                                  # TASK-006.27 : son tour du modele, puis memoire pleine -> nouvel essai
             if slot:
                 await _release(slot)
-            slot = await _gpu_slot(False)
+            slot = await _gpu_slot("chat")
             client = _local_client()
             r = await client.send(client.build_request("POST", f"{url}/chat/completions", json=payload), stream=True)
             if r.status_code < 400:

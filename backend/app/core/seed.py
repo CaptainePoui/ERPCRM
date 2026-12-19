@@ -24,6 +24,7 @@ DEFAULT_STATUSES = [
     {"name": "fournisseur",     "color": "#6B7280", "is_system": True},
     {"name": "vendeur",         "color": "#8B5CF6", "is_system": True},
     {"name": "mauvais payeur",  "color": "#DC2626", "is_system": True},
+    {"name": "troc",            "color": "#A855F7", "is_system": True, "applies_to": "companies"},   # TASK-005.41
     {"name": "sous-traitant",          "color": "#D97706", "is_system": False},   # TASK-002.3
     {"name": "fournisseur internet",   "color": "#0891B2", "is_system": False},
     {"name": "réseau / informatique",  "color": "#059669", "is_system": False},

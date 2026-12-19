@@ -10,7 +10,7 @@ import { currentTrace, currentTrip, holdScreen, lastPosition, setDestination, st
 import { km } from '../common'
 import { arrow, bearing, distanceAlong, fmtDist, fmtDuration, locate } from '../navmath'
 import { haversine } from '../km'
-import { mapStyle } from './mapStyle'
+import { guardStyle, mapStyle, mapDiag, useNightMap } from './mapStyle'
 
 const OFF_ROUTE_M = 50, ARRIVED_M = 40
 
@@ -26,16 +26,40 @@ function speak(text, muted) {
   } catch { /* voix indisponible */ }
 }
 
+// Appui long sur la carte (0,6 s sans bouger le doigt ; clic droit à l'ordinateur) : pendant le déplacement (NavMap) ET
+// avant le départ (PlanMap, TASK-064.3).
+function onLongPress(map, cb) {
+  let pressT = null, pressAt = null
+  const cancelPress = () => { clearTimeout(pressT); pressT = null }
+  map.on('touchstart', e => {
+    cancelPress()
+    if (e.originalEvent.touches.length !== 1) return
+    pressAt = e.point
+    const ll = e.lngLat
+    pressT = setTimeout(() => { pressT = null; try { navigator.vibrate?.(30) } catch { /* */ } cb(ll) }, 600)
+  })
+  map.on('touchmove', e => { if (pressT && pressAt && (Math.abs(e.point.x - pressAt.x) > 10 || Math.abs(e.point.y - pressAt.y) > 10)) cancelPress() })
+  map.on('touchend', cancelPress)
+  map.on('touchcancel', cancelPress)
+  map.on('movestart', e => { if (e.originalEvent?.touches?.length > 1) cancelPress() })
+  map.on('contextmenu', e => cb(e.lngLat))
+}
+
 // initialQ / notice : venu d'un ticket dont le client n'a pas d'adresse (recherche pré-remplie par son nom)
-function DestinationSearch({ onPick, onCancel, initialQ = '', notice = null }) {
+function DestinationSearch({ onPick, onCancel, initialQ = '', notice = null, near = null }) {
   const [q, setQ] = useState(initialQ)
   const [res, setRes] = useState([])
   const [err, setErr] = useState(null)
+  // Seule la réponse du DERNIER texte s'affiche (TASK-064.3 : la dictée envoie ~10 recherches dans la même seconde ;
+  // la réponse de « École » arrivait après celle de « École secondaire Daniel Johnson » et la remplaçait).
+  const seq = useRef(0)
   useEffect(() => {
+    const n = ++seq.current
     if (q.trim().length < 3) { setRes([]); return }
-    const p = lastPosition()
+    const p = near || lastPosition()
     const t = setTimeout(() => mapi.get('/geo/search', { params: { q, lat: p?.lat, lon: p?.lon } })
-      .then(r => { setRes(r.data.results); setErr(r.data.error) }).catch(e => setErr(errMsg(e))), 250)
+      .then(r => { if (n === seq.current) { setRes(r.data.results); setErr(r.data.error) } })
+      .catch(e => { if (n === seq.current) setErr(errMsg(e)) }), 250)
     return () => clearTimeout(t)
   }, [q])
   return (
@@ -79,30 +103,24 @@ function NavMap({ s, onStop }) {
   const [picked, setPicked] = useState(null)      // appui long : { lat, lon, label, detail, busy }
   const pinRef = useRef(null)
   const trip = currentTrip()
+  const [night, toggleNight] = useNightMap(pos)
+  const routeLine = useRef(null)                  // itinéraire en cours : remis après un changement de carte jour/nuit
+  const styleNight = useRef(night)
+  const guardRef = useRef(null)
 
   // carte
   useEffect(() => {
-    const map = new maplibregl.Map({ container: el.current, style: mapStyle(), center: pos ? [pos.lon, pos.lat] : [-73.57, 45.5],
+    const map = new maplibregl.Map({ container: el.current, style: mapStyle(styleNight.current), center: pos ? [pos.lon, pos.lat] : [-73.57, 45.5],
       zoom: pos ? 16 : 9, attributionControl: { compact: true } })
+    let unguard = guardStyle(map, styleNight.current)
+    guardRef.current = g => { unguard(); unguard = g || (() => {}) }
     map.on('dragstart', () => setFollow(false))
     // Appui long (Philippe 2026-12-11 : « en appuyant longtemps, ça me choisit l'adresse où j'ai appuyé ; un autre appui
     // déplace l'épingle ») : 0,6 s sans bouger le doigt ; clic droit à l'ordinateur. « Y aller » confirme (pas de
     // changement de route sur un appui accidentel en conduisant).
-    let pressT = null, pressAt = null
-    const cancelPress = () => { clearTimeout(pressT); pressT = null }
-    map.on('touchstart', e => {
-      cancelPress()
-      if (e.originalEvent.touches.length !== 1) return
-      pressAt = e.point
-      const ll = e.lngLat
-      pressT = setTimeout(() => { pressT = null; try { navigator.vibrate?.(30) } catch { /* */ } dropPin(ll) }, 600)
-    })
-    map.on('touchmove', e => { if (pressT && pressAt && (Math.abs(e.point.x - pressAt.x) > 10 || Math.abs(e.point.y - pressAt.y) > 10)) cancelPress() })
-    map.on('touchend', cancelPress)
-    map.on('touchcancel', cancelPress)
-    map.on('movestart', e => { if (e.originalEvent?.touches?.length > 1) cancelPress() })
-    map.on('contextmenu', e => dropPin(e.lngLat))
-    map.on('load', () => {
+    onLongPress(map, ll => dropPin(ll))
+    // « style.load » : au chargement ET après chaque changement jour/nuit (setStyle efface nos couches)
+    map.on('style.load', () => {
       // Chemin à faire (vers la destination) : bleu clair pointillé ; chemin déjà fait : ligne bleue pleine, par-dessus
       map.addSource('route', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
       map.addLayer({ id: 'route-casing', type: 'line', source: 'route', paint: { 'line-color': '#FFFFFF', 'line-width': 10, 'line-opacity': 0.85 }, layout: { 'line-cap': 'round', 'line-join': 'round' } })
@@ -110,14 +128,23 @@ function NavMap({ s, onStop }) {
       map.addSource('trace', { type: 'geojson', data: traceLine(currentTrace()) })
       map.addLayer({ id: 'trace-casing', type: 'line', source: 'trace', paint: { 'line-color': '#FFFFFF', 'line-width': 10 }, layout: { 'line-cap': 'round', 'line-join': 'round' } })
       map.addLayer({ id: 'trace', type: 'line', source: 'trace', paint: { 'line-color': '#0B63E5', 'line-width': 6 }, layout: { 'line-cap': 'round', 'line-join': 'round' } })
+      if (routeLine.current) map.getSource('route').setData(routeLine.current)
     })
     const dot = document.createElement('div')
     dot.style.cssText = 'width:26px;height:26px;border-radius:50%;background:#0066CC;border:4px solid #fff;box-shadow:0 0 0 2px rgba(0,102,204,.35),0 2px 6px rgba(0,0,0,.4);position:relative'
     dot.innerHTML = '<div style="position:absolute;left:50%;top:-12px;transform:translateX(-50%);width:0;height:0;border-left:7px solid transparent;border-right:7px solid transparent;border-bottom:11px solid #0066CC"></div>'
     meRef.current = new maplibregl.Marker({ element: dot, rotationAlignment: 'map' })
     mapRef.current = map
-    return () => { map.remove(); mapRef.current = null }
+    return () => { guardRef.current?.(null); map.remove(); mapRef.current = null }
   }, [])
+
+  // carte de nuit / de jour : changée sur place, sans recharger la page
+  useEffect(() => {
+    if (styleNight.current === night || !mapRef.current) return
+    styleNight.current = night
+    try { mapRef.current.setStyle(mapStyle(night), { diff: false }); guardRef.current?.(guardStyle(mapRef.current, night)) }
+    catch (e) { mapDiag('erreur', e.message) }
+  }, [night])
 
   function dropPin(ll) {
     const map = mapRef.current
@@ -160,17 +187,17 @@ function NavMap({ s, onStop }) {
     }
   }, [trip?.ref, trip?.dest_label])
 
-  async function computeRoute(from, to) {
+  async function computeRoute(from, to, heading = null) {
     setLoading(true)
     try {
-      const { data } = await mapi.post('/geo/route', { from_lat: from.lat, from_lon: from.lon, to_lat: to.lat, to_lon: to.lon })
+      const { data } = await mapi.post('/geo/route', { from_lat: from.lat, from_lon: from.lon, to_lat: to.lat, to_lon: to.lon, heading })
       st.current.hint = 0; st.current.off = 0; st.current.spoken = {}
       setRoute(data); setErr(null); setArrived(false)
       const map = mapRef.current
       const src = map?.getSource('route')
       const line = { type: 'Feature', geometry: { type: 'LineString', coordinates: data.shape.map(([a, b]) => [b, a]) } }
+      routeLine.current = line
       if (src) src.setData(line)
-      else map?.once('load', () => map.getSource('route')?.setData(line))
       if (data.maneuvers[0]) speak(data.maneuvers[0].verbal || data.maneuvers[0].instruction, muted)
     } catch (e) {
       setErr(e.response?.status === 503 ? `Itinéraire indisponible : ${errMsg(e)}` : errMsg(e))
@@ -207,7 +234,8 @@ function NavMap({ s, onStop }) {
     if (S.off >= 3 && Date.now() - S.lastReroute > 10000 && dest) {
       S.lastReroute = Date.now(); S.off = 0
       speak('Recalcul de l\'itinéraire', muted)
-      computeRoute(pos, dest)
+      // sens de marche : le nouveau chemin continue vers l'avant (sinon demi-tour → encore hors trajet, TASK-064.3)
+      computeRoute(pos, dest, S.lastP ? S.heading : null)
       return
     }
     // prochaine manœuvre
@@ -233,8 +261,8 @@ function NavMap({ s, onStop }) {
     }
     const nd = { lat: d.lat, lon: d.lon, label: d.label }
     if (!currentTrip()) await startTrip({ kind: d.company_id ? 'client' : 'rapide', company_id: d.company_id || null, company_name: d.source === 'client' ? d.label : null,
-      dest_label: `${d.label}${d.detail ? `, ${d.detail}` : ''}`, dest_lat: d.lat, dest_lon: d.lon })
-    else await setDestination({ dest_label: `${d.label}${d.detail ? `, ${d.detail}` : ''}`, dest_lat: d.lat, dest_lon: d.lon })
+      dest_label: `${d.label}${d.detail ? `, ${d.detail}` : ''}`, dest_unit: d.unit || null, dest_lat: d.lat, dest_lon: d.lon })
+    else await setDestination({ dest_label: `${d.label}${d.detail ? `, ${d.detail}` : ''}`, dest_unit: d.unit || null, dest_lat: d.lat, dest_lon: d.lon })
     setDest(nd); setRoute(null); setArrived(false); setFollow(true)
   }
 
@@ -253,7 +281,7 @@ function NavMap({ s, onStop }) {
       }
     } catch { /* hors ligne : point de départ */ }
     if (!target) { setErr('Aucun point de départ ni adresse du bureau (Paramètres)'); return }
-    await setDestination({ dest_label: target.label === 'bureau' ? 'Bureau' : 'Retour au point de départ', dest_lat: target.lat, dest_lon: target.lon })
+    await setDestination({ dest_label: target.label === 'bureau' ? 'Bureau' : 'Retour au point de départ', dest_unit: null, dest_lat: target.lat, dest_lon: target.lon })
     setDest(target); setRoute(null); setArrived(false); setFollow(true)
   }
 
@@ -261,7 +289,7 @@ function NavMap({ s, onStop }) {
   const etaS = v.remS || route?.time_s            // avant la 1re position sur l'itinéraire : durée totale
   const eta = etaS ? new Date(Date.now() + etaS * 1000).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }) : null
   return (
-    <div className="m-map">
+    <div className={`m-map ${night ? 'm-night' : ''}`}>
       <div ref={el} style={{ position: 'absolute', inset: 0 }} />
       {route && !arrived && v.next && (
         <div className="m-nav-top">
@@ -273,6 +301,7 @@ function NavMap({ s, onStop }) {
       {arrived && (
         <div className="m-nav-top" style={{ background: '#1E9E57' }}>
           <div className="instr" style={{ fontSize: 20 }}>🏁 Arrivé{dest?.label ? ` chez ${dest.label}` : ''}</div>
+          {trip.dest_unit && <div className="instr" style={{ fontSize: 22 }}>🚪 {trip.dest_unit}</div>}
           <div className="next">Le déplacement reste ouvert pour le retour.</div>
         </div>
       )}
@@ -289,6 +318,7 @@ function NavMap({ s, onStop }) {
         <button className="m-fab" onClick={() => setMuted(!muted)} title="Voix">{muted ? '🔇' : '🔊'}</button>
         <button className={`m-fab ${follow ? 'on' : ''}`} onClick={() => setFollow(true)} title="Suivre ma position">◎</button>
         <button className="m-fab" onClick={() => setSearching(true)} title="Destination">🔍</button>
+        <button className="m-fab" onClick={toggleNight} title={night ? 'Carte de jour' : 'Carte de nuit'}>{night ? '☀️' : '🌙'}</button>
       </div>
       <div className="m-nav-bottom">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
@@ -297,6 +327,9 @@ function NavMap({ s, onStop }) {
               : <b>{dest?.label || trip.company_name || 'Déplacement'}</b>}
             <div className="m-muted" style={{ fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               Parcouru : {km(s?.km)}{dest?.label && route && !arrived ? ` · vers ${dest.label}` : ''}</div>
+            {/* suite / bureau / local du client : jamais envoyée à la carte, montrée ici pour savoir à quelle porte aller (TASK-064.6) */}
+            {trip.dest_unit && !arrived && <div style={{ fontSize: 17, fontWeight: 700, marginTop: 2 }}>🚪 {trip.dest_unit}</div>}
+            {route?.has_toll && !arrived && <div style={{ fontSize: 15, fontWeight: 700, color: '#D97706', marginTop: 2 }}>⚠ Ce trajet passe par un péage</div>}
           </div>
           {/* Option de secours (détours, D30) : Google Maps, Plans ou Waze guide en arrière-plan ; au retour ici, le trou de
               suivi est bouché par l'itinéraire de Valhalla et marqué « estimé ». Chaque lien ouvre l'app si elle est installée. */}
@@ -341,32 +374,120 @@ function NavMap({ s, onStop }) {
   )
 }
 
-// Sans déplacement en cours : pas de GPS (Loi 25). On choisit une destination, ce qui démarre le déplacement.
-function NoTrip() {
+// Sans déplacement en cours (Philippe 2026-12-16 : « je veux voir la map avec la loupe pour marquer l'adresse… en bas
+// le déplacement rapide qui, quand je marque une adresse, devient se déplacer à cette adresse ; je veux l'avoir sur la
+// map pour m'assurer qu'on est à la bonne place »). Pas de suivi GPS (Loi 25) : la position est lue UNE fois, jamais
+// gardée (seulement passée à la recherche d'adresses), pour centrer la carte et classer les adresses proposées (accord de Philippe, même jour).
+// Le déplacement ne démarre qu'au bouton du bas.
+function PlanMap() {
   const nav = useNavigate()
   const find = useLocation().state?.find          // ticket sans adresse : le déplacement garde le lien au ticket
+  const el = useRef(null)
+  const mapRef = useRef(null)
+  const pinRef = useRef(null)
+  const meRef = useRef(null)
+  const [here, setHere] = useState(null)          // { lat, lon } lue une seule fois
   const [searching, setSearching] = useState(!!find)
+  const [dest, setDest] = useState(null)          // { lat, lon, label, detail, company_id, source }
   const [err, setErr] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [night, toggleNight] = useNightMap(here)
+  const styleNight = useRef(night)
+  const guardRef = useRef(null)
+
+  useEffect(() => {
+    if (styleNight.current === night || !mapRef.current) return
+    styleNight.current = night
+    try { mapRef.current.setStyle(mapStyle(night), { diff: false }); guardRef.current?.(guardStyle(mapRef.current, night)) }
+    catch (e) { mapDiag('erreur', e.message) }
+  }, [night])
+
+  useEffect(() => {
+    const map = new maplibregl.Map({ container: el.current, style: mapStyle(styleNight.current), center: [-73.57, 45.5], zoom: 9, attributionControl: { compact: true } })
+    mapRef.current = map
+    let unguard = guardStyle(map, styleNight.current)
+    guardRef.current = g => { unguard(); unguard = g || (() => {}) }
+    // punaise avant le départ (Philippe 2026-12-17) : l'endroit touché devient la destination ; un autre appui la déplace
+    onLongPress(map, ll => dropPin(ll))
+    navigator.geolocation?.getCurrentPosition(p => {
+      const h = { lat: p.coords.latitude, lon: p.coords.longitude }
+      setHere(h)
+      if (!mapRef.current) return
+      const dot = document.createElement('div')
+      dot.style.cssText = 'width:22px;height:22px;border-radius:50%;background:#0066CC;border:4px solid #fff;box-shadow:0 0 0 2px rgba(0,102,204,.35),0 2px 6px rgba(0,0,0,.4)'
+      meRef.current = new maplibregl.Marker({ element: dot }).setLngLat([h.lon, h.lat]).addTo(map)
+      if (!pinRef.current) map.jumpTo({ center: [h.lon, h.lat], zoom: 14 })
+    }, () => {}, { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 })
+    return () => { guardRef.current?.(null); map.remove(); mapRef.current = null }
+  }, [])
+
   async function pick(r) {
-    setSearching(false)
+    setSearching(false); setErr(null)
     let d = r
     if (r.lat == null) {
       try { const g = await mapi.post('/geo/geocode', { address: r.detail }); d = { ...r, lat: g.data.lat, lon: g.data.lon } }
       catch (e) { setErr(errMsg(e)); return }
     }
-    const link = find?.link || { kind: d.company_id ? 'client' : 'rapide', company_id: d.company_id || null, company_name: d.source === 'client' ? d.label : null }
-    await startTrip({ ...link, dest_label: `${d.label}${d.detail ? `, ${d.detail}` : ''}`, dest_lat: d.lat, dest_lon: d.lon })
+    setDest(d)
+    const map = mapRef.current
+    if (!map) return
+    if (!pinRef.current) pinRef.current = new maplibregl.Marker({ color: '#DC2626' })
+    pinRef.current.setLngLat([d.lon, d.lat]).addTo(map)
+    map.flyTo({ center: [d.lon, d.lat], zoom: 16, duration: 800 })
   }
+  // Le point touché reste la destination ; l'adresse trouvée autour sert seulement de nom.
+  function dropPin(ll) {
+    const map = mapRef.current
+    if (!map) return
+    setErr(null)
+    if (!pinRef.current) pinRef.current = new maplibregl.Marker({ color: '#DC2626' })
+    pinRef.current.setLngLat(ll).addTo(map)
+    const p = { lat: ll.lat, lon: ll.lng }
+    setDest({ ...p, label: 'Recherche de l\'adresse…', detail: '', source: 'pin', pending: true })
+    mapi.get('/geo/reverse', { params: p })
+      .then(r => setDest(cur => cur && cur.lat === p.lat && cur.lon === p.lon
+        ? { ...p, label: r.data.label, detail: r.data.detail && !/^-?\d/.test(r.data.detail) ? r.data.detail : '', source: 'pin' } : cur))
+      .catch(() => setDest(cur => cur && cur.lat === p.lat && cur.lon === p.lon
+        ? { ...p, label: 'Endroit choisi sur la carte', detail: '', source: 'pin' } : cur))
+  }
+  function clearDest() { pinRef.current?.remove(); pinRef.current = null; setDest(null); if (here) mapRef.current?.flyTo({ center: [here.lon, here.lat], zoom: 14 }) }
+
+  async function go() {
+    setBusy(true); setErr(null)
+    try {
+      if (!dest) await startTrip(find?.link || { kind: 'rapide' })
+      else {
+        const link = find?.link || { kind: dest.company_id ? 'client' : 'rapide', company_id: dest.company_id || null, company_name: dest.source === 'client' ? dest.label : null }
+        await startTrip({ ...link, dest_label: `${dest.label}${dest.detail ? `, ${dest.detail}` : ''}`, dest_unit: dest.unit || null, dest_lat: dest.lat, dest_lon: dest.lon })
+      }
+    } catch (e) { setErr(errMsg(e)) } finally { setBusy(false) }
+  }
+
   return (
-    <div className="m-main">
-      <div className="m-card">
-        <h2>Navigation</h2>
-        <p>La navigation et le GPS ne fonctionnent que pendant un déplacement que tu démarres.</p>
-        {err && <div className="m-err">{err}</div>}
-        <button className="m-btn" onClick={() => setSearching(true)}>Choisir une destination et démarrer</button>
-        <button className="m-btn sec" style={{ marginTop: 8 }} onClick={() => nav('/m')}>Retour à l'accueil</button>
+    <div className={`m-map ${night ? 'm-night' : ''}`}>
+      <div ref={el} style={{ position: 'absolute', inset: 0 }} />
+      <div className="m-nav-top" style={{ background: 'var(--m-card)', color: 'var(--m-text)', padding: 8, display: 'flex', gap: 8, alignItems: 'center' }}>
+        <button className="m-fab" style={{ flexShrink: 0 }} onClick={() => nav('/m')} title="Accueil" aria-label="Accueil">🏠</button>
+        <div className="m-search" role="button" onClick={() => setSearching(true)}
+          style={{ flex: 1, minWidth: 0, margin: 0, cursor: 'text', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: dest ? 'var(--m-text)' : 'var(--m-muted)' }}>
+          🔍 {dest ? dest.label : 'Rechercher une adresse'}</div>
+        <button className="m-fab" style={{ flexShrink: 0 }} onClick={toggleNight} title={night ? 'Carte de jour' : 'Carte de nuit'}>{night ? '☀️' : '🌙'}</button>
       </div>
-      {searching && <DestinationSearch onPick={pick} onCancel={() => setSearching(false)} initialQ={find?.q} notice={find?.notice} />}
+      <div className="m-nav-bottom">
+        {err && <div className="m-err" style={{ marginBottom: 8 }}>{err}</div>}
+        {dest && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <b>📍 {dest.label}</b>
+              {dest.detail && <div className="m-muted" style={{ fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{dest.detail}</div>}
+            </div>
+            <button className="m-btn sec small" style={{ width: 'auto', flexShrink: 0 }} onClick={clearDest} aria-label="Enlever la destination">✕</button>
+          </div>
+        )}
+        <button className={`m-btn ${dest ? '' : 'green'}`} disabled={busy || dest?.pending} onClick={go}>
+          🚗 {dest ? 'Se déplacer à cette adresse' : 'Déplacement rapide (sans destination)'}</button>
+      </div>
+      {searching && <DestinationSearch onPick={pick} onCancel={() => setSearching(false)} initialQ={find?.q} notice={find?.notice} near={here} />}
     </div>
   )
 }
@@ -374,5 +495,5 @@ function NoTrip() {
 export default function Navigation(props) {
   const t = props.s?.trip || currentTrip()
   useEffect(() => { holdScreen(true); return () => holdScreen(false) }, [])
-  return t ? <NavMap key={t.ref} {...props} /> : <NoTrip />
+  return t ? <NavMap key={t.ref} {...props} /> : <PlanMap />
 }

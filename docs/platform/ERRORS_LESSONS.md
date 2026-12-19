@@ -1706,3 +1706,14 @@ Document canonique — `docs/platform/`, dépôt ERPCRM. Erreurs significatives 
 **Cause réelle** : (1) le poste 221 n'a que 2 places d'enregistrement (téléphone du bureau + 1) et chaque reconnexion de l'app laissait l'ancienne place prise 5 min → « 403 Max configured contacts reached », affiché à tort « mot de passe refusé » ; (2) le UCM n'annonce que 192.168.1.5 pour la voix, injoignable hors du bureau. Mes essais du 2026-12-10 s'étaient arrêtés à la connexion du relais (codes de refus), jamais jusqu'à un REGISTER et un INVITE réels.
 
 **Leçon (à ne pas refaire)** : un relais ou un lien vers un système externe doit, dès le départ, noter ce qu'il fait (sans secrets) et l'app doit dire pourquoi elle échoue ; et un essai « de bout en bout » va jusqu'au vrai échange (enregistrement + appel vers un numéro qui ne sonne chez personne), pas seulement jusqu'à la connexion.
+
+## TASK-064.2 — App du cellulaire bloquée à l'ouverture après une mise en ligne (2026-12-17)
+
+**2026-12-17** — Après mes constructions du frontend (textos dans l'app), Philippe attend plus de 20 s : l'app ne s'ouvre pas.
+
+**Cause réelle** : le service worker sert d'abord la copie gardée de `/m/` (choix du matin même pour ouvrir vite) ; cette copie pointait vers le fichier principal de l'ancienne version, effacé par `vite build`. Le serveur répond la page HTML avec 200 à la place du script → page blanche ; le rechargement automatique (`main.jsx`) est DANS ce fichier, donc jamais exécuté. Mes essais à l'écran n'avaient pas de service worker (page `/m` hors de la portée `/m/`, navigateur neuf), donc rien vu.
+
+**Leçon (à ne pas refaire)** : toute copie gardée doit être vérifiée contre ce dont elle dépend (ici son fichier principal) avant d'être servie ; et un essai de l'app après une mise en ligne se fait avec un service worker qui a déjà une ANCIENNE version (adresse `/m/`, deux chargements), pas seulement dans un navigateur neuf.
+
+
+**2026-12-17 (soir, TASK-064.4)** — Même écran blanc après la mise en ligne de TASK-064.3 (Philippe : « ça fait deux fois que tu fais cette erreur »). **Cause réelle** : ma correction vérifiait le fichier principal avec `caches.match(url)`, alors que le vrai chargement envoie `Origin` et que le serveur répond `Vary: Origin` → la vérification trouvait le fichier, le chargement non. Le test du matin n'avait pas fait le vrai cas (ancienne version gardée PUIS nouvelle mise en ligne qui efface les fichiers). **Leçon** : une protection se prouve en reproduisant la panne réelle avant ET après (ici : serveur d'essai, deux versions, service worker déjà installé) ; et ne pas compter sur une seule barrière quand une mise en ligne peut casser l'app de tout le monde — garder les fichiers de la version d'avant sur le serveur.

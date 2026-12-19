@@ -4,7 +4,8 @@ import httpx
 from decimal import Decimal
 from pathlib import Path
 from datetime import datetime, date
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+from app.core import email_format
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -799,6 +800,11 @@ async def add_communication(company_id: uuid.UUID, payload: dict, db: AsyncSessi
     result = await db.execute(select(Company).where(Company.id == company_id))
     if not result.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="Compagnie introuvable")
+    if payload.get("channel_type") == "email":              # TASK-003.10
+        try:
+            payload["value"] = email_format.valid(payload.get("value"))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     db.add(CommunicationChannel(entity_id=company_id, **payload))
     channel_type = payload.get("channel_type", "")
     value = payload.get("value", "")
@@ -1691,6 +1697,9 @@ class SitePayload(BaseModel):
     notes: str | None = None
     is_primary: bool = False
 
+    check_courriel = field_validator("billing_email")(lambda cls, v: email_format.valid(v))  # TASK-003.10
+
+
 class SiteUpdatePayload(BaseModel):
     label: str | None = None
     civic_number: str | None = None
@@ -1705,6 +1714,9 @@ class SiteUpdatePayload(BaseModel):
     notes: str | None = None
     is_active: bool | None = None
     is_primary: bool | None = None
+
+    check_courriel = field_validator("billing_email")(lambda cls, v: email_format.valid(v))  # TASK-003.10
+
 
 class SiteOut(BaseModel):
     id: uuid.UUID
@@ -1954,9 +1966,12 @@ async def company_finance(company_id: uuid.UUID, db: AsyncSession = Depends(get_
     zero = Decimal("0.00")
     balance_due = overdue = credits_available = billed_fy = zero
     overdue_count, oldest_days = 0, 0
+    from app.core import barter as bt
+    troc_cos = await bt.troc_company_ids(db)
     rows = []
     for i in invs:
         is_credit = i.credit_of_id is not None
+        troc = not is_credit and bt.is_troc(i, troc_cos)     # TASK-005.41 : une dette en troc n'est jamais en retard
         live = i.status not in ("brouillon", "annulee")
         if is_credit:
             paid = Decimal(applied.get(i.id) or 0)          # montant deja applique
@@ -1968,7 +1983,7 @@ async def company_finance(company_id: uuid.UUID, db: AsyncSession = Depends(get_
             remaining = max(zero, i.total - paid) if live else zero
             if live and remaining > 0:
                 balance_due += remaining
-                if i.due_date and i.due_date < today:
+                if i.due_date and i.due_date < today and not troc:
                     overdue += remaining
                     overdue_count += 1
                     oldest_days = max(oldest_days, (today - i.due_date).days)
@@ -1978,8 +1993,8 @@ async def company_finance(company_id: uuid.UUID, db: AsyncSession = Depends(get_
                      "issue_date": i.issue_date, "due_date": i.due_date, "status": i.status,
                      "total": float(i.total), "paid": float(paid),
                      "credited": float(credited.get(i.id) or 0) if not is_credit else 0.0, "remaining": float(remaining),
-                     "overdue": (not is_credit and live and remaining > 0 and bool(i.due_date and i.due_date < today)),
-                     "site_label": i.site_label_snapshot, "barter_settlement": i.barter_settlement,
+                     "overdue": (not is_credit and not troc and live and remaining > 0 and bool(i.due_date and i.due_date < today)),
+                     "site_label": i.site_label_snapshot, "barter_settlement": i.barter_settlement, "troc": troc,
                      "late_fee": i.late_fee_for_id is not None, "offered": i.offered_at is not None,
                      "transmission_status": i.transmission_status,
                      "credits": links_inv.get(i.id, []) if not is_credit else [], "applied_to": links_cr.get(i.id, []) if is_credit else []})

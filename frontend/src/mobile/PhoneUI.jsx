@@ -4,7 +4,7 @@
 // notes même sur la route… mettre l'appel en mute, la raccrocher et la mettre en attente… si je la mets en mute c'est
 // parce que je suis en auto et que je vais devoir dicter… je ne veux pas que le client m'entende ».
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import mapi, { errMsg } from './mapi'
 import * as phone from './phone'
 import { AddNumberSheet, Overdue } from './pages/Calls'
@@ -189,8 +189,10 @@ export function PhonePage() {
   const [hist, setHist] = useState(null)
   const [adding, setAdding] = useState(null)
   const [ok, setOk] = useState(null)
-  const loadHist = () => mapi.get('/calls/recent').then(r => setHist(r.data.slice(0, 10))).catch(() => {})
-  useEffect(() => { if (!inCall) { const t = setTimeout(loadHist, 1500); return () => clearTimeout(t) } }, [inCall])
+  // TASK-064.2 : plus de page « Derniers appels » séparée ; la liste se charge aussi PENDANT un appel (avant : seulement
+  // hors appel, il fallait raccrocher pour voir l'historique) et se relit à la fin de l'appel
+  const loadHist = () => mapi.get('/calls/recent').then(r => setHist(r.data.slice(0, 15))).catch(() => {})
+  useEffect(() => { const t = setTimeout(loadHist, inCall ? 0 : 1500); return () => clearTimeout(t) }, [inCall])
   const STATUS = { registered: ['green', `● Poste ${cfg?.extension || ''} connecté — tes appels partent avec le numéro de Simple IP`], connecting: ['orange', s.busy ? 'Poste 221 occupé par une connexion précédente : nouvel essai automatique (moins de 2 min)…'.replace('221', cfg?.extension || '') : 'Connexion…'],
     error: ['red', s.error || 'Erreur'], starting: ['orange', 'Connexion…'],
     off: ['', cfg && !cfg.configured ? 'Poste pas encore réglé' : 'Poste arrêté'] }   // 2026-12-11 : « pas encore réglé » s'affichait pendant le chargement
@@ -224,7 +226,8 @@ export function PhonePage() {
         {hist.map(c => {
           const who = c.contact?.name || c.company?.name || c.caller_name || c.number_fmt || 'Numéro masqué'
           return (
-            <div key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0', borderTop: '1px solid var(--m-line, #E5E7EB)' }}>
+            <div key={c.id} style={{ borderTop: '1px solid var(--m-line, #E5E7EB)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0' }}>
               <button disabled={!c.number || !!s.call} onClick={() => { setOk(null); src.current = 'liste'; setNum(c.number) }} title="Mettre ce numéro dans la case"
                 style={{ flex: 1, minWidth: 0, textAlign: 'left', background: 'none', border: 0, padding: 0, font: 'inherit', color: 'inherit' }}>
                 <div style={{ fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -234,7 +237,16 @@ export function PhonePage() {
               </button>
               {c.number && !c.contact && <button className="m-chip blue" style={{ border: 0, font: 'inherit', fontSize: 13, fontWeight: 700, flexShrink: 0 }}
                 onClick={() => { setOk(null); setAdding(c) }}>+ Contact</button>}
-            </div>)
+            </div>
+            {(c.ticket || c.contact || c.company || c.overdue) && <div style={{ padding: '0 0 8px' }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {c.ticket && <Link to={`/m/t/${c.ticket.id}`} className="m-chip blue">Ticket en cours : {c.ticket.number}</Link>}
+                {c.contact && <Link className="m-chip" to={`/m/p/${c.contact.id}`}>Contact</Link>}
+                {c.company && <Link className="m-chip" to={`/m/c/${c.company.id}`}>Entreprise</Link>}
+              </div>
+              <Overdue o={c.overdue} />
+            </div>}
+          </div>)
         })}
       </div>}
       {adding && <AddNumberSheet number={adding.number} numberFmt={adding.number_fmt} onClose={() => setAdding(null)}

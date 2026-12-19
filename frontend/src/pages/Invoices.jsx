@@ -38,7 +38,11 @@ const CREDIT_STATUS_LABELS = {
   envoyee: { label: 'Ouvert', color: 'var(--brand)' },
   payee:   { label: 'Crédité', color: '#059669' },   // Philippe 2026-11-05 : « Crédité », pas « Fermé »
 }
-const statusOf = inv => inv.offered_at ? { label: 'Offerte', color: '#8B5CF6' } : isSent(inv) ? SENT : creditedLabel(inv) || ((inv.credit_of_id ? CREDIT_STATUS_LABELS : STATUS_LABELS)[inv.status] || STATUS_LABELS.brouillon)
+// TASK-005.41 (Philippe 2026-12-16) : une facture ouverte en troc (sa case, ou la pastille « troc » de la compagnie) n'est
+// jamais « En retard » : pastille « Troc »
+const TROC = { label: 'Troc', color: '#A855F7' }
+const isTrocOpen = inv => inv.troc && !inv.credit_of_id && ['envoyee', 'en_retard', 'partiellement_payee'].includes(inv.status)
+const statusOf = inv => isTrocOpen(inv) ? TROC : inv.offered_at ? { label: 'Offerte', color: '#8B5CF6' } : isSent(inv) ? SENT : creditedLabel(inv) || ((inv.credit_of_id ? CREDIT_STATUS_LABELS : STATUS_LABELS)[inv.status] || STATUS_LABELS.brouillon)
 // TASK-057.1 : colonnes triables / filtrables
 const COLUMNS = {
   date: { value: i => i.issue_date, type: 'date' },
@@ -78,6 +82,7 @@ export default function Invoices({ creditsOnly = false }) {
   const { loading, complete, reload: load } = list
   const invoices = filter === 'non_transmise'
     ? list.rows.filter(i => i.transmission_status === 'non_transmise' && !['brouillon', 'annulee'].includes(i.status))
+    : filter === 'en_retard' ? list.rows.filter(i => !i.troc)        // TASK-005.41 : le troc n'est jamais en retard
     : list.rows
 
   async function markOverdue() {
@@ -102,7 +107,8 @@ export default function Invoices({ creditsOnly = false }) {
     }
     if (!isOpen(i)) return false
     // TASK-059.1 : une facture a regler en troc n'est ni en retard ni a venir (comptee a part, comme sur la carte)
-    if ((dash.key === 'retard' || dash.key === 'avenir' || dash.age) && i.barter_settlement) return false
+    if (dash.key?.startsWith('troc')) return !!i.troc && (!dash.companyId || i.company_id === dash.companyId)   // TASK-005.41 : case « Troc »
+    if ((dash.key === 'retard' || dash.key === 'avenir' || dash.age) && i.troc) return false
     if (dash.key === 'retard') return daysLate(i) > 0
     if (dash.key === 'avenir') return daysLate(i) <= 0
     if (dash.age) { const [a, b] = AGE[dash.age]; const n = daysLate(i); return n >= a && n <= b }
@@ -211,7 +217,7 @@ export default function Invoices({ creditsOnly = false }) {
                         <span title="Envoyée au client par l'ancien logiciel, avant Zoho" style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, color: 'var(--c-muted)', border: '1px solid var(--c-border)', borderRadius: 10, padding: '1px 7px' }}>Autre CRM</span>
                       )}
                     </td>
-                    <td className={inv.status === 'en_retard' ? 'overdue' : ''} style={{ whiteSpace: 'nowrap' }}>{fmtDate(inv.due_date)}</td>
+                    <td className={inv.status === 'en_retard' && !inv.troc ? 'overdue' : ''} style={{ whiteSpace: 'nowrap' }}>{fmtDate(inv.due_date)}</td>
                     <td style={{ textAlign: 'right', fontWeight: 600 }}>{fmt(inv.total)}</td>
                     <td style={{ fontSize: 12, color: 'var(--c-muted)' }} title={inv.open_count > 1 ? `Ouvert ${inv.open_count} fois` : ''}>
                       {inv.last_opened_at ? `👁 ${fmtOpened(inv.last_opened_at)}` : '—'}

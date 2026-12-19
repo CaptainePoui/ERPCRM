@@ -149,14 +149,14 @@ document.addEventListener('visibilitychange', () => {
 // ------------------------------------------------------------------ déplacement
 
 export async function startTrip({ kind = 'rapide', company_id = null, company_name = null, ticket_id = null, ticket_label = null,
-  dest_label = null, dest_lat = null, dest_lon = null } = {}) {
+  dest_label = null, dest_unit = null, dest_lat = null, dest_lon = null } = {}) {
   if (trip) return trip
   const ref = uid()
-  trip = { ref, kind, company_id, company_name, ticket_id, ticket_label, dest_label, dest_lat, dest_lon,
+  trip = { ref, kind, company_id, company_name, ticket_id, ticket_label, dest_label, dest_unit, dest_lat, dest_lon,
     started_at: new Date().toISOString(), km: { last: null, meters: 0, estimated: 0 }, gaps: [], server_id: null }
   await saveTrip()
   await qAdd({ type: 'trip_start', ref, payload: { client_ref: ref, kind, company_id, ticket_id, started_at: trip.started_at,
-    dest_label, dest_lat, dest_lon } })
+    dest_label, dest_unit, dest_lat, dest_lon } })
   lastRecorded = null
   startWatch()
   // position de départ tout de suite

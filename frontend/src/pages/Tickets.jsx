@@ -8,6 +8,7 @@ import './Tickets.css'
 import useTableSort from '../hooks/useTableSort'
 import { SortTh } from '../components/SortableTable'
 import DashStrip, { DashList, DashFilterBar } from '../components/DashStrip'
+import { fullTitle, shortName } from '../utils/shortName'
 
 const PRIORITY_LABELS = {
   faible:   { label: 'Faible',    color: '#6B7280' },
@@ -158,7 +159,10 @@ export default function Tickets() {
 
   const dashMatch = t => !dash || (dash.techId ? OPEN_STATUSES.includes(t.status) && t.assigned_to_id === dash.techId : DASH_MATCH[dash.key](t))
   const filtered = tickets.filter(t =>
-    (dash ? dashMatch(t) : (statusFilters.size === 0 || statusFilters.has(t.status))) &&
+    (dash ? dashMatch(t) : (statusFilters.size === 0 || statusFilters.has(t.status)
+      // TASK-006.69 (Philippe 2026-12-15) : « Fermés » montre aussi les facturés (fermés avec facture) ; la pastille
+      // de la colonne État les distingue : « Facturé » (bleu) / « Fermé » (gris)
+      || (t.status === 'facture' && statusFilters.has('ferme')))) &&
     (t.title.toLowerCase().includes(search.toLowerCase()) ||
      t.company_name.toLowerCase().includes(search.toLowerCase()) ||
      (t.contact_name || '').toLowerCase().includes(search.toLowerCase()))
@@ -224,7 +228,7 @@ export default function Tickets() {
                   <tr key={t.id} className="tkt-row" onClick={() => navigate(`/tickets/${t.id}`)}>
                     <td style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>{t.number}</td>
                     <td className="tkt-title">{t.title}</td>
-                    <td><EntityLink kind="company" id={t.company_id}>{t.company_name}</EntityLink></td>
+                    <td><EntityLink kind="company" id={t.company_id} title={fullTitle(t.company_name)}>{shortName(t.company_name)}</EntityLink></td>
                     <td style={{ color: 'var(--c-muted)', fontSize: 13 }}>{t.contact_name || '—'}</td>
                     <td style={{ color: 'var(--c-muted)' }}>{t.assigned_name || '—'}</td>
                     <td><span className="tkt-badge" style={{ background: s.color }}>{s.label}</span></td>

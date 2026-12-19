@@ -22,6 +22,7 @@ import httpx
 
 from app.core.config import settings
 from app.core import zeko
+from app.core.mail_store import decode_bytes
 
 async def load_config(db) -> dict:
     """Reglages de lecture (Administration -> Integrations) + les boites ou chercher : TOUTES les boites actives
@@ -37,7 +38,7 @@ async def load_config(db) -> dict:
 def _decode(value: str | None) -> str:
     out = []
     for b, enc in email.header.decode_header(value or ""):
-        out.append(b.decode(enc or "utf-8", errors="replace") if isinstance(b, bytes) else b)
+        out.append(decode_bytes(b, enc) if isinstance(b, bytes) else b)
     return "".join(out)
 
 
@@ -48,7 +49,7 @@ def _text(msg) -> str:
         if part.get("Content-Disposition") or ctype not in ("text/plain", "text/html"):
             continue
         payload = part.get_payload(decode=True) or b""
-        txt = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        txt = decode_bytes(payload, part.get_content_charset())
         if ctype == "text/plain" and not plain:
             plain = txt
         elif ctype == "text/html" and not rich:
@@ -187,13 +188,14 @@ async def _client_of_sender(db, sender: str | None):
     qui vont TOUS au meme client, au moins 2 fois (meme regle que la banque, bank_matching._rules_from_history)."""
     from sqlalchemy import select
     from app.models.bank_account import BankPayeeRule, BankTransaction
-    from app.core.bank_matching import payee_key
+    from app.core.bank_matching import payee_key, rule_key_for
     k = payee_key(sender)
     if not k:
         return None
-    rule = (await db.execute(select(BankPayeeRule).where(BankPayeeRule.payee_key == k))).scalar_one_or_none()
-    if rule and rule.company_id:
-        return rule.company_id
+    rules = {r.payee_key: r.company_id for r in (await db.execute(select(BankPayeeRule).where(BankPayeeRule.company_id.is_not(None)))).scalars().all()}
+    rk = rule_key_for(k, rules)                     # TASK-042.28 : une règle au nom coupé reconnaît le nom au long
+    if rk:
+        return rules[rk]
     hist = [cid for p, cid in (await db.execute(select(BankTransaction.payee, BankTransaction.company_id).where(
         BankTransaction.status == "matched", BankTransaction.amount > 0, BankTransaction.company_id.is_not(None),
         BankTransaction.payee.is_not(None)))).all() if payee_key(p) == k]

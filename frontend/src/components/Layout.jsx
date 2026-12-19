@@ -179,6 +179,27 @@ function applyTheme(t) {
   else document.documentElement.removeAttribute('data-theme')
 }
 
+// TASK-050.1 (Philippe 2026-12-18 : « en mode nuit, quand je copie le texte du ticket ça le copie avec un fond noir… il
+// faut que j'enlève le fond noir et que je mette l'écriture en noir ») : en mode nuit, une copie garde le texte et sa forme
+// (paragraphes, gras, listes, liens) mais sans couleurs ni fond ; collé ailleurs, il prend les couleurs du document.
+// Les champs de saisie copient déjà du texte seul : on les laisse faire. Le mode jour ne change pas.
+function copyWithoutNightColors(e) {
+  if (document.documentElement.getAttribute('data-theme') !== 'dark' || !e.clipboardData) return
+  const t = e.target
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return
+  const box = document.createElement('div')
+  for (let i = 0; i < sel.rangeCount; i++) box.appendChild(sel.getRangeAt(i).cloneContents())
+  box.querySelectorAll('*').forEach(el => {
+    el.removeAttribute('style'); el.removeAttribute('class'); el.removeAttribute('color'); el.removeAttribute('bgcolor')
+  })
+  box.querySelectorAll('script, style, button, svg').forEach(el => el.remove())
+  e.clipboardData.setData('text/html', box.innerHTML)
+  e.clipboardData.setData('text/plain', sel.toString())
+  e.preventDefault()
+}
+
 function initials(name) {
   return (name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join('')
 }
@@ -323,7 +344,11 @@ export default function Layout({ user, onLogout, children }) {
     api.get('/v1/settings').then(r => applyTheme(r.data.ui_theme || 'jour')).catch(() => {})
     const onChange = e => applyTheme(e.detail)
     window.addEventListener('erpcrm-theme', onChange)
-    return () => { window.removeEventListener('erpcrm-theme', onChange); document.documentElement.removeAttribute('data-theme') }
+    document.addEventListener('copy', copyWithoutNightColors)
+    return () => {
+      window.removeEventListener('erpcrm-theme', onChange); document.removeEventListener('copy', copyWithoutNightColors)
+      document.documentElement.removeAttribute('data-theme')
+    }
   }, [])
 
   return (

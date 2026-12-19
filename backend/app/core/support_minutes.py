@@ -66,6 +66,13 @@ def _running(rb: CompanyRecurringBilling, on: date) -> bool:
     return True
 
 
+async def has_running_recurring(db: AsyncSession, company_id, on: date) -> bool:
+    """TASK-006.80 : la compagnie a-t-elle une facture récurrente qui roule (active, commencée, ni terminée ni en pause) ?
+    Oui -> son temps de ticket est facturé à la minute ; non -> au bloc avec tolérance (tickets._rate_info)."""
+    rows = (await db.execute(select(CompanyRecurringBilling).where(CompanyRecurringBilling.company_id == company_id))).scalars().all()
+    return any(_running(rb, on) for rb in rows)
+
+
 async def per_service(db: AsyncSession) -> int:
     from app.api.v1.endpoints.settings import get_setting
     try:

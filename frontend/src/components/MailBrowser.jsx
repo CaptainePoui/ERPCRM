@@ -293,7 +293,14 @@ function AddSenderModal({ mail, s, onClose, onDone }) {
   const [dup, setDup] = useState(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const [newCo, setNewCo] = useState(null)        // TASK-006.67 : nom de la compagnie à créer (fenêtre ouverte)
   useEffect(() => { api.get('/v1/companies').then(r => setCompanies(r.data)) }, [])
+  function companyCreated(c) {
+    setNewCo(null)
+    if (!c) return
+    setCompanies(prev => prev.some(x => x.id === c.id) ? prev : [...prev, c])
+    setCompany({ id: c.id, label: c.name })
+  }
   const set = (k, v) => setF(p => ({ ...p, [k]: v }))
   async function save(allow) {
     setBusy(true); setErr('')
@@ -317,7 +324,8 @@ function AddSenderModal({ mail, s, onClose, onDone }) {
     </div>
   )
   return (
-    <div className="modal-overlay" style={{ zIndex: 300 }}>
+    // TASK-006.68 : fenêtre à droite, fond clair -- le courriel reste lisible à gauche (nom de la compagnie, signature)
+    <div className="modal-overlay" style={{ zIndex: 300, justifyContent: 'flex-end', paddingRight: 24, background: 'rgba(0,0,0,0.12)' }}>
       <div className="modal-box" style={{ maxWidth: 520 }} onClick={e => e.stopPropagation()}>
         <h3 className="modal-title">Ajouter l'expéditeur aux contacts</h3>
         <p style={{ fontSize: 12, color: 'var(--c-muted)', marginTop: -6 }}>Pré-rempli avec son nom et les numéros lus dans sa signature : vérifie avant d'enregistrer.</p>
@@ -326,10 +334,15 @@ function AddSenderModal({ mail, s, onClose, onDone }) {
           {row('Courriel', 'email')}{row('Cellulaire', 'mobile')}
           {row('Téléphone', 'phone')}{row('Poste', 'extension')}
         </div>
-        <Autocomplete label="Compagnie" items={companies.map(c => ({ id: c.id, label: c.name, sub: c.account_number }))} value={company} onSelect={setCompany} placeholder="(aucune)" />
+        <Autocomplete label="Compagnie" items={companies.map(c => ({ id: c.id, label: c.name, sub: c.account_number }))} value={company} onSelect={setCompany}
+          onCreate={name => setNewCo(name)} placeholder="(aucune) — tape un nom pour la créer" />
+        {!company && s.new_company && (
+          <button className="btn-secondary" style={{ fontSize: 12, marginTop: 4 }} onClick={() => setNewCo(s.new_company)}>+ Créer la compagnie « {s.new_company} »</button>
+        )}
+        {newCo !== null && <QuickNewCompany initialName={newCo} initialPhone={f.phone || ''} onCreated={companyCreated} onClose={() => setNewCo(null)} />}
         {dup && (
           <div style={{ fontSize: 13, background: 'var(--c-tint-amber)', color: 'var(--c-on-amber)', borderRadius: 6, padding: 8, marginTop: 8 }}>
-            Existe peut-être déjà : {dup.map(m => `${m.nom}${m.courriel ? ' <' + m.courriel + '>' : ''}`).join(' ; ')}.
+            Existe peut-être déjà : {dup.map(m => `${m.nom}${m.courriel ? ' <' + m.courriel + '>' : ''}${m.raison ? ' (' + m.raison + ')' : ''}`).join(' ; ')}.
             <button className="btn-secondary" style={{ fontSize: 12, marginLeft: 8 }} disabled={busy} onClick={() => save(true)}>Créer quand même</button>
           </div>
         )}
@@ -394,17 +407,16 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
   const [ruleMsg, setRuleMsg] = useState('')
   async function makeRule() { setRuleMsg(''); setOfferRule(false); const x = await api.get(`/v1/mail/rules/suggest/${m.id}`); setRule(x.data) }
   useEffect(() => { setOfferRule(false); setRuleMsg(''); setRule(null) }, [id])
-  const [making, setMaking] = useState(null)       // 'ticket' | 'task' | 'rdv'
+  const [making, setMaking] = useState(null)       // 'ticket' | 'task' | 'rdv' | 'link'
+  const [linkMsg, setLinkMsg] = useState('')       // TASK-006.82
   const [compose, setCompose] = useState(null)     // 'reply' | 'reply_all' | 'forward'
   const [sentMsg, setSentMsg] = useState('')
   const [askCompany, setAskCompany] = useState(false)   // TASK-047.4 : seulement a l'ouverture du courriel
   const [blocking, setBlocking] = useState(false)       // TASK-047.7
   const [junkMsg, setJunkMsg] = useState('')
-  const [zekoMsg, setZekoMsg] = useState('')          // TASK-006.33 : « Zéko, règle ce courriel »
-  const [zekoBusy, setZekoBusy] = useState(false)
 
   useEffect(() => {
-    setM(null); setErr(''); setAskCompany(false); setJunkMsg(''); setZekoMsg('')
+    setM(null); setErr(''); setAskCompany(false); setJunkMsg('')
     api.get(`/v1/mail/${id}`).then(r => { setM(r.data); onChanged?.({ ...r.data, is_read: true }); setAskCompany(r.data.company_choices?.length > 1) })
       .catch(e => setErr(e.response?.data?.detail || 'Courriel introuvable'))
   }, [id])   // eslint-disable-line
@@ -413,18 +425,6 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
   if (!m) return <div style={{ padding: 24, color: 'var(--c-muted)' }}>Chargement…</div>
 
   const update = patch => { const next = { ...m, ...patch }; setM(next); onChanged?.(next) }
-  // TASK-006.33 : tout passe par un ticket ; Zéko règle la demande s'il est sûr (ticket fermé, courriel au client
-  // après le changement), sinon il pose sa question dans le ticket
-  async function zekoHandle() {
-    if (!m.company_id) { setZekoMsg('Classe d\'abord ce courriel dans la fiche du client.'); return }
-    setZekoBusy(true); setZekoMsg('')
-    try {
-      const r = await api.post(`/v1/mail/${m.id}/zeko-request`)
-      update({ ticket_id: r.data.ticket_id })
-      navigate(`/tickets/${r.data.ticket_id}`)
-    } catch (e) { setZekoMsg(e.response?.data?.detail || 'Zéko ne peut pas régler ce courriel') }
-    setZekoBusy(false)
-  }
   const company = m.company_id ? { id: m.company_id, label: m.company_name } : null
   const contact = m.contact_id ? { id: m.contact_id, label: m.contact_name } : null
   const out = m.direction === 'out'
@@ -548,11 +548,7 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
           {m.all_to && (m.all_to !== m.reply_to || m.all_cc) && <button className="btn-secondary" onClick={() => setCompose('reply_all')}>↩ Répondre à tous</button>}
           <button className="btn-secondary" onClick={() => setCompose('forward')}>➜ Transférer</button>
           <button className="btn-secondary" onClick={() => setMaking('rdv')}>📅 Créer un RDV</button>
-          {!out && !m.junk_at && <button className="btn-secondary" style={{ color: 'var(--brand)', borderColor: 'var(--brand)' }} disabled={zekoBusy}
-            title="Zéko lit la demande dans un ticket : s'il est sûr, il fait le changement, ferme le ticket et le client reçoit le courriel ; sinon il te pose une question dans le ticket"
-            onClick={zekoHandle}>{zekoBusy ? 'Un instant…' : 'Zéko, règle ce courriel'}</button>}
         </div>
-        {zekoMsg && <div style={{ fontSize: 13, marginTop: 8, color: 'var(--c-on-amber)' }}>{zekoMsg}</div>}
         {m.auto_reply && <AutoReplyBox key={m.id} mail={m} onDone={ar => update({ auto_reply: ar, reviewed_at: new Date().toISOString() })} />}
         {m.zeko_rdv_proposal && <ZekoRdvBox key={m.id} mail={m} onDone={pr => update({ zeko_rdv_proposal: pr, zeko_rdv_pending: false })} />}
         {sentMsg && <div style={{ fontSize: 13, marginTop: 8, color: sentMsg.startsWith('Envoyé de') ? 'var(--c-on-green)' : 'var(--c-on-amber)' }}>✓ {sentMsg}</div>}
@@ -569,7 +565,10 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
           {m.ticket_id
             ? <button className="btn-secondary" onClick={() => navigate(`/tickets/${m.ticket_id}`)}>🎫 Voir le ticket</button>
-            : <button className="btn-secondary" onClick={() => setMaking('ticket')}>🎫 Faire un ticket</button>}
+            : <>
+                <button className="btn-secondary" onClick={() => setMaking('ticket')}>🎫 Faire un ticket</button>
+                <button className="btn-secondary" title="Ce courriel entre dans un ticket qui existe déjà, à son heure" onClick={() => setMaking('link')}>🔗 Lier à un ticket</button>
+              </>}
           {m.task_id
             ? <button className="btn-secondary" onClick={() => navigate('/tasks')}>✅ Tâche faite</button>
             : <button className="btn-secondary" onClick={() => setMaking('task')}>✅ Faire une tâche</button>}
@@ -589,6 +588,7 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
           </div>
         )}
         {junkMsg && <div style={{ fontSize: 13, marginTop: 8, color: 'var(--c-on-green)' }}>✓ {junkMsg}</div>}
+        {linkMsg && <div style={{ fontSize: 13, marginTop: 8, color: 'var(--c-on-green)' }}>✓ {linkMsg}</div>}
         {m.scan_status === 'danger' && (
           <div style={{ marginTop: 10, padding: '10px 12px', borderRadius: 8, background: '#FEE2E2', color: '#991B1B', fontSize: 13, border: '1px solid #FCA5A5' }}>
             <b>⚠ Courriel dangereux</b> : {m.scan_detail}. Les pièces jointes sont bloquées et les liens ne s'ouvrent pas. Ne répondez pas aux demandes qu'il contient.
@@ -616,6 +616,13 @@ function Reader({ id, onChanged, onClose, onOpen, onSent, onMoved, go }) {
       {making === 'ticket' && <NewTicketModal prefillCompany={company} prefillContact={contact}
         prefillTitle={(m.subject || '').slice(0, 255)} prefillDescription={quote}
         onClose={() => setMaking(null)} onCreated={t => linked('ticket', t)} />}
+      {making === 'link' && <LinkTicketModal mail={m} onClose={() => setMaking(null)}
+        onDone={async r => {
+          setMaking(null)
+          setLinkMsg(`Entré dans le ${r.number}${r.entered > 1 ? ` avec ${r.entered - 1} autre${r.entered > 2 ? 's' : ''} courriel${r.entered > 2 ? 's' : ''} du même fil` : ''}${r.ref ? ` ; ${r.ref} de ${r.ref_domain} lié : la suite y entrera seule` : ''}.`)
+          const fresh = await api.get(`/v1/mail/${m.id}`)
+          update(fresh.data)
+        }} />}
       {making === 'rdv' && <GoogleEventModal data={rdvData()} onClose={() => setMaking(null)} onSaved={() => setMaking(null)} />}
       {making === 'task' && <NewTaskModal prefillCompany={company} prefillContact={contact}
         prefillTitle={(m.subject || '').slice(0, 255)} prefillDescription={quote}
@@ -770,6 +777,46 @@ function MailOpens({ id }) {
     <div style={{ fontSize: 12, marginTop: 4, color: opens.length ? '#059669' : 'var(--c-faint)' }}
       title={opens.map(o => new Date(o.opened_at).toLocaleString('fr-CA')).join('\n')}>
       {opens.length ? `👁 Ouvert ${opens.length} fois · dernière fois le ${new Date(opens[0].opened_at).toLocaleString('fr-CA')}` : 'Pas encore ouvert (ou images bloquées chez le destinataire)'}
+    </div>
+  )
+}
+
+
+// TASK-006.82 : « 🔗 Lier à un ticket » -- le courriel entre dans un ticket existant, à son heure ; le numéro d'un autre
+// système de billets dans l'objet (« [## 12420 ##] ») est lié au ticket et les autres courriels du fil y entrent aussi
+function LinkTicketModal({ mail, onClose, onDone }) {
+  const [items, setItems] = useState(null)
+  const [pick, setPick] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  useEffect(() => {
+    api.get(`/v1/mail/${mail.id}/ticket-choices`).then(r => {
+      setItems(r.data)
+      const s = r.data.find(t => t.suggested)
+      if (s) setPick(s)
+    }).catch(() => setItems([]))
+  }, [mail.id])
+  async function go() {
+    setBusy(true); setErr('')
+    try { onDone((await api.post(`/v1/mail/${mail.id}/to-ticket`, { ticket_id: pick.id })).data) }
+    catch (e) { setErr(e.response?.data?.detail || 'Lien impossible'); setBusy(false) }
+  }
+  return (
+    <div className="modal-overlay">
+      <div className="modal-box" style={{ width: 'min(560px, 92vw)' }}>
+        <div className="modal-title">🔗 Lier à un ticket</div>
+        <div style={{ fontSize: 13, color: 'var(--c-text-2)', marginBottom: 12 }}>
+          « {mail.subject || '(sans objet)'} » entre dans le ticket choisi, à son heure. Si l'objet porte le numéro d'un autre
+          système de billets, ce numéro est lié au ticket : les autres courriels du même fil y entrent aussi, et la suite y entrera seule.
+        </div>
+        {items === null ? <div style={{ fontSize: 13 }}>Chargement…</div>
+          : <Autocomplete label="Ticket" items={items} value={pick} onSelect={setPick} placeholder="Numéro, titre ou compagnie…" autoFocus={!pick} />}
+        {err && <div style={{ fontSize: 13, color: 'var(--c-on-red)', marginTop: 8 }}>{err}</div>}
+        <div className="modal-actions">
+          <button className="btn-secondary" onClick={onClose} disabled={busy}>Annuler</button>
+          <button className="btn-primary" onClick={go} disabled={!pick || busy}>{busy ? 'Lien…' : 'Lier'}</button>
+        </div>
+      </div>
     </div>
   )
 }

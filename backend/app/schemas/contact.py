@@ -1,4 +1,5 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+from app.core import email_format
 from datetime import datetime
 import uuid
 from app.schemas.common import StatusOut
@@ -30,6 +31,8 @@ class ContactCreate(BaseModel):
     status_ids: list[uuid.UUID] = []
     allow_duplicate: bool = False      # « Créer quand même » apres l'avertissement (TASK-003.3)
 
+    check_courriel = field_validator("email", "email_other")(lambda cls, v: email_format.valid(v))  # TASK-003.10
+
 
 class ContactUpdate(BaseModel):
     first_name: str | None = None
@@ -44,6 +47,8 @@ class ContactUpdate(BaseModel):
     sipv_sync: bool | None = None
     notes_internal: str | None = None
     is_active: bool | None = None
+
+    check_courriel = field_validator("email", "email_other")(lambda cls, v: email_format.valid(v))  # TASK-003.10
 
 
 class ContactListItem(BaseModel):
@@ -93,6 +98,8 @@ class ContactCompanyLink(BaseModel):
     function_ids: list[uuid.UUID] = []
     is_primary: bool = False
 
+    check_courriel = field_validator("email")(lambda cls, v: email_format.valid(v))  # TASK-003.10
+
 
 class ContactCompanyUpdate(BaseModel):
     email: str | None = None
@@ -101,3 +108,5 @@ class ContactCompanyUpdate(BaseModel):
     function_ids: list[uuid.UUID] | None = None
     is_primary: bool | None = None
     is_active: bool | None = None
+
+    check_courriel = field_validator("email")(lambda cls, v: email_format.valid(v))  # TASK-003.10

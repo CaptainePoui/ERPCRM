@@ -12,6 +12,8 @@
   .m-app { --m-bg: #0F141A; --m-card: #1A222C; --m-text: #E8EDF3; --m-muted: #9AA7B6; --m-line: #2A3542; --m-chip: #22303F; --m-blue: #3D8FE0; --m-title: #FFFFFF; }
 }
 .m-app * { box-sizing: border-box; }
+/* Carte de nuit (2026-12-17) : les barres posées sur la carte passent aussi en foncé, même si le téléphone est en mode clair */
+.m-map.m-night { --m-bg: #0F141A; --m-card: #1A222C; --m-text: #E8EDF3; --m-muted: #9AA7B6; --m-line: #2A3542; --m-chip: #22303F; --m-blue: #3D8FE0; --m-title: #FFFFFF; }
 .m-header { display: flex; align-items: center; gap: 8px; padding: calc(env(safe-area-inset-top) + 8px) 12px 8px; background: var(--m-blue); color: #fff; flex-shrink: 0; }
 .m-header h1 { flex: 1; font-size: 19px; margin: 0; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-iconbtn { background: transparent; border: 0; color: inherit; font-size: 24px; min-width: 44px; min-height: 44px; border-radius: 10px; cursor: pointer; }
@@ -74,8 +76,8 @@
 .m-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 50; display: flex; align-items: flex-end; }
 .m-sheet { background: var(--m-bg); width: 100%; max-height: 92vh; overflow-y: auto; border-radius: 20px 20px 0 0; padding: 16px 14px calc(env(safe-area-inset-bottom) + 16px); }
 .m-sheet h2 { margin: 0 0 12px; font-size: 20px; }
-.m-menu { position: fixed; inset: 0; z-index: 60; display: flex; }
-.m-menu nav { width: 82%; max-width: 340px; background: var(--m-card); height: 100%; padding: calc(env(safe-area-inset-top) + 16px) 8px 16px; overflow-y: auto; box-shadow: 4px 0 20px rgba(0,0,0,.2); }
+.m-menu { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: row-reverse; }   /* menu à droite (TASK-064.5) */
+.m-menu nav { width: 82%; max-width: 340px; background: var(--m-card); height: 100%; padding: calc(env(safe-area-inset-top) + 16px) 8px 16px; overflow-y: auto; box-shadow: -4px 0 20px rgba(0,0,0,.2); }
 .m-menu .m-shade { flex: 1; background: rgba(0,0,0,.4); }
 .m-menu a, .m-menu button.m-link { display: flex; align-items: center; gap: 12px; padding: 14px 12px; min-height: 52px; border-radius: 12px; color: var(--m-text); text-decoration: none;
   font-weight: 700; font-size: 17px; background: none; border: 0; width: 100%; font-family: inherit; cursor: pointer; text-align: left; }

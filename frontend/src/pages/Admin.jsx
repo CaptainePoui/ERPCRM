@@ -467,6 +467,10 @@ function TicketsSettingsPanel() {
       minutes: String(r.data.ticket_reminder_minutes), sound: r.data.ticket_reminder_sound,
       volume: r.data.ticket_reminder_volume, visual: r.data.ticket_reminder_visual,
       support: String(r.data.support_minutes_per_service ?? 5),
+      reopen: String(r.data.ticket_reopen_days ?? 30),
+      wait: String(r.data.ticket_wait_reminder_days ?? 7),
+      tasks: !!r.data.ticket_tasks_enabled,
+      idle: String(r.data.ticket_idle_minutes ?? 2),
     }))
   }, [])
   const set = (k, v) => { setF(x => ({ ...x, [k]: v })); setSaved(false) }
@@ -478,6 +482,10 @@ function TicketsSettingsPanel() {
         ticket_reminder_minutes: parseInt(f.minutes) || 0, ticket_reminder_sound: f.sound,
         ticket_reminder_volume: f.volume, ticket_reminder_visual: f.visual,
         support_minutes_per_service: parseInt(f.support) || 0,
+        ticket_reopen_days: parseInt(f.reopen) || 0,
+        ticket_wait_reminder_days: parseInt(f.wait) || 0,
+        ticket_tasks_enabled: f.tasks,
+        ticket_idle_minutes: parseInt(f.idle) || 0,
       })
       window.dispatchEvent(new Event('erpcrm-settings'))
       setSaved(true)
@@ -517,6 +525,13 @@ function TicketsSettingsPanel() {
         {perm === 'default' && <button className="btn-secondary" style={{ fontSize: 12 }} onClick={async () => setPerm(await askNotificationPermission())}>Autoriser</button>}
         {perm === 'granted' && <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => showNotification('Ticket #ESSAI — Simple IP', 'Chrono actif depuis 30 min')}>Essayer</button>}
       </div>
+      <div style={row}>
+        <span style={{ minWidth: 150 }}>Sans activité</span>
+        <span>demander après</span>
+        <input type="number" min="0" value={f.idle} onChange={e => set('idle', e.target.value)} style={{ width: 90 }} />
+        <span>minutes</span>
+        <span style={{ color: 'var(--c-faint)', fontSize: 12 }}>sans souris ni clavier sur le ticket : le chrono continue et une fenêtre demande s'il faut mettre la pause au début de l'inactivité ; 0 = ne jamais demander</span>
+      </div>
       <div className="adm-panel-header" style={{ marginTop: 8 }}><span className="adm-count">Minutes de support incluses</span></div>
       <p style={{ color: 'var(--c-muted)', fontSize: 13, marginBottom: 12 }}>
         Chaque unité d'un service coché « donne des minutes de support » (Catalogue) sur la facture récurrente d'un client donne ce nombre de minutes chaque mois,
@@ -529,6 +544,36 @@ function TicketsSettingsPanel() {
         <span style={{ color: 'var(--c-faint)', fontSize: 12 }}>0 = aucune</span>
       </div>
       <p style={{ color: 'var(--c-faint)', fontSize: 12, marginBottom: 16 }}>Le message apparaît aussi dans l'écran ERPCRM. Le son ne joue qu'après un premier clic dans la page (règle des navigateurs).</p>
+      <div className="adm-panel-header" style={{ marginTop: 8 }}><span className="adm-count">Réponse à un vieux ticket</span></div>
+      <p style={{ color: 'var(--c-muted)', fontSize: 13, marginBottom: 12 }}>
+        Un courriel qui nomme un ticket (dans l'objet ou dans le texte) entre dans ce ticket et le rouvre. S'il est facturé, ou fermé depuis plus longtemps
+        que ce délai, la réponse ouvre plutôt un nouveau ticket « Suite du Ticket-… ». Dans le ticket, « ↗ Nouveau ticket » sur un message
+        et « Ramener dans le Ticket-… » corrigent dans les deux sens.
+      </p>
+      <div style={row}>
+        <span style={{ minWidth: 150 }}>Nouveau ticket après</span>
+        <input type="number" min="0" value={f.reopen} onChange={e => set('reopen', e.target.value)} style={{ width: 90 }} />
+        <span>jours fermé</span>
+        <span style={{ color: 'var(--c-faint)', fontSize: 12 }}>0 = toujours un nouveau ticket</span>
+      </div>
+      <div className="adm-panel-header" style={{ marginTop: 8 }}><span className="adm-count">Rappel : sans réponse du client</span></div>
+      <p style={{ color: 'var(--c-muted)', fontSize: 13, marginBottom: 12 }}>
+        Un ticket « En attente d'une réponse » toujours sans réponse du client après ce délai apparaît dans la cloche du technicien qui l'a mis en attente.
+        Rien n'est envoyé au client ; un nouveau « En attente d'une réponse » recommence le compte.
+      </p>
+      <div style={row}>
+        <span style={{ minWidth: 150 }}>Rappel après</span>
+        <input type="number" min="0" value={f.wait} onChange={e => set('wait', e.target.value)} style={{ width: 90 }} />
+        <span>jours</span>
+        <span style={{ color: 'var(--c-faint)', fontSize: 12 }}>0 = aucun rappel</span>
+      </div>
+      <div className="adm-panel-header" style={{ marginTop: 8 }}><span className="adm-count">Tâches</span></div>
+      <div style={row}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+          <input type="checkbox" checked={f.tasks} onChange={e => set('tasks', e.target.checked)} /> Ajouter les tâches au ticket
+        </label>
+        <span style={{ color: 'var(--c-faint)', fontSize: 12 }}>section « Tâches liées » dans chaque ticket (un ticket qui a déjà des tâches les montre toujours)</span>
+      </div>
       <button className="btn-primary" onClick={save} disabled={saving}>{saving ? '...' : saved ? '✓ Enregistré' : 'Enregistrer'}</button>
     </div>
   )

@@ -55,14 +55,16 @@ export default function InvoicesDashboard({ active, onPick }) {
           sub={`${d.upcoming_n} factures${d.due_7_n ? ` · ${money(d.due_7)} dans 7 jours` : ''}`} />
         <Card label="Payé ce mois-ci" value={money(d.paid_month)} tone="green" onClick={() => navigate('/sales/payments')}
           sub={`mois passé ${money(d.paid_prev)}`} />
-        <Card label="Qui doit le plus">
+        {/* TASK-005.41 (Philippe 2026-12-16 : « je m'en fous qui doit le plus ») : 5e case = le troc, par compagnie */}
+        <Card label="Troc" value={money(d.troc)} active={is('troc')} onClick={() => pick('troc', 'Troc')}>
           <div style={{ display: 'flex', flexDirection: 'column', marginTop: 2 }}>
-            {d.top.slice(0, 3).map(c => (
-              <span key={c.company_id} role="button" tabIndex={0} onClick={e => { e.stopPropagation(); pick(`co:${c.company_id}`, c.name, { companyId: c.company_id }) }}
+            {d.troc_top.length === 0 && <span style={{ fontSize: 12, color: 'var(--c-muted)' }}>aucune dette en troc</span>}
+            {d.troc_top.slice(0, 3).map(c => (
+              <span key={c.company_id} role="button" tabIndex={0} onClick={e => { e.stopPropagation(); pick(`troc:${c.company_id}`, `Troc · ${c.name}`, { companyId: c.company_id }) }}
                 style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12, cursor: 'pointer', padding: '0 2px', borderRadius: 4,
-                         background: is(`co:${c.company_id}`) ? 'var(--c-tint-blue, rgba(37,99,235,.12))' : 'transparent' }}>
+                         background: is(`troc:${c.company_id}`) ? 'var(--c-tint-blue, rgba(37,99,235,.12))' : 'transparent' }}>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
-                <strong style={{ whiteSpace: 'nowrap' }}>{money(c.owed)}</strong>
+                <strong style={{ whiteSpace: 'nowrap' }}>{money(c.troc)}</strong>
               </span>))}
           </div>
         </Card>

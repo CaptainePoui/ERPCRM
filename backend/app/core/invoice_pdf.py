@@ -294,7 +294,9 @@ async def generate_invoice_pdf(invoice_id, db: AsyncSession, html_only: bool = F
         nt = '<div class="nt">Non taxable</div>' if ln.is_taxable is False else ""
         rows += (f'<tr><td class="n">{n}</td><td><div class="item">{img}<div><div class="t">{_esc(name)}</div>'
                  f'<div class="d">{_esc(desc.strip()).replace(chr(10), "<br>")}</div>{nt}</div></div></td>'
-                 f'<td class="r">{float(ln.qty):g}</td><td class="r">{_money(ln.unit_price)}</td><td class="r">{_money(ln.line_total)}</td></tr>')
+                 + ('<td class="r"></td><td class="r"></td><td class="r"></td></tr>' if not float(ln.qty or 0) and not float(ln.unit_price or 0) and not float(ln.line_total or 0)
+                    # TASK-006.63 : ligne d'indication (« Ticket-11047 — temps 3 h 20 ») -- sans quantité ni prix
+                    else f'<td class="r">{float(ln.qty):g}</td><td class="r">{_money(ln.unit_price)}</td><td class="r">{_money(ln.line_total)}</td></tr>'))
 
     sums = f'<tr><td class="k">Sous-total</td><td>{_money(inv.subtotal)}</td></tr>'
     if inv.apply_tps:
@@ -310,6 +312,9 @@ async def generate_invoice_pdf(invoice_id, db: AsyncSession, html_only: bool = F
         sums += f'<tr class="bal"><td class="k">Solde dû</td><td>{_money(balance)}</td></tr>'
 
     notes = f'<div class="notes"><span>Remarques</span><p>{_esc(inv.notes)}</p></div>' if inv.notes else ""
+    if not is_credit:                                  # TASK-005.42 : compte bancaire pour payer par virement / dépôt
+        from app.core.owner import bank_html
+        notes += await bank_html(db)
     terms_html = ""
     if not is_credit:
         from app.core import late_fees

@@ -142,8 +142,10 @@ _TICKET_SUMMARY_TMPL = """\
   .total { display: inline-block; background: #f0f4f8; border-radius: 6px; padding: 10px 16px; margin-bottom: 22px; color: {{ color }}; }
   .total b { font-size: 20px; }
   .h { font-size: 13px; text-transform: uppercase; color: #888; letter-spacing: .05em; margin: 8px 0 12px; }
-  .e { border-left: 4px solid #cbd5e1; background: #f8fafc; border-radius: 0 6px 6px 0; padding: 12px 16px; margin-bottom: 12px; }
-  .e.tech { border-left-color: {{ color }}; }
+  /* TASK-006.78 (Philippe 2026-12-16) : comme des textos -- le client à gauche, nous à droite, le plus récent en haut */
+  .e { border-left: 4px solid #94a3b8; background: #f1f5f9; border-radius: 0 10px 10px 0; padding: 12px 16px; }
+  .e.tech { border-left: none; border-right: 4px solid {{ color }}; background: #eef4fc; border-radius: 10px 0 0 10px; }
+  .gap { width: 22%; }
   .e .who { font-size: 14px; color: #555; margin-bottom: 6px; }
   .e .who b { color: #222; }
   .e .txt { white-space: pre-wrap; word-break: break-word; }
@@ -152,6 +154,7 @@ _TICKET_SUMMARY_TMPL = """\
     .wrap { width: 100%; margin: 0; border-radius: 0; }
     .header, .body, .footer { padding-left: 16px; padding-right: 16px; }
     .body { font-size: 15px; }
+    .gap { width: 8%; }
   }
 </style>
 </head>
@@ -169,12 +172,16 @@ _TICKET_SUMMARY_TMPL = """\
     <div class="total" style="color:#047857">🎁 Temps offert par {{ g.who|e }} : <b>{{ g.label }}</b>{% if g.reason %} — {{ g.reason|e }}{% endif %}</div>
     {% endfor %}
 
-    <div class="h">Toute l'histoire du ticket</div>
-    {% for e in entries %}
-    <div class="e {{ e.kind }}">
-      <div class="who"><b>{{ e.who|e }}</b> · {{ e.when }}</div>
-      <div class="txt">{% if e.parts %}{% for p in e.parts %}{% if not loop.first %}<br><br>{% endif %}<span data-msg="{{ p.id|e }}">{{ p.text|e }}</span>{% endfor %}{% else %}{{ e.text|e }}{% endif %}</div>
-    </div>
+    <div class="h">Toute l'histoire du ticket — la plus récente en haut</div>
+    {% for e in entries|reverse %}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom:12px"><tr>
+      {% if e.kind == 'tech' %}<td class="gap"></td>{% endif %}
+      <td class="e {{ e.kind }}">
+        <div class="who"><b>{{ e.who|e }}</b> · {{ e.when }}</div>
+        <div class="txt">{% if e.parts %}{% for p in e.parts %}{% if not loop.first %}<br><br>{% endif %}<span data-msg="{{ p.id|e }}">{{ p.text|e }}</span>{% endfor %}{% else %}{{ e.text|e }}{% endif %}</div>
+      </td>
+      {% if e.kind != 'tech' %}<td class="gap"></td>{% endif %}
+    </tr></table>
     {% endfor %}
   </div>
   <div class="footer">
@@ -487,7 +494,7 @@ def _html_part(html_body: str, images: list[tuple[str, bytes, str]]):
     return rel
 
 
-async def _send(to_email: str, subject: str, html_body: str, tracking_entity_type: str | None = None, tracking_entity_id=None, ics_content: str | None = None, attachment: tuple[str, bytes, str] | None = None, signature: str | None = None, function: str | None = None, cc: list[str] | None = None) -> bool:
+async def _send(to_email: str, subject: str, html_body: str, tracking_entity_type: str | None = None, tracking_entity_id=None, ics_content: str | None = None, attachment: tuple[str, bytes, str] | None = None, signature: str | None = None, function: str | None = None, cc: list[str] | None = None, automatic: bool = False, headers: dict | None = None) -> bool:
     """Send email. Returns True on success, False if SMTP not configured or on error.
     attachment: (filename, content_bytes, mime_subtype) -- ex: ("rapport.csv", b"...", "csv").
     signature: HTML de la signature de l'employe (courriels de communication seulement, core/signature.py).
@@ -533,6 +540,14 @@ async def _send(to_email: str, subject: str, html_body: str, tracking_entity_typ
     msg["To"] = to_email
     if cc:                      # TASK-015.21 : les autres contacts du ticket (aiosmtplib envoie aussi aux adresses du Cc)
         msg["Cc"] = ", ".join(cc)
+    if automatic:
+        # TASK-006.70 (Philippe 2026-12-15, boucle avec le système de billets de ScopServ) : courriel envoyé par le
+        # programme -- les systèmes de billets et réponses d'absence ne doivent pas y répondre (RFC 3834, Exchange)
+        msg["Auto-Submitted"] = "auto-generated"
+        msg["X-Auto-Response-Suppress"] = "All"
+    for k, v in (headers or {}).items():        # TASK-006.71 : In-Reply-To / References vers leur système de billets
+        if v:
+            msg[k] = v
     try:
         port = box["port"] if box else settings.SMTP_PORT
         use_tls = port == 465
@@ -579,7 +594,8 @@ async def send_ticket_open_email(
     )
     html = _render(_TICKET_OPEN_TMPL, ctx)
     subject = f"[Ticket #{ticket_number or ticket_id[:8].upper()}] Ticket ouvert — {ticket_title}"
-    return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, signature=signature, function="tickets", cc=cc)
+    return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, signature=signature, function="tickets", cc=cc,
+                       automatic=True)
 
 
 async def send_ticket_entry_email(
@@ -648,9 +664,18 @@ async def send_ticket_summary_email(
     ticket_number: str | None = None,
     cc: list[str] | None = None,
     gifts: list[dict] | None = None,
+    ext_label: str | None = None,
+    headers: dict | None = None,
 ) -> bool:
     subject, html = render_ticket_summary(kind, ticket_id, ticket_title, company_name, contact_name, total_minutes, entries, ticket_number, gifts)
-    return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, signature=signature, function="tickets", cc=cc)
+    subject = with_ext_label(subject, ext_label)
+    return await _send(to_email, subject, html, tracking_entity_type="ticket", tracking_entity_id=ticket_id, signature=signature, function="tickets", cc=cc,
+                       headers=headers)
+
+
+def with_ext_label(subject: str, ext_label: str | None) -> str:
+    """TASK-006.71 : « [Ticket #Ticket-11060] Billet #12403 — … » -- leur système range notre courriel dans leur billet."""
+    return subject.replace("] ", f"] {ext_label} — ", 1) if ext_label else subject
 
 
 def render_ticket_summary(kind: str, ticket_id: str, ticket_title: str, company_name: str, contact_name: str | None,

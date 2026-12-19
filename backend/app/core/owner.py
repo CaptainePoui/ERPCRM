@@ -52,3 +52,24 @@ async def seller_info(db: AsyncSession) -> dict:
     em = await primary_email(db, co.id)
     return {"name": co.name, "address": format_address(await billing_address(db, co.id)), "tps": co.tps_number or "",
             "tvq": co.tvq_number or "", "phone": co.office_phone or "", "email": em.value if em else ""}
+
+
+async def bank_html(db: AsyncSession) -> str:
+    """TASK-005.42 (Philippe 2026-12-18) : comment payer, imprimé sous les totaux des factures et des devis -- une ligne
+    « Virement » (nom simplifié de l'entreprise, transit, institution, compte) puis une ligne « Virement Interac »
+    (adresse du dépôt automatique) ; Administration -> Entreprise ; une ligne vide n'est pas imprimée."""
+    import html as _h
+    import re as _re
+    from app.api.v1.endpoints.settings import get_setting
+    t, i, a, mail = [(await get_setting(db, f"pdf_bank_{k}")).strip() for k in ("transit", "institution", "account", "interac")]
+    co = await get_owner(db)
+    name = _re.sub(r"(?i)[\s,]+(inc|lt[ée]e|ltd|enr|s\.?e\.?n\.?c)\.?$", "", co.name).strip() if co else ""
+    rows = []
+    if a:
+        rows.append(("Virement", " · ".join(x for x in [name, f"Transit {t}" if t else "", f"Institution {i}" if i else "", f"Compte {a}"] if x)))
+    if mail:
+        rows.append(("Virement Interac", mail))
+    if not rows:
+        return ""
+    return ('<div class="notes"><span>Paiement</span><p>'
+            + "<br>".join(f"<b>{k}</b> : {_h.escape(v)}" for k, v in rows) + "</p></div>")

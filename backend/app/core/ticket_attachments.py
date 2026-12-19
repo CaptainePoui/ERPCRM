@@ -91,3 +91,49 @@ def remove(att) -> None:
         path_of(att).unlink()
     except FileNotFoundError:
         pass
+
+
+# ── TASK-006.79 : fichiers du brouillon (collés avant d'envoyer), gardés sur le serveur comme le texte du brouillon ──
+DRAFT_DIR = DIR.parent / "ticket_drafts"
+
+
+def _draft_dir(ticket_id) -> Path:
+    return DRAFT_DIR / str(ticket_id)
+
+
+def draft_name(name: str | None) -> str:
+    """Nom sûr dans le dossier du brouillon (jamais de chemin)."""
+    n = Path(name or "fichier").name.replace("/", "_").replace("\\", "_").strip() or "fichier"
+    return n[:180]
+
+
+def draft_list(ticket_id) -> list[dict]:
+    d = _draft_dir(ticket_id)
+    if not d.is_dir():
+        return []
+    out = []
+    for f in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime):
+        if f.is_file():
+            out.append({"name": f.name, "media_type": TYPES.get(f.suffix.lower(), "application/octet-stream"), "size": f.stat().st_size})
+    return out
+
+
+def draft_path(ticket_id, name: str) -> Path:
+    return _draft_dir(ticket_id) / draft_name(name)
+
+
+def draft_save(ticket_id, name: str, data: bytes) -> str:
+    d = _draft_dir(ticket_id)
+    d.mkdir(parents=True, exist_ok=True)
+    n = draft_name(name)
+    (d / n).write_bytes(data)
+    return n
+
+
+def draft_clear(ticket_id) -> None:
+    d = _draft_dir(ticket_id)
+    if d.is_dir():
+        for f in d.iterdir():
+            if f.is_file():
+                f.unlink()
+        d.rmdir()

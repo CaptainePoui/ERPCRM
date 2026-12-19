@@ -154,6 +154,10 @@ function CreditModal({ invoices, onClose, onDone }) {
       <div className="modal-box" style={{ maxWidth: 620, width: '100%' }}>
         <div className="modal-title">Créditer le reste de {invoices.length} facture{invoices.length > 1 ? 's' : ''}</div>
         <InvoiceList invoices={invoices} />
+        {invoices.some(i => i.troc) && (      /* TASK-005.41 : avertir avant de créditer une dette en troc */
+          <p style={{ fontSize: 13, color: '#A855F7', fontWeight: 600, marginTop: 0 }}>
+            Attention : {invoices.filter(i => i.troc).map(i => i.number).join(', ')} {invoices.filter(i => i.troc).length > 1 ? 'sont réglées' : 'est réglée'} en troc.
+          </p>)}
         <p style={{ fontSize: 13, color: C.muted, marginTop: 0 }}>
           Un avoir par facture, du montant de son reste ({fmtMoney(total)} en tout), appliqué aussitôt : la dette est effacée.
           Les taxes de l'avoir suivent celles de la facture, ce qui baisse la TPS/TVQ à remettre.

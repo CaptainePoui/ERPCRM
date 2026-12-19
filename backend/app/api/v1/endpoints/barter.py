@@ -100,7 +100,7 @@ async def troc_debt(db, company_id) -> list[dict]:
     fait, tout s'ajuste ») -- rien n'est copie : un paiement, un avoir ou un echange change le reste aussitot."""
     from app.api.v1.endpoints.payments import settled_amounts
     invs = (await db.execute(select(Invoice).where(
-        Invoice.company_id == company_id, Invoice.barter_settlement.is_(True), Invoice.credit_of_id.is_(None),
+        Invoice.company_id == company_id, bt.is_troc_clause(), Invoice.credit_of_id.is_(None),
         Invoice.status.in_(bt.OPEN_STATUSES)).order_by(Invoice.issue_date, Invoice.number))).scalars().all()
     paid = await settled_amounts(db, [i.id for i in invs])
     out = []

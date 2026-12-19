@@ -15,7 +15,7 @@ export default function Privacy({ onAccepted }) {
           toi-même</b> (bouton « Déplacement rapide », « Y aller » ou « Aller chez le client »), pour calculer tes kilomètres
           et te guider. Elle s'arrête quand tu appuies sur « Arrêter ».</p>
         <ul>
-          <li>Aucun suivi en dehors d'un déplacement démarré par toi.</li>
+          <li>Aucun suivi en dehors d'un déplacement démarré par toi. Avant un déplacement, la carte lit ta position une seule fois pour se centrer sur toi et classer les adresses que tu cherches ; cette position n'est pas gardée.</li>
           <li>Le tracé détaillé de tes déplacements est visible par toi et par l'administrateur de Simple IP seulement.</li>
           <li>Il sert à calculer le remboursement de ton kilométrage et à tenir le registre exigé par l'ARC et Revenu Québec.</li>
           <li>Si un véhicule de compagnie t'est confié : tes déplacements forment le registre du véhicule (km d'affaires) et

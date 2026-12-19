@@ -1,7 +1,7 @@
 // Ce qu'on doit à l'employé (Philippe 2026-12-12 : « je vois rien que les remboursements de ma nouvelle application…
 // je vais bientôt me rembourser, ça serait intéressant d'avoir la bonne valeur ») : app + avant l'app (compte de
 // remboursement des livres), par année. Lu par /v1/employees/{id}/reimbursements (privilège Salaires, sinon rien).
-// Rapports : registre de kilométrage de l'app (PDF / CSV) par année, celui que l'app produit déjà.
+// Rapports (kilométrage, reçus, n'importe quelle période) : section « Dépenses de l'app » (EmployeeAppExpenses, TASK-064.1).
 import { useEffect, useState } from 'react'
 import api from '../services/api'
 import { InlineBox } from '../pages/Employees'
@@ -25,22 +25,11 @@ function Years({ years, empty }) {
 
 export default function EmployeeReimbursements({ employee }) {
   const [d, setD] = useState(undefined)
-  const [year, setYear] = useState(new Date().getFullYear())
-  const [err, setErr] = useState(null)
   useEffect(() => {
     if (!employee.user_id) return
     api.get(`/v1/employees/${employee.contact_id}/reimbursements`).then(r => setD(r.data)).catch(() => setD(null))
   }, [employee.contact_id, employee.user_id])
   if (!employee.user_id || !d) return null          // sans accès, ou sans le privilège Salaires
-  async function report(fmt) {
-    setErr(null)
-    try {
-      const r = await api.get(`/v1/mobile/export/kilometrage.${fmt}`, { params: { user_id: employee.user_id, start: `${year}-01-01`, end: `${year}-12-31` }, responseType: 'blob' })
-      const url = URL.createObjectURL(r.data)
-      const a = Object.assign(document.createElement('a'), { href: url, download: `kilometrage_${year}.${fmt}` })
-      document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000)
-    } catch { setErr('Rapport impossible à produire') }
-  }
   const b = d.before
   return (
     <InlineBox>
@@ -60,15 +49,6 @@ export default function EmployeeReimbursements({ employee }) {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 20 }}>
         <div><div style={{ fontWeight: 600, marginBottom: 4 }}>App</div><Years years={d.app.years} empty="Aucune dépense dans l'app." /></div>
         {b.years.length > 0 && <div><div style={{ fontWeight: 600, marginBottom: 4 }}>Avant l'app</div><Years years={b.years} /></div>}
-      </div>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 14 }}>
-        <span style={{ fontSize: 13 }}>Registre de kilométrage de l'app :</span>
-        <select value={year} onChange={e => setYear(Number(e.target.value))} style={{ width: 'auto' }}>
-          {Array.from({ length: 3 }, (_, i) => new Date().getFullYear() - i).map(y => <option key={y} value={y}>{y}</option>)}
-        </select>
-        <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => report('pdf')}>PDF</button>
-        <button className="btn-secondary" style={{ fontSize: 12 }} onClick={() => report('csv')}>CSV</button>
-        {err && <span style={{ color: '#DC2626', fontSize: 13 }}>{err}</span>}
       </div>
     </InlineBox>
   )

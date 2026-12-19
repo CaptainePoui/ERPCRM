@@ -20,8 +20,66 @@ from app.core.database import AsyncSessionLocal
 log = logging.getLogger(__name__)
 
 READY = ("pret", "vide")
+# TASK-006.66 (Philippe 2026-12-15) : un message qui commence par « Z » + espace (ou « Zéko ») est pour Zéko (TASK-006.64)
+FOR_ZEKO = re.compile(r"\s*(z|z[ée]ko)[\s,:]", re.I)
 NOTHING = "RIEN"
 # « IA » / « AI » en majuscules seulement (sinon « j'ai » serait refusé)
+# TASK-006.86 (Philippe 2026-12-19, Ticket-11043) : « …je le mets pour henri-bourassa ? » est devenu « A mis … » -- la
+# question au client avait disparu. Vérifié par le programme : le texte garde au moins autant de « ? » que la note ;
+# sinon une relance, puis « erreur » (le courriel ne part pas tant que le technicien n'a pas corrigé).
+_QUESTION = re.compile(r"(?:[^\n?.!]|[.!](?=\S))*\?")      # un point dans une adresse courriel ne coupe pas la phrase
+
+
+def questions(text: str) -> list[str]:
+    return [q.strip() for q in _QUESTION.findall(re.sub(r"https?://\S+", "", text or "")) if q.strip(" ?")]
+
+
+def _words(t: str) -> set[str]:
+    return {w for w in re.findall(r"[\wà-ÿ@.'-]+", (t or "").lower().replace("-", " ")) if len(w) > 1}
+
+
+def lost_questions(note: str, text: str) -> list[str]:
+    """Questions de la note absentes du texte : chacune doit s'y retrouver comme question, presque mot pour mot (les
+    fautes corrigées passent ; « A mis … pour Henri-Bourassa ? » au lieu de « je le mets pour henri-bourassa ? » non)."""
+    out_q = [_words(q) for q in questions(text)]
+    lost = []
+    for q in questions(note):
+        w = _words(q)
+        if not any(len(w & o) >= 0.75 * len(w) for o in out_q):
+            lost.append(q)
+    return lost
+
+
+# Questions au client mises à l'abri : remplacées par [[Q1]], [[Q2]]… avant que Zéko voie la note, remises mot pour mot
+# après (Zéko ne peut plus les changer en « A mis … »). Question = phrase finie par « ? », ou tournure de question sans
+# le « ? » oublié (« est-ce que… », « veux-tu… », « aimeriez-vous… ») : le « ? » est alors ajouté.
+_SENTENCE = re.compile(r"(?:[^\n?.!]|[.!](?=\S))+[?.!]*")
+_ASKING = re.compile(r"(?i)\best[- ]ce\s+qu|\b\w+-(?:t-)?(?:tu|vous|il|elle|on)\b(?!-)")
+
+
+def protect(note: str) -> tuple[str, list[str]]:
+    kept, out, pos = [], [], 0
+    for m in _SENTENCE.finditer(note or ""):
+        sent = m.group(0).strip()
+        if not sent or not (sent.endswith("?") or _ASKING.search(sent)):
+            continue
+        q = sent if sent.endswith("?") else sent.rstrip(" .!") + " ?"
+        q = q[0].upper() + q[1:]
+        start = m.start() + m.group(0).index(sent)
+        out.append(note[pos:start]); out.append(f"[[Q{len(kept) + 1}]]"); pos = start + len(sent)
+        kept.append(q)
+    out.append((note or "")[pos:])
+    return "".join(out), kept
+
+
+def restore(text: str, kept: list[str]) -> str:
+    t = "" if text == NOTHING else text
+    for i, q in enumerate(kept, 1):
+        mark = f"[[Q{i}]]"
+        t = t.replace(mark, q, 1) if mark in t else (t.rstrip() + "\n" + q).strip()   # marqueur perdu : la question à la fin
+    return re.sub(r"\[\[Q\d+\]\]", "", t).strip() or (NOTHING if text == NOTHING else t)
+
+
 FORBIDDEN = re.compile(r"(?i:\b(?:claude|chat\s*gpt|gpt|gemini|copilot|openai|anthropic|mistral|llama|z[ée]ko|intelligence artificielle)\b)|\b(?:IA|AI)\b")
 
 PROMPT = """Tu réécris la note interne d'un technicien pour le client, dans le compte rendu de son ticket de soutien technique.
@@ -30,15 +88,16 @@ Règles :
 - Français clair et poli, pour monsieur et madame tout le monde ; phrases courtes.
 - Le nom du technicien est déjà écrit au-dessus de son texte : ne l'écris jamais et n'écris pas « Le technicien » ; commence directement par le verbe au passé composé, sans sujet : « A effectué… », « A vérifié… ». Les phrases suivantes commencent par « Il a… ».
 - Seulement les faits de la note : ce qui a été fait, vérifié, trouvé, et le résultat. N'invente rien, n'ajoute aucune étape.
-- Une phrase écrite DIRECTEMENT au client (« pour vous », « pour toi », « votre compagnie », « vous êtes », une question au client, une disponibilité ou une offre du technicien) : garde-la mot pour mot, au « je », sans la raccourcir ni la mettre au passé ; corrige seulement les fautes et les mots répétés. Les détails techniques autour, eux, sont réécrits comme d'habitude.
-  Exemple : « Pour vous je je suis libre tout le temps » → « Pour vous, je suis libre tout le temps. »
-- Une phrase adressée à l'assistant du technicien, pas au client (lui dire d'ouvrir un fichier, de créer un rendez-vous, le corriger ou lui expliquer quelque chose) : ne la reprends pas. Si la note ne contient que ça, réponds exactement : RIEN
-  Exemples : « Oui oui tu peux ouvrir ce fichier » → RIEN ; « Non pas à 8 h demain, je ne comprends pas pourquoi tu dis ça » → RIEN
+- Les marqueurs [[Q1]], [[Q2]]… sont des questions du technicien au client : recopie chaque marqueur tel quel, à sa place, sur sa propre ligne, sans rien écrire autour ni répéter la question.
+- Une question au client reste une question, avec son point d'interrogation : ne la change JAMAIS en fait accompli (« je le mets pour X ? » ne devient jamais « A mis … pour X »). Chaque « ? » de la note se retrouve dans ton texte, avec la question telle qu'écrite (fautes corrigées seulement), sans « A … » devant.
+  Exemple : « Francisco@exemple.com - je le mets pour henri-bourassa ? » → « Francisco@exemple.com : je le mets pour Henri-Bourassa ? »
+- Une phrase écrite directement au client (un merci, un compliment, des souhaits, une question au client, une disponibilité ou une offre du technicien) : garde-la telle que le technicien l'a écrite, au « je » et au même tutoiement ou vouvoiement ; corrige seulement les fautes, la ponctuation et les mots répétés. N'ajoute aucun mot devant ou autour, n'en enlève aucune phrase. Les détails techniques autour, eux, sont réécrits comme d'habitude.
+  Exemple : « Wow merci beaucoup c'est vraiment très rapide... Aucun souci on a une relation de confiance inébranlable » → « Wow, merci beaucoup, c'est vraiment très rapide ! Aucun souci, on a une relation de confiance inébranlable. »
 - Ne parle jamais d'un outil d'intelligence artificielle (Claude, ChatGPT, Gemini, Copilot ou autre), ni d'un assistant : une recherche ou une question posée à une IA devient « a fait des recherches ».
 - Aucun mot de passe, aucune adresse IP, rien sur l'organisation interne (à qui le technicien écrit, ce qu'il fera avant ou après pour lui-même).
 - Une note où le technicien consulte, écrit ou pose une question à une IA ou à quelqu'un pour avancer est du travail : écris qu'il a fait des recherches, et dans quel but.
   Exemple : « Je vais d'abord écrire à Claude pour lui dire où on est rendu, après je vais tester le bouton d'attente de réponse » → « A fait des recherches pour tester le bouton d'attente de réponse. »
-- Si la note n'apprend rien au client (seulement « ok », un merci, une remarque sans aucune action), réponds exactement : RIEN
+- Si la note ne contient que « ok » ou un mot sans rien pour le client, réponds exactement : RIEN
 - Réponds seulement par le texte final, sans guillemets, sans titre, sans introduction.
 {examples}
 Ticket : {title}
@@ -71,7 +130,8 @@ async def rewrite(message_id) -> str:
             return m.client_text_state if m else "absent"
         t = await db.get(Ticket, m.ticket_id)
         body = ticket_attachments.strip_markers(m.body)
-        if not body:
+        protected, kept = protect(body)
+        if not body or FOR_ZEKO.match(body):       # TASK-006.66 : « Z … » = message pour Zéko, jamais montré au client
             m.client_text_state, m.client_text, m.client_text_ai = "vide", "", ""
             await db.commit()
             return "vide"
@@ -82,17 +142,20 @@ async def rewrite(message_id) -> str:
                            for x in reversed(msgs) if x.author_kind in ("tech", "client"))
         prompt = PROMPT.format(examples=await _examples(db), title=t.title,
                                request=(t.description or "")[:800], before=f"Messages juste avant :\n{before}\n" if before else "",
-                               note=body)
+                               note=protected)
         msg_id = m.id
     try:
         model = (await zeko.config())["model_chat"]   # modèle de conversation : ~15 s (celui des tâches : 2 min et plus)
-        text = (await zeko.complete([{"role": "user", "content": prompt}], purpose="ticket_client", model=model)).strip().strip('"«» ')
+        text = (await zeko.complete([{"role": "user", "content": prompt}], purpose="ticket_client", model=model, priority="ticket")).strip().strip('"«» ')
         if FORBIDDEN.search(text) and text != NOTHING:          # une seule relance, puis le technicien corrige
             text = (await zeko.complete([{"role": "user", "content": prompt},
                                          {"role": "assistant", "content": text},
                                          {"role": "user", "content": "Ton texte parle encore d'une IA ou d'un assistant. Réécris-le sans en parler du tout."}],
-                                        purpose="ticket_client", model=model)).strip().strip('"«» ')
-        state = "vide" if text == NOTHING else "erreur" if FORBIDDEN.search(text) or not text else "pret"
+                                        purpose="ticket_client", model=model, priority="ticket")).strip().strip('"«» ')
+        text = restore(text, kept)       # les questions reviennent mot pour mot (TASK-006.86)
+        asked = questions(body)
+        lost = bool(asked) and (text == NOTHING or bool(lost_questions(body, text)))
+        state = "erreur" if lost else "vide" if text == NOTHING else "erreur" if FORBIDDEN.search(text) or not text else "pret"
     except Exception as e:                       # Zéko éteint ou en panne : le technicien écrit lui-même dans l'aperçu
         log.warning("Texte client du message %s : %s", msg_id, e)
         text, state = "", "erreur"

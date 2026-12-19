@@ -1,9 +1,9 @@
-// Derniers appels reçus sur mon poste et « Ajouter ce numéro à un contact » (TASK-012.5), version cellulaire.
+// « Ajouter ce numéro à un contact » et avis de factures en souffrance (TASK-012.5), version cellulaire. La liste des
+// derniers appels est dans la page Téléphone (PhoneUI.jsx) depuis TASK-064.2 (plus de page séparée).
 // Même logique que l'ordinateur (components/CallerTools.jsx) : chercher d'abord (fautes tolérées), sinon créer.
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
 import mapi, { errMsg } from '../mapi'
-import { Loading, money, tel, useLoad } from '../common'
+import { money } from '../common'
 
 const FIELDS = [['mobile', 'Cellulaire'], ['phone', 'Téléphone'], ['phone_other', 'Autre']]
 
@@ -121,37 +121,3 @@ export function AddNumberSheet({ number, numberFmt, onClose, onDone }) {
     </div>
   )
 }
-
-export default function Calls() {
-  const { data, error, reload } = useLoad('/calls/recent')
-  const [adding, setAdding] = useState(null)
-  const [ok, setOk] = useState(null)
-  if (!data) return <Loading error={error} />
-  return (
-    <div>
-      {ok && <div className="m-ok">{ok}</div>}
-      {!data.length && <div className="m-card m-muted">Aucun appel sur ton poste depuis la mise en service.</div>}
-      {data.map(c => (
-        <div key={c.id} className="m-card" style={{ padding: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-            <b style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.direction === 'out' ? '↗ ' : '↙ '}{c.contact?.name || c.company?.name || c.caller_name || c.number_fmt || 'Numéro masqué'}</b>
-            <span className="m-muted" style={{ fontSize: 13, whiteSpace: 'nowrap' }}>{new Date(c.at).toLocaleString('fr-CA', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
-          </div>
-          <div className="m-muted" style={{ fontSize: 14 }}>{[c.contact && c.company?.name, (c.contact || c.company || c.caller_name) && c.number_fmt].filter(Boolean).join(' · ')}</div>
-          {c.ticket && <Link to={`/m/t/${c.ticket.id}`} className="m-chip blue" style={{ marginTop: 6 }}>Ticket en cours : {c.ticket.number}</Link>}
-          {!c.ticket && c.company_open_tickets > 0 && <div className="m-muted" style={{ fontSize: 14, marginTop: 4 }}>{c.company_open_tickets} ticket(s) ouvert(s) pour l'entreprise</div>}
-          <Overdue o={c.overdue} />
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
-            {c.number && <a className="m-chip" href={`tel:${tel(c.number)}`}>📞 Rappeler</a>}
-            {c.contact && <Link className="m-chip" to={`/m/p/${c.contact.id}`}>Contact</Link>}
-            {c.company && <Link className="m-chip" to={`/m/c/${c.company.id}`}>Entreprise</Link>}
-            {c.number && !c.contact && <button className="m-chip blue" style={{ border: 0, font: 'inherit', fontSize: 13, fontWeight: 700 }} onClick={() => { setOk(null); setAdding(c) }}>+ Ajouter à un contact</button>}
-          </div>
-        </div>
-      ))}
-      {adding && <AddNumberSheet number={adding.number} numberFmt={adding.number_fmt} onClose={() => setAdding(null)}
-        onDone={msg => { setAdding(null); setOk(msg); reload() }} />}
-    </div>
-  )
-}
-

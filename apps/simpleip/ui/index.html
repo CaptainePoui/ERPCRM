@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Simple IP</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- Chargement -->
+  <section id="view-loading" class="view center">
+    <img src="logo.png" alt="Simple IP" class="logo-big">
+    <p class="muted">Ouverture de Simple IP…</p>
+  </section>
+
+  <!-- Serveur injoignable -->
+  <section id="view-offline" class="view center" hidden>
+    <img src="logo.png" alt="Simple IP" class="logo-mid">
+    <h1>Pas de connexion</h1>
+    <p class="muted narrow">Simple IP n'arrive pas à joindre nos serveurs. Vérifiez votre connexion Internet.</p>
+    <button id="btn-retry" class="btn primary">Réessayer</button>
+    <p class="muted small">Besoin d'aide ? Appelez-nous au <strong>514-282-2009</strong>.</p>
+  </section>
+
+  <!-- Premier lancement : options facultatives -->
+  <section id="view-welcome" class="view center" hidden>
+    <img src="logo.png" alt="Simple IP" class="logo-mid">
+    <h1>Bienvenue dans Simple IP</h1>
+    <p class="muted narrow">Votre portail et l'assistance de Simple IP inc., au même endroit.</p>
+    <div class="card form">
+      <label class="check">
+        <input type="checkbox" id="welcome-autostart">
+        <span><strong>Ouvrir Simple IP au démarrage de Windows</strong><br>
+        <span class="muted small">Simple IP démarre discrètement près de l'horloge. Vous pourrez changer ce choix dans les paramètres.</span></span>
+      </label>
+      <button id="btn-welcome" class="btn primary wide">Continuer</button>
+    </div>
+  </section>
+
+  <!-- Connexion -->
+  <section id="view-login" class="view center" hidden>
+    <img src="logo.png" alt="Simple IP" class="logo-mid">
+    <h1>Connexion</h1>
+    <p class="muted narrow">Utilisez le même courriel et le même mot de passe que pour votre portail Simple IP.</p>
+    <form id="login-form" class="card form" autocomplete="on">
+      <label class="field">Courriel
+        <input type="email" id="login-email" autocomplete="username" required>
+      </label>
+      <label class="field">Mot de passe
+        <input type="password" id="login-password" autocomplete="current-password" required>
+      </label>
+      <label class="check"><input type="checkbox" id="login-remember"> <span>Mémoriser mon nom d'utilisateur</span></label>
+      <label class="check"><input type="checkbox" id="login-stay"> <span>Rester connecté sur cet ordinateur</span></label>
+      <p id="login-error" class="error" role="alert" hidden></p>
+      <button type="submit" id="btn-login" class="btn primary wide">Se connecter</button>
+    </form>
+    <p class="muted small">Mot de passe oublié ou pas encore de compte ? Appelez-nous au <strong>514-282-2009</strong>.</p>
+    <p class="muted small"><button type="button" class="link" data-action="assist-public">Assistance à distance sans compte</button></p>
+  </section>
+
+  <!-- Application connectée -->
+  <div id="shell" hidden>
+    <header class="topbar">
+      <div class="brand"><img src="logo.png" alt=""><span>Simple IP</span></div>
+      <nav>
+        <button class="nav" data-go="home">Accueil</button>
+        <button class="nav" data-go="assist">Assistance à distance</button>
+        <button class="nav" data-go="settings">Paramètres</button>
+      </nav>
+      <div class="who"><span id="who-name"></span><button id="btn-logout" class="btn ghost">Se déconnecter</button></div>
+    </header>
+
+    <main>
+      <section id="page-home" class="page">
+        <h1 id="hello">Bonjour</h1>
+        <p class="muted">Que voulez-vous faire ?</p>
+        <div class="tiles">
+          <button class="tile" data-action="portal">
+            <span class="tile-title">Mon portail</span>
+            <span class="tile-text">Factures, paiements, tickets, téléphonie et équipements.</span>
+          </button>
+          <button class="tile accent" data-go="assist">
+            <span class="tile-title">Assistance à distance</span>
+            <span class="tile-text">Un technicien de Simple IP vous aide directement sur votre ordinateur.</span>
+          </button>
+          <button class="tile" data-action="booking">
+            <span class="tile-title">Prendre rendez-vous</span>
+            <span class="tile-text">Choisissez un moment avec un technicien.</span>
+          </button>
+        </div>
+        <div class="callout">
+          <span>Une urgence ? Appelez Simple IP au <strong class="phone">514-282-2009</strong></span>
+          <button class="btn ghost" data-action="call">Appeler</button>
+        </div>
+      </section>
+
+      <section id="page-assist" class="page" hidden>
+        <h1>Assistance à distance</h1>
+        <div class="assist-grid">
+          <div class="card" id="assist-card">
+            <div id="assist-step-code">
+              <h2>J'ai un code</h2>
+              <p class="muted">Le technicien de Simple IP vous donne un code au téléphone. Entrez-le ici.</p>
+              <input id="assist-code" class="code" inputmode="numeric" maxlength="7" placeholder="••• •••" autocomplete="off">
+              <p id="assist-error" class="error" role="alert" hidden></p>
+              <button id="btn-assist-code" class="btn primary wide">Continuer</button>
+            </div>
+            <div id="assist-step-consent" hidden>
+              <h2>Autoriser l'assistance ?</h2>
+              <p><strong id="assist-tech">Simple IP inc.</strong> pourra voir votre écran et contrôler votre ordinateur pour vous aider.</p>
+              <p class="muted small">Vous pouvez arrêter à tout moment avec le bouton « Terminer l'assistance ». Rien n'est installé sur votre ordinateur. Si la session est enregistrée en vidéo, un voyant rouge vous l'indique.</p>
+              <button id="btn-assist-accept" class="btn primary wide">J'accepte</button>
+              <button id="btn-assist-refuse" class="btn ghost wide">Refuser</button>
+            </div>
+            <div id="assist-step-wait" hidden>
+              <h2 id="assist-wait-title">Connexion en cours…</h2>
+              <p class="muted" id="assist-wait-text">Préparation de la connexion avec votre technicien.</p>
+              <p id="assist-run-error" class="error" role="alert" hidden></p>
+              <!-- Enregistrement video (TASK-060) : demande par le technicien ou par le client, toujours visible -->
+              <div id="assist-rec" class="rec" hidden>
+                <span class="rec-dot"></span><span id="assist-rec-text">Enregistrement vidéo en cours</span>
+              </div>
+              <button id="btn-assist-rec" class="btn ghost wide" hidden>Enregistrer la session en vidéo</button>
+              <!-- Pendant la connexion : rien à cliquer, seulement « Annuler » discret ; « Terminer » une fois connecté -->
+              <button id="btn-assist-cancel" class="btn ghost wide">Annuler</button>
+              <button id="btn-assist-end" class="btn primary wide" hidden>Terminer l'assistance</button>
+            </div>
+          </div>
+          <div class="card">
+            <h2>Je n'ai pas de code</h2>
+            <p class="muted">Un code est nécessaire pour une aide immédiate : il garantit que c'est bien Simple IP qui se connecte à votre ordinateur.</p>
+            <button class="btn primary wide" data-action="call">Appeler Simple IP · 514-282-2009</button>
+            <button class="btn ghost wide" data-action="booking">Prendre rendez-vous</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="page-settings" class="page" hidden>
+        <h1>Paramètres</h1>
+        <div class="card form">
+          <label class="check"><input type="checkbox" id="set-autostart"> <span><strong>Ouvrir Simple IP au démarrage de Windows</strong></span></label>
+          <label class="check"><input type="checkbox" id="set-tray"> <span><strong>Garder Simple IP près de l'horloge quand je ferme la fenêtre</strong><br><span class="muted small">Sinon, fermer la fenêtre quitte Simple IP.</span></span></label>
+          <p id="set-error" class="error" hidden></p>
+        </div>
+        <p class="muted small">Simple IP <span id="app-version"></span> · Serveur : <span id="portal-url"></span></p>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -76,6 +76,9 @@ async def similar_contacts(db, first: str, last: str, email: str | None = None, 
     names = {norm(f"{first}{last}"), norm(f"{last}{first}")} - {""}
     mail = (email or "").strip().lower()
     tels = {digits(p) for p in phones} - {""}
+    # TASK-006.66 (Philippe 2026-12-15, Digitech Payments) : le numéro principal d'une compagnie est partagé par ses
+    # contacts (signature des courriels) -- il ne fait pas un doublon
+    tels -= {digits(p) for p in (await db.execute(select(Company.office_phone).where(Company.office_phone.is_not(None)))).scalars()}
     rows = (await db.execute(select(Contact))).scalars().all()
     former = await _former(db, [c.id for c in rows])
     found = []
@@ -86,10 +89,12 @@ async def similar_contacts(db, first: str, last: str, email: str | None = None, 
             why.append("même nom")
         mails = {(x or "").strip().lower() for x in (c.email, c.email_other)} | {v.strip().lower() for k, v in former.get(c.id, []) if k == "email"}
         if mail and mail in mails:
-            why.append("même courriel")
+            why.append(f"même courriel : {mail}")
         theirs = {digits(x) for x in (c.phone, c.mobile, c.phone_other)} | {digits(v) for k, v in former.get(c.id, []) if k == "phone"}
-        if tels & (theirs - {""}):
-            why.append("même téléphone")
+        same = tels & (theirs - {""})
+        if same:
+            d = sorted(same)[0]
+            why.append(f"même téléphone : {d[:3]}-{d[3:6]}-{d[6:]}")
         if why:
             found.append((c, why))
     out = []

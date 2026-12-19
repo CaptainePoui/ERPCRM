@@ -76,8 +76,11 @@ async def _contacts_of(db: AsyncSession, src: Company, ext_ids: list[str]) -> li
     return out
 
 
-async def move_contact(db: AsyncSession, ct: Contact, src: Company, dst: Company, user: User) -> None:
-    """Le lien du contact avec la compagnie de depart passe a la compagnie d'arrivee (ses autres liens restent)."""
+async def move_contact(db: AsyncSession, ct: Contact, src: Company, dst: Company, user: User,
+                       why_in: str | None = None, why_out: str | None = None) -> None:
+    """Le lien du contact avec la compagnie de depart passe a la compagnie d'arrivee (ses autres liens restent).
+    Aussi utilise par « Changer de compagnie » de la fiche contact (TASK-003.9) : why_in / why_out = texte du journal.
+    Le telephone bureau lie a un numero de l'ancienne compagnie revient au telephone bureau principal de la nouvelle."""
     links = {cc.company_id: cc for cc in (await db.execute(select(ContactCompany).where(ContactCompany.contact_id == ct.id))).scalars().all()}
     old, new = links.get(src.id), links.get(dst.id)
     name = f"{ct.first_name} {ct.last_name}".strip()
@@ -87,11 +90,12 @@ async def move_contact(db: AsyncSession, ct: Contact, src: Company, dst: Company
             await db.delete(old)
     elif old:
         old.company_id = dst.id
+        old.office_phone_channel_id = None
     else:
         db.add(ContactCompany(contact_id=ct.id, company_id=dst.id, is_primary=not any(l.is_primary for l in links.values()), is_active=True))
-    db.add(EntityLog(entity_id=dst.id, user_id=user.id, action="contact_linked", description=f"Contact « {name} » lié (suit son poste, migration depuis {src.name})"))
+    db.add(EntityLog(entity_id=dst.id, user_id=user.id, action="contact_linked", description=f"Contact « {name} » lié ({why_in or f'suit son poste, migration depuis {src.name}'})"))
     if old:
-        db.add(EntityLog(entity_id=src.id, user_id=user.id, action="contact_unlinked", description=f"Contact « {name} » retiré (suit son poste vers {dst.name})"))
+        db.add(EntityLog(entity_id=src.id, user_id=user.id, action="contact_unlinked", description=f"Contact « {name} » retiré ({why_out or f'suit son poste vers {dst.name}'})"))
 
 
 @router.get("/tenants")

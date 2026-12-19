@@ -139,11 +139,13 @@ async def mobile_me(db: AsyncSession = Depends(get_db), user: User = Depends(get
     v = await vehicle_of(db, user.id)
     if v and await odometer_due(db, v):
         alerts.append({"kind": "odometre", "message": f"Entre l'odomètre de {v.name} pour ce mois-ci", "path": "/m/vehicule"})
-    return {"user": _user_out(user), "privacy_accepted": bool(consent), "privacy_version": PRIVACY_VERSION,
+    from app.core import privileges                       # TASK-064.2 : textos de l'app = même privilège que l'ERP (Courriels)
+    can_sms = privileges.allows(await privileges.for_user_id(db, user.id), "courriels")
+    return {"user": _user_out(user), "privacy_accepted": bool(consent), "privacy_version": PRIVACY_VERSION, "sms": can_sms,
             "vehicle": {"id": str(v.id), "name": v.name, "plate": v.plate} if v else None,
             "open_trip": _trip_brief(trips[-1]) if trips else None,
             "stale_trips": [_trip_brief(t) for t in stale], "alerts": alerts,
-            "map_style_url": settings.MAP_STYLE_URL}
+            "map_style_url": settings.MAP_STYLE_URL, "map_style_dark_url": settings.MAP_STYLE_DARK_URL}
 
 
 @router.post("/consent")
@@ -159,30 +161,36 @@ async def mobile_consent(db: AsyncSession = Depends(get_db), user: User = Depend
 def _trip_brief(t: MobileTrip) -> dict:
     return {"id": str(t.id), "client_ref": t.client_ref, "kind": t.kind, "started_at": t.started_at.isoformat(),
             "company_id": str(t.company_id) if t.company_id else None, "ticket_id": str(t.ticket_id) if t.ticket_id else None,
-            "dest_label": t.dest_label, "dest_lat": t.dest_lat, "dest_lon": t.dest_lon,
+            "dest_label": t.dest_label, "dest_unit": t.dest_unit, "dest_lat": t.dest_lat, "dest_lon": t.dest_lon,
             "start_lat": t.start_lat, "start_lon": t.start_lon}
 
 
 # ---------------------------------------------------------------- clients (consultation)
 
 def _addr_line(a) -> str:
+    """Adresse envoyée à la carte : SANS suite/bureau/local (la carte ne trouve plus rien avec, TASK-064.6)."""
     if isinstance(a, CompanySite):
-        civic = f"{a.civic_number} {a.street_name}" + (f", app. {a.unit}" if a.unit else "")
-        return ", ".join(x for x in (civic, a.city, a.province, a.postal_code) if x)
-    return ", ".join(x for x in (a.street_1, a.street_2, a.city, a.province, a.postal_code) if x)
+        return ", ".join(x for x in (f"{a.civic_number} {a.street_name}", a.city, a.province, a.postal_code) if x)
+    return ", ".join(x for x in (a.street_1, a.city, a.province, a.postal_code) if x)
+
+
+def _addr_unit(a) -> str | None:
+    """Suite / bureau / local : à part, montrée au technicien (fiche, ticket, écran de navigation)."""
+    u = (a.unit if isinstance(a, CompanySite) else a.street_2) or ""
+    return u.strip() or None
 
 
 async def _company_addresses(db, company_id) -> list[dict]:
     out = []
     for s in (await db.execute(select(CompanySite).where(CompanySite.company_id == company_id, CompanySite.is_active.is_(True))
                                .order_by(CompanySite.is_primary.desc()))).scalars().all():
-        out.append({"label": s.label, "address": _addr_line(s), "primary": bool(s.is_primary)})
+        out.append({"label": s.label, "address": _addr_line(s), "unit": _addr_unit(s), "primary": bool(s.is_primary)})
     for a in (await db.execute(select(Address).where(Address.entity_id == company_id, Address.is_active.is_(True))
                                .order_by(Address.is_primary.desc()))).scalars().all():
         line = _addr_line(a)
-        if not any(o["address"] == line for o in out):
+        if not any(o["address"] == line and o["unit"] == _addr_unit(a) for o in out):
             label = {"billing": "Facturation", "service": "Service", "mailing": "Postale", "911": "911"}.get(a.address_type.value, "")
-            out.append({"label": label, "address": line, "primary": bool(a.is_primary)})
+            out.append({"label": label, "address": line, "unit": _addr_unit(a), "primary": bool(a.is_primary)})
     # L'adresse de service passe avant celle de facturation pour « Y aller »
     out.sort(key=lambda o: (not o["primary"], o["label"] == "Facturation"))
     return out
@@ -339,9 +347,9 @@ async def mobile_contact(cid: uuid.UUID, db: AsyncSession = Depends(get_db), use
     title = None
     if links:
         title = ", ".join(f.function.name for f in links[0].functions if getattr(f, "function", None)) or None
-    addresses = [{"label": a["label"], "address": a["address"]} for a in
+    addresses = [{"label": a["label"], "address": a["address"], "unit": a["unit"]} for a in
                  [{"label": {"billing": "Facturation", "service": "Service", "mailing": "Postale", "911": "911"}.get(a.address_type.value, ""),
-                   "address": _addr_line(a)} for a in (await db.execute(select(Address).where(Address.entity_id == ct.id, Address.is_active.is_(True)))).scalars().all()]]
+                   "address": _addr_line(a), "unit": _addr_unit(a)} for a in (await db.execute(select(Address).where(Address.entity_id == ct.id, Address.is_active.is_(True)))).scalars().all()]]
     if not addresses and company:
         addresses = await _company_addresses(db, company.id)
     return {"id": str(ct.id), "name": f"{ct.first_name} {ct.last_name}".strip(), "title": title,
@@ -353,10 +361,25 @@ async def mobile_contact(cid: uuid.UUID, db: AsyncSession = Depends(get_db), use
 # ---------------------------------------------------------------- tickets
 
 @router.get("/tickets")
-async def mobile_tickets(tab: str = "mine", status: str | None = None, sort: str = "date", limit: int = 100,
+async def mobile_tickets(tab: str = "mine", status: str | None = None, sort: str = "date", limit: int = 100, q: str | None = None,
                          db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    """tab : mine (Mes tickets) | unassigned (Non assignés) | all (administrateur). status : un statut, « ouverts » ou vide."""
+    """tab : mine (Mes tickets) | unassigned (Non assignés) | all (administrateur) | list (TASK-064.1 : une seule liste,
+    Philippe « j'ai accès à tous mes tickets » : les siens de tout statut + les non assignés ouverts, les ouverts d'abord).
+    status : un statut, « ouverts » ou vide. q : compagnie, numéro, titre ou mots dans les messages du ticket."""
     stmt = select(Ticket).options(selectinload(Ticket.company))
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(or_(Ticket.title.ilike(like), Ticket.number.ilike(like),
+                              Ticket.company.has(Company.name.ilike(like)),
+                              exists().where(TicketMessage.ticket_id == Ticket.id, TicketMessage.body.ilike(like))))
+    if tab == "list":
+        mine = or_(Ticket.assigned_to_id == user.id, exists().where(TicketAssignee.ticket_id == Ticket.id, TicketAssignee.user_id == user.id))
+        stmt = stmt.where(or_(mine, and_(_unassigned_filter(), Ticket.status.in_(OPEN_STATUSES))))
+        stmt = stmt.order_by(case((Ticket.status.in_(OPEN_STATUSES), 0), else_=1), Ticket.updated_at.desc())
+        rows = (await db.execute(stmt.limit(min(limit, 300)))).scalars().all()
+        asg = await _assignees(db, [t.id for t in rows])
+        names = await _user_names(db)
+        return [_ticket_brief(t, names, perms.assignees_of(t.assigned_to_id, asg.get(t.id, set()))) for t in rows]
     if tab == "unassigned":
         stmt = stmt.where(_unassigned_filter())
     elif tab == "all" and perms.is_admin(user):
@@ -404,7 +427,8 @@ async def mobile_ticket(tid: uuid.UUID, db: AsyncSession = Depends(get_db), user
     return {**brief, "description": t.description, "is_mine": user.id in asg, "unassigned": not asg,
             "contact": {"id": str(ct.id), "name": f"{ct.first_name} {ct.last_name}".strip(), "phone": ct.mobile or ct.phone,
                         "email": ct.email} if ct else None,
-            "address": addresses[0]["address"] if addresses else None, "addresses": addresses,
+            "address": addresses[0]["address"] if addresses else None, "unit": addresses[0]["unit"] if addresses else None,
+            "addresses": addresses,
             "statuses": [{"value": k, "label": v} for k, v in STATUS_LABELS.items() if k != "facture"],
             "notes": [{"id": str(m.id), "body": m.body, "author": names.get(m.user_id) if m.user_id else ("Client" if m.author_kind == "client" else m.author_kind),
                        "kind": m.author_kind, "at": m.created_at.isoformat()} for m in msgs],
@@ -585,7 +609,7 @@ async def mobile_geo_search(q: str, lat: float | None = None, lon: float | None 
     for co in (await db.execute(select(Company).where(Company.is_active.is_(True), Company.name.ilike(like)).order_by(Company.name).limit(5))).scalars().all():
         addrs = await _company_addresses(db, co.id)
         if addrs:
-            clients.append({"label": co.name, "detail": addrs[0]["address"], "lat": None, "lon": None, "source": "client",
+            clients.append({"label": co.name, "detail": addrs[0]["address"], "unit": addrs[0]["unit"], "lat": None, "lon": None, "source": "client",
                             "company_id": str(co.id)})
     err, osm = None, []
     try:
@@ -627,16 +651,21 @@ class RouteIn(BaseModel):
     from_lon: float
     to_lat: float
     to_lon: float
+    heading: float | None = None     # sens de marche, envoyé au recalcul (TASK-064.3)
 
 
 @router.post("/geo/route")
-async def mobile_route(payload: RouteIn, user: User = Depends(get_current_user)):
+async def mobile_route(payload: RouteIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    from app.api.v1.endpoints.mobile_expenses import TOLLS_KEY
+    from app.api.v1.endpoints.settings import get_setting
     from app.core.routing import RoutingUnavailable, provider
+    allow_tolls = (await get_setting(db, TOLLS_KEY)) == "1"      # décoché par défaut : on évite les péages (TASK-064.6)
     try:
-        r = await provider().route((payload.from_lat, payload.from_lon), (payload.to_lat, payload.to_lon))
+        r = await provider().route((payload.from_lat, payload.from_lon), (payload.to_lat, payload.to_lon), payload.heading,
+                                   allow_tolls=allow_tolls)
     except RoutingUnavailable as ex:
         raise HTTPException(status_code=503, detail=str(ex))
-    return {"distance_m": r.distance_m, "time_s": r.time_s, "provider": r.provider,
+    return {"distance_m": r.distance_m, "time_s": r.time_s, "provider": r.provider, "has_toll": r.has_toll,
             "shape": [[round(a, 6), round(b, 6)] for a, b in r.shape],
             "maneuvers": [{"instruction": m.instruction, "verbal": m.verbal, "type": m.type, "distance_m": m.distance_m,
                            "time_s": m.time_s, "begin_index": m.begin_index, "street": m.street} for m in r.maneuvers]}

@@ -9,6 +9,7 @@ from sqlalchemy import select, func, and_
 from sqlalchemy.orm import selectinload
 from pydantic import BaseModel
 from app.core import clock
+from app.core import barter as bt
 from app.core.database import get_db
 from app.api.v1.endpoints.auth import get_current_user
 from app.models.invoice import Invoice, InvoiceLine
@@ -69,6 +70,7 @@ class InvoiceOut(BaseModel):
     last_opened_at: datetime | None = None
     open_count: int = 0
     barter_settlement: bool = False          # TASK-005.14 : « a regler en troc », jamais de frais de retard
+    troc: bool = False                       # TASK-005.41 : en troc (cette case OU la pastille « troc » de la compagnie)
     late_fee_for_id: uuid.UUID | None = None  # facture de frais de retard : la facture en retard qu'elle vise
     offered_at: datetime | None = None        # TASK-005.22 : brouillon offert au client (statut annulee)
     has_original_pdf: bool = False            # TASK-005.23 : PDF d'origine de l'ancien logiciel
@@ -93,6 +95,7 @@ class InvoiceListItem(BaseModel):
     last_opened_at: datetime | None = None
     open_count: int = 0
     barter_settlement: bool = False
+    troc: bool = False                  # TASK-005.41
     late_fee_for_id: uuid.UUID | None = None
     offered_at: datetime | None = None   # TASK-005.22 : « Offerte »
     bell_ignored_at: datetime | None = None   # TASK-047.6
@@ -253,6 +256,7 @@ async def _build_out(inv: Invoice, db: AsyncSession) -> InvoiceOut:
         recurrence_next_date=inv.recurrence_next_date,
         credit_of_id=inv.credit_of_id,
         barter_settlement=inv.barter_settlement,
+        troc=bt.is_troc(inv, await bt.troc_company_ids(db)),
         late_fee_for_id=inv.late_fee_for_id,
         bell_ignored_at=inv.bell_ignored_at,
         site_id=inv.site_id,
@@ -316,6 +320,7 @@ async def list_invoices(
     from app.api.v1.endpoints.payments import credited_amounts, credit_numbers
     credited = await credited_amounts(db, [i.id for i in invs])
     credits = await credit_numbers(db, [i.id for i in invs])
+    troc_cos = await bt.troc_company_ids(db)
     return [InvoiceListItem(
         paid=float(settled.get(i.id) or 0),
         id=i.id, number=i.number, company_id=i.company_id,
@@ -324,6 +329,7 @@ async def list_invoices(
         total=i.total, is_recurring=i.is_recurring,
         credit_of_id=i.credit_of_id,
         barter_settlement=i.barter_settlement,
+        troc=bt.is_troc(i, troc_cos),
         late_fee_for_id=i.late_fee_for_id,
         offered_at=i.offered_at,
         bell_ignored_at=i.bell_ignored_at,
@@ -395,8 +401,9 @@ async def invoices_dashboard(db: AsyncSession = Depends(get_db), _: User = Depen
     invs = (await db.execute(select(Invoice, Company.name).join(Company, Company.id == Invoice.company_id).where(
         Invoice.credit_of_id.is_(None), Invoice.status.in_(["envoyee", "en_retard", "partiellement_payee"])))).all()
     paid = await settled_amounts(db, [i.id for i, _n in invs])
+    troc_cos = await bt.troc_company_ids(db)
     D0 = Decimal("0")
-    out = {"owed": D0, "owed_n": 0, "troc": D0, "overdue": D0, "overdue_n": 0, "upcoming": D0, "upcoming_n": 0, "due_7": D0, "due_7_n": 0,
+    out = {"owed": D0, "owed_n": 0, "troc": D0, "troc_n": 0, "overdue": D0, "overdue_n": 0, "upcoming": D0, "upcoming_n": 0, "due_7": D0, "due_7_n": 0,
            "aging": {"1_30": [D0, 0], "31_60": [D0, 0], "61_90": [D0, 0], "90p": [D0, 0]}}
     by_co: dict = {}
     for inv, name in invs:
@@ -404,11 +411,13 @@ async def invoices_dashboard(db: AsyncSession = Depends(get_db), _: User = Depen
         if bal <= Decimal("0.004"):
             continue
         out["owed"] += bal; out["owed_n"] += 1
-        if inv.barter_settlement:
-            out["troc"] += bal
-        co = by_co.setdefault(inv.company_id, {"company_id": str(inv.company_id), "name": name, "owed": D0, "overdue": D0, "n": 0})
+        troc = bt.is_troc(inv, troc_cos)
+        if troc:
+            out["troc"] += bal; out["troc_n"] += 1
+        co = by_co.setdefault(inv.company_id, {"company_id": str(inv.company_id), "name": name, "owed": D0, "overdue": D0, "troc": D0, "n": 0})
         co["owed"] += bal; co["n"] += 1
-        if inv.barter_settlement:
+        if troc:
+            co["troc"] += bal
             continue      # TASK-059.1 (Philippe 2026-11-16) : une dette en troc n'est ni en retard ni a venir, elle est comptee a part
         if inv.due_date and inv.due_date < today:
             out["overdue"] += bal; out["overdue_n"] += 1; co["overdue"] += bal
@@ -432,14 +441,15 @@ async def invoices_dashboard(db: AsyncSession = Depends(get_db), _: User = Depen
     not_sent = (await db.execute(select(func.count()).select_from(Invoice).where(
         Invoice.transmission_status == "non_transmise", Invoice.status.not_in(["brouillon", "annulee"]), Invoice.credit_of_id.is_(None)))).scalar()
     f = lambda v: float(round(v, 2))
-    top = sorted(by_co.values(), key=lambda c: -c["owed"])[:5]
-    return {"today": today, "owed": f(out["owed"]), "owed_n": out["owed_n"], "troc": f(out["troc"]),
+    # TASK-005.41 : la 5e case du Résumé est « Troc » (Philippe : « je m'en fous qui doit le plus ») : qui doit en troc
+    troc_top = sorted((c for c in by_co.values() if c["troc"] > 0), key=lambda c: -c["troc"])
+    return {"today": today, "owed": f(out["owed"]), "owed_n": out["owed_n"], "troc": f(out["troc"]), "troc_n": out["troc_n"],
             "overdue": f(out["overdue"]), "overdue_n": out["overdue_n"], "upcoming": f(out["upcoming"]), "upcoming_n": out["upcoming_n"],
             "due_7": f(out["due_7"]), "due_7_n": out["due_7_n"],
             "aging": {k: {"amount": f(v[0]), "n": v[1]} for k, v in out["aging"].items()},
             "paid_month": f(paid_month), "paid_prev": f(paid_prev), "issued_month": f(issued_month), "drafts": drafts, "not_sent": not_sent,
             "clients_owing": len(by_co),
-            "top": [{**c, "owed": f(c["owed"]), "overdue": f(c["overdue"])} for c in top]}
+            "troc_top": [{"company_id": c["company_id"], "name": c["name"], "troc": f(c["troc"])} for c in troc_top]}
 
 
 @router.get("/credits-dashboard")

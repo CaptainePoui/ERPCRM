@@ -94,7 +94,9 @@ async def dial(db, user, number: str) -> str:
             try:
                 r = await c.get(f"http://{ip}/cgi-bin/api-make_call",
                                 params={"passcode": decrypt(s["phone_password"]), "phonenumber": n})
-                if r.status_code == 200 and '"body":true' in r.text.replace(" ", ""):
+                # Succès = « "response": "success" » : le GXP2170 de Philippe répond aussi « "body": "" » quand il compose
+                # (journal 2026-12-14/15) ; le lire comme un refus relançait l'appel par le UCM = 2 appels (TASK-012.6).
+                if r.status_code == 200 and '"response":"success"' in r.text.replace(" ", ""):
                     return n
                 log.warning("api-make_call refusé par %s (%s) : %s -- appel par le UCM", ip, r.status_code, r.text[:200])
             except httpx.TimeoutException:

@@ -46,3 +46,20 @@ async def owed(db, uid, detail: bool = False) -> dict:
                 d["remaining"] += float(amt)
         app["years"] = sorted(years.values(), key=lambda y: y["year"], reverse=True)
     return out
+
+
+async def last_reimbursement(db, uid):
+    """Date du dernier remboursement reçu (TASK-064.2, Philippe 2026-12-17 : « ça fait combien de temps que je me suis
+    pas fait rembourser ») : le plus récent entre une dépense de l'app marquée remboursée et un virement de remboursement
+    relié à son compte de remboursement dans Banque. None = jamais."""
+    from app.core.card_account import repayments
+    dates = []
+    r = (await db.execute(select(func.max(EmployeeExpense.reimbursed_at)).where(EmployeeExpense.user_id == uid))).scalar()
+    if r:
+        dates.append(r.date())
+    for acc in (await db.execute(select(BankAccount).where(BankAccount.user_id == uid, BankAccount.account_type == "reimbursement"))).scalars().all():
+        reps = await repayments(db, acc.id)
+        if reps:
+            dates.append(max(t.posted_date for t in reps))
+    return max(dates) if dates else None
+
